@@ -7,14 +7,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const uint2 source_size = max(SourceSize, uint2(1, 1));
   const float2 scale = float2(source_size) / float2(Size);
   const float2 center = (float2(pixel) + 0.5) * scale;
-  float2 footprint_min = max(center - 0.5 * scale, float2(0.0, 0.0));
-  float2 footprint_max = min(center + 0.5 * scale, float2(source_size));
-  [branch] if (FovAny(Foveation)) {
-    // Foveated grid: toward the borders a working texel covers a larger
-    // full-frame span; keep the area filter exact over it.
-    FovWorkFootprint(pixel, Size, source_size, Foveation, FoveationGmax,
-                     footprint_min, footprint_max);
-  }
+  const float2 footprint_min = max(center - 0.5 * scale, float2(0.0, 0.0));
+  const float2 footprint_max = min(center + 0.5 * scale, float2(source_size));
   const int2 first = int2(floor(footprint_min));
   const int2 last = int2(ceil(footprint_max));
   float3 sum = float3(0.0, 0.0, 0.0);
@@ -24,7 +18,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       const float2 overlap = min(float2(x + 1, y + 1), footprint_max)
           - max(float2(x, y), footprint_min);
       const float w = max(overlap.x, 0.0) * max(overlap.y, 0.0);
-      sum += Original.Load(int3(int2(x, y), 0)).rgb * w;
+      // A game's non-finite channel enters the proxy as the FP16 ceiling
+      // (+Inf) or 0 (NaN, -Inf): unguarded, one of them made the whole
+      // footprint NaN and the proxy black (rc11, DATA-09).
+      const float3 texel = Original.Load(int3(int2(x, y), 0)).rgb;
+      sum += ((asuint(texel) & 0x7F800000u) != 0x7F800000u
+                  ? texel
+                  : (texel > 0.0 ? 65504.0 : 0.0)) * w;
       weight += w;
     }
   }

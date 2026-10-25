@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 
 namespace renodx::addons::dlss5::look {
@@ -36,6 +35,7 @@ constexpr uint32_t kFlagTemporalDetail = 1u << 3;
 constexpr uint32_t kFlagTransport = 1u << 4;
 constexpr uint32_t kFlagRefLinear = 1u << 5;
 constexpr uint32_t kFlagHistoryValid = 1u << 6;
+constexpr uint32_t kFlagRangeConfidence = 1u << 7;
 
 // Root parameters.
 enum : uint32_t {
@@ -53,8 +53,8 @@ enum : uint32_t {
   kUavOutput = 0,       // N' at NR res (RGBA16F), alpha = G_low with transport
   kUavBandA = 1,        // half NR res, RGBA32F
   kUavBandB = 2,        // half NR res, RGBA32F
-  kUavBandMaxA = 3,     // half NR res, R32F
-  kUavBandMaxB = 4,     // half NR res, R32F
+  kUavBandMaxA = 3,     // half NR res, R32G32F: dilated max, negated min
+  kUavBandMaxB = 4,     // half NR res, R32G32F (the dilation ping-pong)
   kUavUpProxy = 5,      // output res, RGBA16F
   kUavUpNeural = 6,     // output res, RGBA16F
   kUavTraceHistogram = 7,  // raw buffer, kTraceWords uints
@@ -64,7 +64,10 @@ enum : uint32_t {
 
 constexpr uint32_t kTraceBins = 128;
 // 128 bins of a over [-4, 4) at 1/16 stop, then the pixel count, |a| > 1,
-// halo pixels, and one spare word (look_trace.cs_5_1.hlsl).
+// halo pixels (more than 2 stops below the block's brightest input and
+// darkened over 0.1 stop), and the min-polarity twin of that halo word
+// (darkened over 0.1 stop, more than 2 stops ABOVE the block's darkest
+// input; look_trace.cs_5_1.hlsl).
 constexpr uint32_t kTraceWords = kTraceBins + 4;
 constexpr float kTraceLow = -4.f;
 constexpr float kTraceStep = 1.f / 16.f;
@@ -100,18 +103,14 @@ struct Constants {
   uint32_t motion_base[2];
   uint32_t motion_grid[2];
   float gf_eps;
-  uint32_t padding0;
-  // Foveated working grid (foveation.hlsli), dwords 32..35: packed X/Y
-  // (0 = uniform axis) and the host-computed G(1) per axis.  HLSL keeps the
-  // uint2 on a 16-byte register, hence padding0.
-  uint32_t foveation[2];
-  float foveation_gmax[2];
+  float halo_bright;   // v8: the bright-side twin, 0 = off
+  uint32_t min_radius;  // the dilated-min witness radius, half-res px
+  uint32_t mid_radius;  // the wide transport radius, half-res px
+  uint32_t padding;
 };
 static_assert(
-    sizeof(Constants) == 36 * sizeof(uint32_t),
-    "the look root signature declares exactly 36 32-bit constants");
-static_assert(offsetof(Constants, foveation) == 32 * sizeof(uint32_t),
-              "LookConstants.Foveation is dword 32");
+    sizeof(Constants) == 35 * sizeof(uint32_t),
+    "the look root signature declares exactly 35 32-bit constants");
 
 // The player's look values.  Every default is the identity.
 struct Settings {
@@ -129,12 +128,34 @@ struct Settings {
   float tone = 1.f;
   float detail = 1.f;
   float halo = 0.f;
+  // The bright-side twin (v8, NRLookHaloBrightSide): suppresses the soft
+  // dark skirt NR can leave on the BRIGHTER side of dark objects, where the
+  // max-polarity guard never opens.  0 = off, the image bit-identical.
+  float halo_bright = 0.f;
   float detail_radius = 1.f;  // percent of the NR height
   uint32_t stabilize = 0;     // 0 off, 1 static, 2 motion-compensated
   float stabilize_ms = 60.f;
   bool stabilize_detail = false;
-  uint32_t upsample = 0;      // 0 classic, 1 edge-aware
+  // Detail stability (rc11, NRDetailStability): a per-frame blend weight
+  // instead of stabilize_ms, on the WHOLE edit without the band split.  0 =
+  // the player's Stabilize above.  Never set by the Look controls.
+  float stabilize_alpha = 0.f;
+  uint32_t upsample = 0;      // kUpsample* below
 };
+
+// Upsampling (NRLookUpsample), how NR's edit reaches the output when NR's
+// grid is smaller.  Auto (0; Classic through v8.0.1) and Edge-aware (1) take
+// the edge-aware transport on every pipeline, with v7's point-sampled SDR
+// input.  v8.0.2 silently replaced that input with an area mean, changing
+// the image fed to NR even for an explicitly saved 1; that input is now its
+// own choice (3).  v8.5.0-rc1 also sent Auto on SDR back to Classic, which
+// returned the flat 2x2 blocks v8.0.2 removed (T-BLOCK: 99.8 % of NR cells
+// on KCD2's shape, SDR 8-bit at Present below the output); rc2 restores the
+// transport.  Classic remains 2.  HDR's v6 codec always area-filters.
+constexpr uint32_t kUpsampleAuto = 0;
+constexpr uint32_t kUpsampleEdgeAware = 1;
+constexpr uint32_t kUpsampleClassic = 2;
+constexpr uint32_t kUpsampleAreaInput = 3;
 
 // Every per-pixel gain is the identity: the compose would return N.
 inline bool GainsNeutral(const Settings& s) {
@@ -142,18 +163,29 @@ inline bool GainsNeutral(const Settings& s) {
       && s.max_brighten <= 0.f && s.max_darken <= 0.f && s.colour == 1.f
       && s.hue == 1.f && s.max_colour <= 0.f && s.shadows == 1.f
       && s.midtones == 1.f && s.highlights == 1.f && s.tone == 1.f
-      && s.detail == 1.f && s.halo <= 0.f;
+      && s.detail == 1.f && s.halo <= 0.f && s.halo_bright <= 0.f;
 }
 
+// The player's Stabilize filters the bands; Detail stability filters the
+// whole edit, so it needs them only for a band gain of its own.
 inline bool BandsWanted(const Settings& s) {
-  return s.tone != 1.f || s.detail != 1.f || s.halo > 0.f || s.stabilize != 0;
+  return s.tone != 1.f || s.detail != 1.f || s.halo > 0.f || s.halo_bright > 0.f
+      || (s.stabilize != 0 && s.stabilize_alpha <= 0.f);
 }
 
-// Edge-aware transport only exists where NR runs below the output.
+// Edge-aware transport only exists where NR runs below the output: at 1:1
+// nothing is dispatched and the resolve reads N bit for bit.  Every mode but
+// Classic takes it, on every hook point and codec.  The fallback when its
+// programs or surfaces cannot be had is Classic (LookSurfacesWanted,
+// RunLookStage).  A grid larger than the output on either axis
+// (ComputeNrWorkingResolution never makes one) stays Classic too:
+// look_upsample's group tile assumes at most one NR pixel per output pixel.
 inline bool TransportWanted(
     const Settings& s, uint32_t nr_width, uint32_t nr_height,
     uint32_t full_width, uint32_t full_height) {
-  return s.upsample == 1u && (nr_width != full_width || nr_height != full_height);
+  return s.upsample != kUpsampleClassic && nr_width <= full_width
+      && nr_height <= full_height
+      && (nr_width != full_width || nr_height != full_height);
 }
 
 // Neutral means NOT dispatched: with every gain the identity and no temporal
@@ -176,11 +208,6 @@ struct Frame {
   float motion_scale[2] = {0.f, 0.f};  // MV texel -> NR pixels
   uint32_t motion_base[2] = {0, 0};
   uint32_t motion_grid[2] = {1, 1};
-  // Foveated working grid (foveation.hpp): packed X/Y, 0 = uniform axis, and
-  // G(1) per axis.  Kept last so the designated initializers that build a
-  // Frame stay in member order.
-  uint32_t foveation[2] = {0, 0};
-  float foveation_gmax[2] = {1.f, 1.f};
 };
 
 inline uint32_t BandRadius(const Settings& s, uint32_t nr_height) {
@@ -203,7 +230,8 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
       | (temporal && s.stabilize_detail ? kFlagTemporalDetail : 0u)
       | (f.transport ? kFlagTransport : 0u)
       | (f.reference_linear ? kFlagRefLinear : 0u)
-      | (temporal && f.history_valid ? kFlagHistoryValid : 0u);
+      | (temporal && f.history_valid ? kFlagHistoryValid : 0u)
+      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u);
   c.strength = s.strength;
   c.brighten = s.brighten;
   c.darken = s.darken;
@@ -218,10 +246,23 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
   c.tone = s.tone;
   c.detail = s.detail;
   c.halo = s.halo;
+  c.halo_bright = s.halo_bright;
   c.radius = BandRadius(s, f.nr_height);
+  // The twin's radii (v8, measured at Detail radius 1 % -> R = 5): the
+  // dilated-min witness at 4x (rw = 20 measured equal to rw = 30, while
+  // rw = R reaches only ~12 NR px) and the wide transport at 6x (load
+  // bearing: r2 = 20 gives 77/59/40 % at lam 4/8/16, r2 = 30 gives
+  // 81/69/52).  Clamped because the dilation loop is O(4R) per axis.
+  c.min_radius = std::min(c.radius * 4u, 48u);
+  c.mid_radius = std::min(c.radius * 6u, 64u);
   // Framerate-independent exponential blend: the same time constant gives
-  // the same response in milliseconds at 30 and at 120 fps.
-  c.alpha = 1.f - std::exp(-f.frame_seconds / std::max(s.stabilize_ms * 1e-3f, 1e-3f));
+  // the same response in milliseconds at 30 and at 120 fps.  Detail
+  // stability blends per frame instead: NR re-decides its edit once per
+  // evaluate, so the frame, not the millisecond, is the unit its flicker
+  // averages over (and the CPU record clock cannot skew it).
+  c.alpha = s.stabilize_alpha > 0.f
+      ? s.stabilize_alpha
+      : 1.f - std::exp(-f.frame_seconds / std::max(s.stabilize_ms * 1e-3f, 1e-3f));
   c.motion_scale[0] = f.motion_scale[0];
   c.motion_scale[1] = f.motion_scale[1];
   c.motion_base[0] = f.motion_base[0];
@@ -229,10 +270,6 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
   c.motion_grid[0] = std::max(f.motion_grid[0], 1u);
   c.motion_grid[1] = std::max(f.motion_grid[1], 1u);
   c.gf_eps = 0.01f;
-  c.foveation[0] = f.foveation[0];
-  c.foveation[1] = f.foveation[1];
-  c.foveation_gmax[0] = f.foveation_gmax[0];
-  c.foveation_gmax[1] = f.foveation_gmax[1];
   return c;
 }
 
@@ -322,13 +359,13 @@ inline void UavBarrierAll(ID3D12GraphicsCommandList* list) {
   list->ResourceBarrier(1, &barrier);
 }
 
-// Group D (and E, which filters the bands): the five band passes at half NR
-// resolution, then the compose, which leaves N' in kUavOutput (UAV state;
-// the caller transitions it for the resolve).
+// Group D (and E, which filters the bands, or the whole edit without them):
+// the five band passes at half NR resolution, then the compose, which leaves
+// N' in kUavOutput (UAV state; the caller transitions it for the resolve).
 inline void RecordCompose(
     ID3D12GraphicsCommandList* list, const Pipeline& pipeline,
     const Bindings& bindings, Constants constants) {
-  if ((constants.flags & (kFlagBands | kFlagTemporal)) != 0u) {
+  if ((constants.flags & kFlagBands) != 0u) {
     Constants band = constants;
     band.size[0] = (constants.nr_size[0] + 1) / 2;
     band.size[1] = (constants.nr_size[1] + 1) / 2;

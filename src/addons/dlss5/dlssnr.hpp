@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -24,6 +25,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,6 +40,9 @@
 #include <d3d12.h>
 #include <detours.h>
 #include <nvsdk_ngx.h>
+#include <nvsdk_ngx_defs_dlssg.h>
+// The Vulkan declarations and nvsdk_ngx_vk.h (first inclusion, global scope).
+#include "vulkan_path.hpp"
 #include <sl_core_api.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -45,28 +50,32 @@
 #include <sl.h>
 #include <sl_dlss.h>
 #include <bcrypt.h>
+// NTSTATUS comes from bcrypt.h; the adapter identity (NrRuntimeRequirements).
+#include <d3dkmthk.h>
 #include <shellapi.h>
 
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
-
-#include "lastgasp.hpp"
 #include <embed/shaders.h>
+
+// After imgui.h + reshade.hpp: lastgasp.hpp's reshade::log use must see the
+// imgui-function-table wrappers reshade_overlay.hpp defines only when imgui.h
+// came first, or every ImGui call in this TU resolves to nothing.
+#include "lastgasp.hpp"
 
 #include "../../utils/directx.hpp"
 #include "../../utils/float16.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/vtable.hpp"
-// Helpers the snapshot expects but public RenoDX main lacks (see the file).
-#include "renodx_compat.hpp"
 #include "arg_plausibility.hpp"
 #include "bridge_params.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
-#include "foveation.hpp"
 #include "declines.hpp"
+#include "detour_guard.hpp"
 #include "direct_call.hpp"
 #include "gpu_lease.hpp"
+#include "present_cadence.hpp"
 #include "reset_epoch.hpp"
 #include "root_arguments.hpp"
 #include "runtime_lock.hpp"
@@ -74,18 +83,19 @@
 #include "command_state.hpp"
 #include "evaluate_chain.hpp"
 #include "funnel.hpp"
+#include "health.hpp"
 #include "ui/state_card.hpp"
 #include "ui/strings.hpp"
 #include "ui/widgets.hpp"
 #include "submission_tracker.hpp"
 #include "screenshot.hpp"
-#include "report_bundle.hpp"
-#include "report_upload.hpp"
 #include "edit_trace.hpp"
 #include "gpu_timers.hpp"
 #include "look_stage.hpp"
 #include "norm_trace.hpp"
 #include "telemetry.hpp"
+#include "report_bundle.hpp"
+#include "report_upload.hpp"
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "shell32.lib")
@@ -149,9 +159,12 @@ constexpr char kOverlayTitle[] = "DLSS 5 Neural Rendering";
 // v6 (v6.3): the Stable normalization governor (NRNormGovernor=2) becomes the
 // default; a stored 1 (the inherited v6.1.2 default) migrates, a stored 0
 // (explicit Off) is preserved.
-// v8: read v8-only settings through rc10-compatible migration rules.
-constexpr uint32_t kConfigVersion = 8;
-constexpr char kAddonVersion[] = "v7.5.0-rc5";
+// v7 (v8.5.0-rc4): NRDisableRelease defaults to 0 (v7's bypass-only F6); a
+// stored 1 migrates.  The key is ini-only and PersistConfig echoed the v8.1
+// default into every file, so a stored 1 at schema 6 is inherited, not
+// chosen.
+constexpr uint32_t kConfigVersion = 7;
+constexpr char kAddonVersion[] = "v8.5.0-rc10";
 // SHA-256 of the reference signed NR runtime build.  Identification only: a
 // mismatch is reported in the log/overlay but never blocks loading, because
 // swapping in a custom runtime build is a supported diagnostics workflow.
@@ -217,15 +230,22 @@ constexpr uint32_t kContractDebounceFrames = 30;
 // buffers rest in COMMON and are promoted to UNORDERED_ACCESS by each use
 // (buffers promote implicitly); a UAV barrier orders a frame's read after
 // the previous frame's write.  Allocated while Stabilize is on.
-struct LookHistory {
-  ID3D12Resource* buffers[2] = {};
+// `Buffer` is the API's buffer handle: ID3D12Resource* here, a ReShade
+// resource on Vulkan (vulkan_path.hpp), so both run PlanLookHistory and
+// FinishLookPass below on the same fields.
+template <typename Buffer>
+struct BasicLookHistory {
+  Buffer buffers[2] = {};
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t written = 0;  // the buffer the last frame wrote
   bool valid = false;
+  // Holds Detail stability's whole edit rather than the player's bands.
+  bool whole_edit = false;
   uint64_t epoch = 0;
   int64_t last_ns = 0;
 };
+using LookHistory = BasicLookHistory<ID3D12Resource*>;
 
 // One NR feature instance (handle + parameter block + latches).  Slot 0 is
 // the original single-pass NR feature; slots 1..kMaxNrPasses-1 exist only
@@ -262,9 +282,10 @@ struct NrFeatureSlot {
   // DLSSNR.Reset as this slot's latest evaluate sent it: the look history
   // restarts exactly when the model's own history does.
   bool model_reset = false;
-  // The model steering this slot last LOGGED: the six panel values followed
-  // by independent-skin mode and the two values sent to the runtime. NaN
-  // until the first evaluate, so that one always logs.
+  // The model steering this slot last LOGGED, in panel order (style, local
+  // tone, structure, skin, auto mask, UI correction), then Skin independent
+  // and the structure and skin actually sent, and when.  NaN until the first
+  // evaluate, so that one always logs.
   float logged_model[9] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
   int64_t model_logged_ns = 0;
   LookHistory look_history;
@@ -279,6 +300,32 @@ enum class FeedSource : uint32_t {
   kHold = 3,     // v2, shader only: keep the committed scale this frame
 };
 
+// The normalization governor's state, one per game DLSS stream (v7.0.0-rc11,
+// LIFE-10).  Through rc10 it lived in each workset, and a workset is keyed by
+// output: a game rotating N outputs ran N governors, each seeing every Nth
+// frame, converging out of phase into an N-periodic brightness alternation
+// (3 outputs: the committed divisor reversed direction on 394 of 449 frames
+// after one scene step, 0.29 st apart between worksets; 1 output: 2
+// reversals), and every workset built for the stream prime-snapped.  Now the
+// worksets of one stream bind one commit texel.  This holds one reference
+// and each workset bound to it holds its own, released by that workset's
+// fence-backed retirement, so the stream's reference never covers a GPU use
+// and may go at any time.  The texel is shared only on its device, in the
+// relative units of one encoding (the value is in those units).
+struct NormStream {
+  ID3D12Resource* commit = nullptr;
+  const ID3D12Device* device = nullptr;  // compared only
+  codec::Encoding encoding = codec::Encoding::Linear;
+  bool primed = false;
+  // Reset epoch acknowledged (Slew snaps on an advance), the feed the texel
+  // last ran under (a change snaps), and the clock of the per-second rates.
+  uint64_t epoch = 0;
+  FeedSource feed = FeedSource::kV1;
+  int64_t last_ns = 0;
+  // Cut-aware (NRNormCutAware): when this stream last sent Reset=1.
+  int64_t last_reset_ns = 0;
+};
+
 struct FeatureState {
   NVSDK_NGX_Feature source_feature = kFeatureDlss;
   uint32_t input_width = 0;
@@ -291,14 +338,25 @@ struct FeatureState {
   // fallback for titles that only send guide dims at create time.
   uint32_t create_input_width = 0;
   uint32_t create_input_height = 0;
-  // Foveated grid (foveation.hpp) of the last evaluate: a change of warp
-  // re-registers the working grid, so the after path resets the temporal
-  // histories when it moves (the size, if it changes, recreates as usual).
-  foveation::Grid foveation{};
+  // The DLSS output subrect as the game declared it (rc11, DATA-03):
+  // OutWidth/OutHeight (0 = absent; output_width above falls back to the
+  // resource and is rewritten per frame), Output_Subrect_Base, and the
+  // create-time DLSS.Enable.Output.Subrects switch without which DLSS
+  // ignores that base.
+  uint32_t declared_output_width = 0;
+  uint32_t declared_output_height = 0;
+  uint32_t output_x = 0;
+  uint32_t output_y = 0;
+  bool has_output_subrects_switch = false;
+  bool output_subrects_enabled = false;
   uint32_t motion_x = 0;
   uint32_t motion_y = 0;
   uint32_t depth_x = 0;
   uint32_t depth_y = 0;
+  // Whether this block carried the subrect bases at all (rc11, DATA-05): a
+  // (0,0) base the game sent is a base, only an absent one falls back.
+  bool has_motion_base = false;
+  bool has_depth_base = false;
   uint32_t create_flags = 0;
   // Motion scales are stored presence-flagged: an absent scale must not read
   // as the zero the raw Get would leave, and its dimension-derived default is
@@ -324,6 +382,9 @@ struct FeatureState {
   // The game resource this stream's previous evaluate owned a workset for
   // (EnsureWorkset; compared only, never dereferenced).
   const ID3D12Resource* last_workset_key = nullptr;
+  // Holds a reference: released with the stream (ReleaseFeatureState,
+  // ForgetSourceHandleLocked).
+  NormStream norm;
   // Raw evidence preserves the exposure contract for diagnostics.
   codec::ExposureEvidence exposure;
   bool ExposureManaged() const {
@@ -338,6 +399,10 @@ struct FeatureState {
   bool pre_exposure_seen = false;
   // The feed last logged for this stream (FeedSource), UINT32_MAX = none.
   uint32_t logged_feed = UINT32_MAX;
+  // The guide contract last logged for this stream (LogGuideContract).
+  std::string logged_guide_contract;
+  // Set on a create contract once its disagreeing evaluate flags were logged.
+  bool logged_flags_disagree = false;
   // Contract-debounce state: a NEW working-resolution contract must persist
   // for kContractDebounceFrames consecutive frames before the NR features and
   // workset are recreated.  Slider commits, follow-input toggles, and
@@ -400,9 +465,21 @@ struct StreamlineResourceRef {
   }
 };
 
+// A viewport's tags, kept the way sl.common keeps them.  slSetTag's (no
+// frame) are the latest per type and stay until re-tagged, null included: an
+// engine may tag a persistent resource once.  slSetTagForFrame's are kept per
+// frame index and read only by that frame's evaluate - never a later or an
+// earlier frame's - because a pipelined engine tags frame N+1 before it
+// evaluates N, and DLSS-G presents between a tag and its evaluate
+// (sl.common's ResourceTaggingForFrame reads a frame's tags only when the
+// index matches, over a ring of 32 frames; kFrames matches it).  Until rc11
+// both kinds were dropped at every present and the frame was never compared.
 struct StreamlineViewportState {
-  std::unordered_map<sl::BufferType, StreamlineResourceRef> resources;
-  uint32_t frame = 0;
+  static constexpr size_t kFrames = 32;
+  using Tags = std::unordered_map<sl::BufferType, StreamlineResourceRef>;
+  Tags resources;
+  // Oldest first; at most kFrames.
+  std::vector<std::pair<uint32_t, Tags>> frames;
 };
 
 struct StreamlineCapture {
@@ -442,10 +519,14 @@ struct RetiredNrFeature {
   // while any tracked queue sits idle (a loading-only or destroyed queue), so
   // on its own it retained every retired feature - one full NR model
   // allocation per settings change or game DLSS rebuild - until teardown.
+  // With it, a non-empty `lease` is required as well: it covers the uses of
+  // a feature created before the tracker was live (see ReleaseNrSlot).
   bool tracker_proof = false;
   // The slot's look history (LookHistory), retired with its handle, or on
   // its own (handle null) when Stabilize goes off.  Every use is tracked.
   ID3D12Resource* look_history[2] = {};
+  // Late leases taken for an entry retired without a fence (DrainRetiredResources).
+  uint8_t late_leases = 0;
 };
 
 struct CodecPipeline {
@@ -462,8 +543,7 @@ struct CodecPipeline {
   ID3D12PipelineState* pedestal_reduce_unshaped = nullptr;
   // v6 linear-working-space passes (HDR worksets).  They share the legacy
   // root signature: each shader family declares its own cbuffer view over the
-  // same 28 root-constant dwords (112 bytes; dword 24 is Foveation in every
-  // view - the v6 dword map is
+  // same 24 root-constant dwords (96 bytes - the v6 dword map is
   // V6CodecConstants, mirrored by v6_common.hlsli), so one signature serves
   // both.
   ID3D12PipelineState* linearize = nullptr;
@@ -476,10 +556,6 @@ struct CodecPipeline {
   // in NR-input units.  Optional: without both, every frame runs v1.
   ID3D12PipelineState* exposure_scale = nullptr;
   ID3D12PipelineState* commit_exposure = nullptr;
-  // Foveated NR (foveation.hpp): resamples depth and motion onto the warped
-  // working grid.  Created on first foveated frame; optional - without it the
-  // foveated frame runs with the game's guides and logs once.
-  ID3D12PipelineState* fov_guides = nullptr;
   // The NR look stage: its own root signature (look::SerializeRootSignature)
   // and programs, created on first use (EnsureLookPipeline).
   look::Pipeline look;
@@ -556,22 +632,19 @@ constexpr uint32_t kDescriptorLookUav = kDescriptorMotionRing + kMotionRingSize;
 // once, like the motion ring.
 constexpr uint32_t kExposureRingSize = 4;
 constexpr uint32_t kDescriptorExposureRing = kDescriptorLookUav + look::kUavCount;
-// Foveated NR guides (foveation.hpp), appended so that no earlier slot moves:
-// a write-once ring of codec SRV sets [depth, motion, depth, motion], one
-// per distinct (depth, motion) pair the game hands NR, and the guide UAV
-// pair (u0 = warped motion, u1 = warped depth) the codec root table spans.
-constexpr uint32_t kFovGuideRingSize = 8;
-constexpr uint32_t kDescriptorFovGuideRing =
+constexpr uint32_t kDescriptorHeapSize =
     kDescriptorExposureRing + kExposureRingSize * kCodecSrvSetStride;
-constexpr uint32_t kDescriptorFovGuideUav =
-    kDescriptorFovGuideRing + kFovGuideRingSize * kCodecSrvSetStride;
-constexpr uint32_t kDescriptorHeapSize = kDescriptorFovGuideUav + 2;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
 constexpr uint32_t kLookSurfaceBands = 2u;      // the four band surfaces
 constexpr uint32_t kLookSurfaceTransport = 4u;  // the up pair, the transport set
 constexpr uint32_t kLookSurfaceTrace = 8u;      // the trace block statistics
+// legacy_encode's Padding.x (dword 16) for the explicit area-input transport:
+// SDR uses the NR pixel's linear-light area mean instead of the v7 point
+// sample.  Edge-aware (1) must keep its v7 input; v8.0.2's unversioned change
+// to that input is now selectable as kUpsampleAreaInput.  v6 always area-filters.
+constexpr float kAreaEncode = 1.f;
 
 // Handle for one slot of a workset's descriptor heap. Every descriptor
 // creation and every runtime bind states its slot explicitly, so the fill
@@ -592,6 +665,14 @@ struct FinalResources {
   ID3D12Resource* original = nullptr;
   ID3D12Resource* proxy = nullptr;
   ID3D12Resource* nr_output = nullptr;
+  // HDR worksets (rc5): `decoded` IS `original` (one reference each), one
+  // output-size surface less (31.6-63.3 MiB at 4K).  Safe because nothing
+  // reads `original` after the linearize dispatch: the passes, pedestal and
+  // commit read work0/work_a/work_b (their SRV sets, below), the linearize
+  // shader reads t0 only (pre-SR rebinds t0 to the game's color and never
+  // writes `original`), the F5 pre-copy lands before the linearize, and the
+  // zero-strength bypass returns before the commit writes `decoded`.  An SDR
+  // workset reads `original` in pass 0's decode, so it keeps both.
   ID3D12Resource* decoded = nullptr;
   // Stacking ping-pong partner of `decoded`: pass k reads the previous
   // result (as SRV t0/t3) while writing the new one (as UAV u0), which one
@@ -622,6 +703,11 @@ struct FinalResources {
   D3D12_RESOURCE_STATES nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES decoded_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES decoded_alt_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  // One surface has one state: an aliased `decoded` is tracked in
+  // original_state, which the copy-in also moves.
+  D3D12_RESOURCE_STATES* DecodedState() {
+    return decoded == original ? &original_state : &decoded_state;
+  }
   // Pre-SR mode: persistent NR-enhanced render-res color surface handed to the
   // game's DLSS evaluate in place of the game's own input color.  Same format
   // and dimensions as the game's color; written once per frame (copy from
@@ -651,19 +737,12 @@ struct FinalResources {
   // immediately on the same command list. No readback or normalization state.
   ID3D12Resource* norm_scale = nullptr;
   D3D12_RESOURCE_STATES norm_scale_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  // Governor state: the committed divisor carried between frames.  Unlike
+  // Governor state: the committed divisor carried between frames, the
+  // stream's texel (NormStream; this is the workset's own reference).  Unlike
   // norm_scale this is never bound as an SRV and never changes state, so it
   // has no *_state companion - it lives its whole life in UNORDERED_ACCESS.
+  // Its CPU bookkeeping (primed, epoch, feed, clock) is the stream's too.
   ID3D12Resource* norm_commit = nullptr;
-  // Reset epoch this workset's committed divisor has acknowledged.  A
-  // mismatch snaps instead of slewing: a scene cut, a codec/config change,
-  // or a feature rebuild makes the carried value meaningless, and slewing
-  // out of it would be the lag the v6.0 lock was rightly criticized for.
-  uint64_t norm_commit_epoch = 0;
-  bool norm_commit_primed = false;
-  // Stable governor clock: when this workset last ran the autoscale, so the
-  // per-second attack/release rates become this frame's limits.
-  int64_t norm_last_ns = 0;
   // ---- NR look stage (look_stage.hpp) ----
   // kLookSurface* bits of what is allocated.  With any bit set the trace
   // histogram exists too: it is the inert root binding for an unused history.
@@ -687,31 +766,15 @@ struct FinalResources {
   // The motion ring's resources, each holding a reference so the write-once
   // view can never outlive (or be aliased by a successor of) what it views.
   ID3D12Resource* motion_views[kMotionRingSize] = {};
-  // Foveated NR (foveation.hpp).  `foveation` is this frame's warp, written
-  // by the after path before its first codec bind (uniform elsewhere);
-  // every codec and look bind of the workset forwards it.  The guide pair is
-  // allocated on the first foveated frame at the workset's working size and
-  // lives until the workset retires; fov_guides_valid says this frame's
-  // evaluate may hand them to NR in place of the game's guides.
-  foveation::Grid foveation{};
-  ID3D12Resource* fov_motion = nullptr;
-  ID3D12Resource* fov_depth = nullptr;
-  D3D12_RESOURCE_STATES fov_guides_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  bool fov_guides_failed = false;
-  bool fov_guides_valid = false;
-  // Write-once ring keys (AddRef'd), like motion_views.
-  ID3D12Resource* fov_depth_views[kFovGuideRingSize] = {};
-  ID3D12Resource* fov_motion_views[kFovGuideRingSize] = {};
   // The exposure ring's resources, held for the same reason.
   ID3D12Resource* exposure_views[kExposureRingSize] = {};
   // The pre-SR path's game color, held for the same reason (v7.0.0-rc10):
   // the workset is keyed by its pointer and its views are written once, so
   // a same-size color the game recreated at a freed one's address matched
-  // both and left the views on freed memory.
+  // both and left the views on freed memory.  It is always the workset's
+  // key color: the pool's recycle releases it with its views (rc11, LIFE-01)
+  // and the pre-SR path takes the new one.
   ID3D12Resource* pre_sr_source = nullptr;
-  // The feed this workset's norm_commit last ran under: a change snaps,
-  // because the carried value belongs to the other feed.
-  FeedSource norm_feed = FeedSource::kV1;
   // Diagnostics: session-unique id (log/trace correlation), governor snaps
   // this workset took, and the device-reported footprint of its surfaces.
   uint32_t id = 0;
@@ -740,6 +803,8 @@ struct RetiredFinalResources {
   // submission tracker reports every recorded use of these resources
   // complete - the lease above is then only a pre-tracker-era fallback.
   bool tracker_proof = false;
+  // Late leases taken for an entry retired without a fence (DrainRetiredResources).
+  uint8_t late_leases = 0;
 };
 
 struct EvaluationContract {
@@ -752,6 +817,10 @@ struct EvaluationContract {
   uint32_t output_height = 0;
   uint32_t motion_x = 0;
   uint32_t motion_y = 0;
+  // The grid the game's vectors are rendered at (ResolveMotionWindow): the
+  // MVec subrect NR reads and the look stage's motion grid.
+  uint32_t motion_width = 0;
+  uint32_t motion_height = 0;
   uint32_t depth_x = 0;
   uint32_t depth_y = 0;
   uint32_t create_flags = 0;
@@ -770,6 +839,28 @@ struct EvaluationContract {
   float pre_exposure = 1.f;
   float exposure_scale = 1.f;
   FeedSource feed = FeedSource::kV1;
+  // The Present hook point's UI correction (NRPresentUICorrection): the
+  // presented frame carries the game's UI, so it asks the model for UI
+  // correction whatever the pass's own steering says.
+  bool ui_correction = false;
+};
+
+// What the Present hook point changes in the after path (ProcessInline's
+// `present`; present_path.hpp fills it).  The back buffer is ProcessInline's
+// Output and rests in PRESENT, not in the UAV state a DLSS output rests in;
+// its worksets are keyed by the swapchain, not by the back buffer, because
+// the buffers rotate; its encoding comes from the swapchain's colour space
+// (hdr_mode, units); and its absolute units have a fixed divisor from the
+// display's SDR white (codec::PresentDivisor; 0 keeps FrameCodecDivisor).
+struct PresentTarget {
+  D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_PRESENT;
+  const ID3D12Resource* workset_key = nullptr;
+  uint8_t hdr_mode = 0;
+  codec::SourceUnits units;
+  float divisor = 0.f;
+  bool ui_correction = false;
+  // True only for the final swapchain pass, never the pre-FG/HUD-less pass.
+  bool capture_display = false;
 };
 
 inline HMODULE addon_module = nullptr;
@@ -824,8 +915,39 @@ inline std::unordered_map<WorksetKey, FinalResources, WorksetKeyHash> worksets;
 // power users can override it with the NRMaxWorksets ini key (1-8).
 constexpr uint32_t kDefaultMaxWorksets = 4;
 inline std::atomic_uint32_t max_worksets = kDefaultMaxWorksets;
+// NR memory release policy (v8.0.1, the 2026-09-25 RTX 5090 crash report).
+// Every runtime free needs a fence/tracker proof. The post-exit failures in
+// the report do not establish a cause, or prove that the addon's tracked
+// frees caused them; Keep permits a retained-resource comparison without
+// claiming to control driver cleanup after process death. 0 = Retire
+// (the default, unchanged since
+// v6.5.3): idle worksets retire and release once proven.  1 = Keep: the v4.x
+// posture - idle retirement never runs and nothing releases at runtime; pool
+// pressure is resolved by recycling in place on exact proof only, an evaluate
+// that cannot reuse or allocate declines, and everything frees at teardown.
+// Ini-only like NRMaxWorksets: a stability escape hatch, not a look control.
+constexpr uint32_t kDefaultWorksetFreePolicy = 0;
+inline std::atomic_uint32_t workset_free_policy = kDefaultWorksetFreePolicy;
+// Explicit NR-off is different from an idle stream: at the next Present the
+// addon can discard its own completed recordings, then release its features
+// and working surfaces once EVERY tracked recording is closed and complete.
+// 0 preserves bypass-only, 1 requests this proof-gated release. The runtime
+// and game hooks stay available for re-enable; Keep policy still holds frees.
+// v8.5.0-rc4: 0 is the default again (v7: F6 bypasses NR and nothing else).
+// Both modes re-create NR's features at every re-enable (RecreateFeatures, as
+// in v7); 1 adds the working-surface rebuild.  fg_default_toggle's re-enable
+// window measured 130 ms of NR CPU at 0 and 154 ms at 1 (one run each, the
+// second under the full gate's load).  1 was added (v8.1) for a GPU failure
+// after forced process exit that it never established as the cause.  Schema
+// 7 migrates a stored 1 (see LoadConfiguration).
+constexpr uint32_t kDefaultDisableRelease = 0;
+inline std::atomic_uint32_t disable_release_mode = kDefaultDisableRelease;
+inline std::atomic_bool disabled_resources_released{false};
 inline std::vector<RetiredFinalResources> retired_final_resources;
 inline std::vector<RetiredNrFeature> retired_nr_features;
+// Lets lifecycle acquire an NGX turn before runtime_mutex only when feature
+// retirement has actual work. The vector itself stays under runtime_mutex.
+inline std::atomic_bool nr_retirement_pending{false};
 inline ID3D12Device* direct_device = nullptr;
 // The same device with ReShade's wrapper peeled off, for IDENTITY only.
 // NGX keeps the wrapper (it is evaluated with the game's wrapped command
@@ -843,12 +965,31 @@ inline ID3D12Device* direct_device_native = nullptr;
 // stays at zero for a session that tore down exactly as intended.
 inline ID3D12Device* last_nr_device_native = nullptr;
 // EnsureDirectRuntime's re-initializations for a device other than the one it
-// holds, wrapper-world flips included; logged up to the cap.
+// holds, face switches included; logged up to the cap.  Only the ones that
+// ran: a switch that waits (runtime_switch_pending, runtime_face_alternation)
+// is a decline, not a change.
 inline std::atomic_uint64_t nr_runtime_device_changes{0};
 constexpr uint64_t kNrRuntimeDeviceChangeLogCap = 16;
-// ...and the ones that released NR state while a recording carrying NR
-// work was not proven complete (observe-only, v7.0.0-rc10).
-inline std::atomic_uint64_t nr_runtime_reinit_unproven{0};
+// v8 (LIFE-12): the other face of NR's device that evaluates arrived in,
+// compared only (never dereferenced), and how many in a row.  An evaluate in
+// the runtime's own face resets the run, so strict alternation never
+// switches.  Caller holds runtime_mutex.
+inline const ID3D12Device* runtime_face_candidate = nullptr;
+inline uint32_t runtime_face_run = 0;
+constexpr uint32_t kRuntimeFaceSwitchEvaluates = 8;
+// The switch target (device or face) whose first attempt ran the bounded
+// queue wait, compared only, and when: retries for the same target only poll
+// the proof, and a replayable one is given up kTeardownAbandonNs after it.
+// Cleared when a runtime initializes.  Caller holds runtime_mutex.
+inline const ID3D12Device* runtime_switch_target = nullptr;
+inline int64_t runtime_switch_since_ns = 0;
+// Declines logged per reason before the lines go quiet (the counters go on).
+constexpr uint64_t kRuntimeSwitchDeclineLogCap = 8;
+// v8 (TIME-12): teardowns that kept NR state because a wait did not prove
+// NR's submitted work complete (a tracked queue or the D3D11 bridge's queue
+// did not drain); logged up to the cap.
+inline std::atomic_uint64_t teardown_unproven{0};
+constexpr uint64_t kTeardownUnprovenLogCap = 8;
 // Did destroy_device fire, for how many D3D12 devices, and did any of
 // them turn out to be ours?  The handler returns early on a device it
 // does not recognise, so without these three a log cannot tell "the
@@ -881,21 +1022,48 @@ inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState> features;
 // slipped past the hooks (early-boot titles) fall back to the lazy path.
 inline std::unordered_map<const NVSDK_NGX_Handle*, NVSDK_NGX_Feature>
     created_feature_ids;
-// LIFE-02: the game's create contract survives an NR-only teardown. Games
-// with separate create/evaluate blocks do not repeat create flags or guide
-// dimensions on evaluate. These snapshots own no NR objects and are removed
-// by the game's release hook or tracked device destruction (runtime_mutex).
+// Handles missing from both records above that evaluated without a DLSSG.*
+// block: DLSS/RR, even once a shared block carries DLSS-G's resources
+// (FrameGenerationEvaluate).  Same lifetime as created_feature_ids.
+inline std::unordered_set<const NVSDK_NGX_Handle*> uncreated_dlss_handles;
+// v8.5.0-rc4, observe-only: handles missing from both records whose first
+// evaluate carried DLSSG.Backbuffer, which the block alone called frame
+// generation.  A DLSS/RR handle whose create slipped past the hooks and
+// whose first evaluate we see after DLSS-G's in a shared block reads that
+// way for good, and NR never runs on it: each is logged (capped), so a
+// field log that never engages names it.  Same lifetime as the set above.
+inline std::unordered_set<const NVSDK_NGX_Handle*> block_classified_fg_handles;
+// The game's create-time contract per intercepted DLSS/DLSSD create: the
+// state DeriveFeatureState read from the CREATE block.  Both records above
+// describe the GAME's features and live as long as they do - cleared by the
+// release hooks and by the destruction of the device NR ran on, never by an
+// NR teardown.  A non-resize swapchain destroy or a device-face change tears
+// NR down (`features`) while the game keeps its handle, and a title that
+// evaluates through its own parameter block (AllocateParameters per call is
+// legal, and the NGX helpers set only evaluate fields) never sends IsHDR,
+// AutoExposure, MVLowRes, DepthInverted or the create guide dims again:
+// until rc11 the re-registration read them from that block and ran the rest
+// of the session without them (LIFE-02).  Guarded by runtime_mutex.
 inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState> create_contracts;
+// Evaluates whose block carried a DLSS.Feature.Create.Flags value other than
+// the one the game created the feature with (DATA-12): kept, not adopted.
+inline std::atomic<uint64_t> create_flags_disagree{0};
 inline std::unordered_map<uint32_t, StreamlineViewportState> streamline_viewports;
 // std::map keeps node addresses stable; those addresses are used as opaque
 // keys in the existing NGX feature-state table for persistent Streamline
 // fallback handles.
 inline std::map<uint64_t, uint8_t> streamline_handle_keys;
+// A Streamline (feature, viewport) stream's key in streamline_handle_keys.
+inline uint64_t StreamlineStreamKey(sl::Feature feature, uint32_t viewport) {
+  return (static_cast<uint64_t>(feature) << 32) | viewport;
+}
 inline std::mutex runtime_mutex;
 inline bool hooks_installed = false;
 // Hook policy, [RenoDX.DLSS5] EnableHooks in ReShade.ini:
 //   0 = fully inert (safe mode: no NGX/Streamline hooks, no NR pass)
-//   1 = NGX + Streamline hooks (opt-in, only for private Streamline bridges)
+//   1 = NGX + Streamline hooks (opt-in, only for private Streamline bridges);
+//       the Streamline detours sit on the plugins' implementation, and
+//       sl.interposer.dll is never patched (InstallStreamlineHooks)
 //   2 = NGX hooks only (default) - sl.interposer.dll/sl.common.dll unpatched.
 // NGX-only still provides full NR: every FH6/Cyberpunk evaluation passes
 // through _nvngx.dll no matter which interposer submitted it, so the Streamline
@@ -905,8 +1073,11 @@ inline std::atomic_bool hooks_enabled = true;
 inline std::atomic_bool streamline_hooks_enabled = true;
 // Row 23 (item 21 reopened): set by OnInitDevice when the session's first
 // D3D12 device arrives. This - not hooks_enabled, which defaults on - is what
-// distinguishes a process that can ever use the D3D12-only NR runtime from a
-// DX11-only one that would only ever hold it for nothing.
+// distinguishes a process that can ever use the NR runtime from a DX11-only
+// one that would only ever hold it for nothing.  The runtime is not
+// D3D12-only: nvngx_dlssnr.dll 310.8 serves feature 18 on Vulkan too
+// (VULKAN_Init_Ext/CreateFeature1/EvaluateFeature, proven by the vk_basic
+// lane, v8.1); a Vulkan device latches vulkan_device_seen instead.
 inline std::atomic_bool d3d12_device_seen{false};
 // P4 Path A (PLAN_DX11_V68.md 4.1/4.5): what makes a session FOREIGN - the
 // process presents through D3D11 while a third-party tool's D3D12 device
@@ -962,8 +1133,17 @@ inline std::atomic_bool bridge_force_snippet{false};
 inline std::atomic_bool d3d11_swapchain_seen{false};
 inline std::atomic_bool d3d12_swapchain_seen{false};
 // Verdict v3's api=other: a swapchain or present through an API that is
-// neither (D3D9/10, OpenGL, Vulkan).
+// neither (D3D9/10, OpenGL; Vulkan until v8.1).
 inline std::atomic_bool other_api_seen{false};
+// v8.1: a Vulkan device (set at init_device, before the first frame) and a
+// Vulkan swapchain or present (verdict api=vulkan, vulkan_path.hpp).  Every
+// COM probe of a handle the game passes reads vulkan_device_seen first: in a
+// Vulkan process a Streamline sl::Resource::native is a VkImage and its
+// sl::CommandBuffer a VkCommandBuffer, and QueryInterface through either
+// calls whatever the first word points at (the Indiana Jones rc10 field
+// crash shape, NR off, Streamline hooks on).
+inline std::atomic_bool vulkan_device_seen{false};
+inline std::atomic_bool vulkan_present_seen{false};
 inline bool D3D12SessionKnown() {
   return d3d12_present_seen.load(std::memory_order_relaxed)
          || d3d12_swapchain_seen.load(std::memory_order_relaxed);
@@ -1023,6 +1203,30 @@ inline bool NrYieldsToForeign() {
 // (NrWaitsForTeardown).  `since` is for the release line's latency only.
 inline std::atomic_bool teardown_pending{false};
 inline std::atomic<int64_t> teardown_pending_since_ns{0};
+// The native device of the pending teardown, as a number (never
+// dereferenced), and the resumes an evaluate made while the teardown drained
+// callbacks (ResumeTeardownFromDrain, TIME-10).
+inline std::atomic_uint64_t teardown_device_native{0};
+inline std::atomic_uint64_t teardown_resumes_in_drain{0};
+// An evaluate on another device was declined for the pending teardown
+// (NrWaitsForTeardown), which lets it release on a replayable proof, or on
+// a pending one that aged (TeardownMayRelease); and the teardowns that did
+// (LIFE-08, TIME-07).
+inline std::atomic_bool teardown_other_device_waiting{false};
+inline std::atomic_uint64_t teardown_replayable_releases{0};
+inline std::atomic_uint64_t teardown_abandoned_releases{0};
+// v8 (TIME-12 b): the foreign route's deferred last-feature teardown.  The
+// steady-clock time from which a D3D11 present runs it, 0 while none is
+// armed; armed by the tool's last DLSS release (HookedReleaseFeatureSlot),
+// cancelled by its next DLSS create (RegisterCreatedFeatureLocked), run by
+// OnPresent or by the D3D11 swapchain's destroy.  Each event is logged up to
+// the cap.
+inline std::atomic<int64_t> foreign_teardown_due_ns{0};
+inline std::atomic_uint64_t foreign_teardown_arms{0};
+inline std::atomic_uint64_t foreign_teardown_cancels{0};
+inline std::atomic_uint64_t foreign_teardown_runs{0};
+constexpr int64_t kForeignTeardownDelayNs = 2'000'000'000;
+constexpr uint64_t kForeignTeardownLogCap = 8;
 // Auto-escalation (EnableHooks left at its 2/NGX-only default only): counts
 // consecutive NGX evaluates that reached the hook but NR could not run on
 // (not a DLSS evaluation, or DLSS without guide pointers).  60 of them while
@@ -1042,7 +1246,6 @@ inline HMODULE hooked_ngx_module = nullptr;
 // Atomic: read as InstallStreamlineHooks' fast path on the present thread,
 // written under runtime_mutex (install) and in UnhookInstalledDetours.
 inline std::atomic_bool streamline_hooks_installed = false;
-inline HMODULE hooked_streamline_module = nullptr;
 // `inside_direct_call` moved to direct_call.hpp in v6.8.0 and is now
 // DirectCallScope / InsideDirectCall().  It is private there: the seven
 // hand-managed set/clear pairs it used to have leaked the fence on any
@@ -1154,7 +1357,6 @@ inline bool ngx_slot_used[kMaxNgxSlots] = {};
 // cleared, for the funnel's ngx_hooked rung - see CollectFunnelInputs.
 inline std::atomic_bool ngx_ever_hooked = false;
 inline HMODULE ngx_slot_module[kMaxNgxSlots] = {};
-inline std::unordered_set<HMODULE> ngx_hooked_modules;
 // Modules whose detour attempt failed (no resolvable exports, or a Detours
 // failure).  Until v6.8.0-alpha29 a failure wrote the module off for the
 // WHOLE SESSION, and that is a permanent-off mode: one failed install at
@@ -1171,7 +1373,7 @@ inline std::unordered_set<HMODULE> ngx_hooked_modules;
 // install failed once gets another go.  The one cause measured so far was
 // this addon's own: two of its threads contending for its statically
 // linked copy of Detours (v6.8.0-alpha31, see vtable::TransactionMutex).
-// runtime_mutex-guarded like ngx_hooked_modules; cleared in Shutdown
+// runtime_mutex-guarded like the slot table; cleared in Shutdown
 // alongside it.
 struct NgxHookRetry {
   uint64_t next_attempt_present = 0;
@@ -1231,7 +1433,68 @@ inline std::atomic_uint64_t queue_submit_entries{0};
 // free of the NR model's raised-black pedestal at any anchor.
 namespace defaults {
 inline constexpr bool kEnabled = true;
+// NRPreUpscale, read only to migrate a config that predates NRHookPoint.
 inline constexpr bool kPreSr = false;
+// NRHookPoint (rc11): 0 = Upscaled (the after path, the default), 1 = Render
+// (pre-SR), 2 = Present (present_path.hpp).
+inline constexpr uint32_t kHookPoint = 0;
+// The Present hook point's guides: 0 = Optional (the game's DLSS guides when
+// a capture matches the present, neutral ones otherwise), 1 = Required (no
+// capture, no NR), 2 = Never (neutral guides always).
+inline constexpr uint32_t kPresentGuides = 0;
+// The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
+// 1 = SDR sRGB, 2 = HDR10 (PQ, BT.2020), 3 = scRGB (linear, 80 nits = 1).
+inline constexpr uint32_t kPresentEncoding = 0;
+// The Present hook point's diffuse white in nits; 0 = automatic
+// (kPresentWhiteSource).
+inline constexpr float kPresentWhiteNits = 0.f;
+// Where the automatic white comes from (v8.5.0-rc8, present_path.hpp
+// present_mod_white): 0 = Auto, an upstream RenoDX mod's Game Brightness
+// while one is loaded and tone maps, else the display's Windows SDR white
+// level (Settings > Display > HDR > SDR content brightness); 1 = the Windows
+// level only, as through v8.5.0-rc7.
+inline constexpr uint32_t kPresentWhiteSource = 0;
+// A presented frame carries the game's UI, so the model's UI correction is
+// on at the Present hook point unless the player turns it off.
+inline constexpr bool kPresentUiCorrection = true;
+// Which presents NR runs on: 0 = every present (generated frames included),
+// 1 = one per game frame (the first present after each new DLSS capture).
+inline constexpr uint32_t kPresentFrames = 0;
+// Auto reads DLSS-G's declared count, then falls back to stable timing.
+// 1 forces stable timing; 2 keeps the pre-hardening cadence rule.
+inline constexpr uint32_t kPresentFgSource = 0;
+// With DLSS-G (present_path.hpp, RunPresentPreFg): 1 = Auto, NR once per
+// game frame on DLSS-G's input before it interpolates, whenever a DLSS-G
+// evaluate can be served (with a HUD-less frame: NR on it, the real frame
+// recomposed from it with the HUD kept, and a frame whose mask is not a HUD
+// but grain after the UI given NR's change on top of the back buffer,
+// v8.5.0-rc4; any other such frame two passes); 2 = the same, but a HUD-less
+// frame runs two NR passes
+// (no composite); 3 = Auto through v8.5.0-rc3 (two passes for a frame whose
+// mask is not a HUD); 0 = every present, as through v8.0.3.
+// Ini only.
+inline constexpr uint32_t kPresentPreFg = 1;
+// 0 Auto: DLSS-G's shared color-space contract permits mixed storage formats;
+// compute lists use non-pixel shader reads. 1 retains the previous same-format,
+// direct-list contract. Ini only, for integrations that need the old path.
+inline constexpr uint32_t kPresentPreFgContract = 0;
+// DLSS-G motion-scale units: 0 Auto (pixel-sized declarations use pixels,
+// ambiguous values keep the old normalized interpretation), 1 Normalized,
+// 2 Pixels. Ini only, so a game's unusual convention can be forced.
+inline constexpr uint32_t kPresentMvecUnits = 0;
+// 0 (default, v7's behaviour): inline only.  1: after 60 DLSS-G evaluations
+// without a DLSS/RR evaluation, serve its frame through the Present path.  It
+// shipped on by default in v8.1.2-rc3..v8.5.0-rc2, where the FG
+// misclassification (FrameGenerationEvaluate) made every shared-block DLSS/RR
+// title look FG-only: Upscaled sessions flipped to Present and back (feature
+// re-creates, history resets) in GoWR, CONTROL, KCD2, MSFS 2024 and
+// Onimusha.  New routing stays opt-in until a field sitting shows it better.
+inline constexpr uint32_t kAutoFgFallback = 0;
+// NRVkStateRestore (v8.1, vulkan_path.hpp RestoreComputeState): 1 Auto =
+// shadow the game's Vulkan compute bind point and replay it after NR's
+// passes; 0 = leave it as the DLSS guide allows (the game re-binds).  Ini
+// only, read at load.
+inline constexpr uint32_t kVkStateRestore = 1;
 inline constexpr uint32_t kStackPasses = 1;
 // Production default (v5.3): stacked passes 2+ keep their temporal history
 // across frames like pass 1 - independent per-slot histories driven by the
@@ -1245,10 +1508,29 @@ inline constexpr uint32_t kStyle = 0;
 inline constexpr float kIntensity = 1.f;
 inline constexpr float kLocalTone = 1.f;
 inline constexpr float kLocalStructure = 1.f;
-// A negative value asks runtime 310.8 to make Skin follow Structure. Keep
-// -1 as the stored stock sentinel; independent steering sends it as 1 when
-// the Character mask is on. At Structure 1 those are the same stock output.
+// Character / skin (NRSkinStructure) is DLSSNR.SkinStructureStrength.  How
+// runtime 310.8 reads it (its evaluate-parameter parse, disassembled in rc11,
+// and measured on four game frames with faces - README "Character / skin"):
+//  - only while DLSSNR.UseAutoMask is 1 and no DLSSNR.ControlMask is bound.
+//    Otherwise the model gets no skin regions, the key is ignored, and
+//    Structure acts on the whole frame, faces included;
+//  - with the mask, the regions it finds get Skin and the rest
+//    LocalStructureStrength;
+//  - any NEGATIVE Skin means "skin follows Structure" (the runtime's value
+//    for an absent key), so at this default a Structure change moved faces
+//    as a Skin change would - the rc10 report;
+//  - above Structure 1 the model reads Skin less and less: the Skin 0-vs-1
+//    difference on faces, 0.17-0.40 stops at Structure 1, was 0.03-0.06 at
+//    1.2 on three frames (0.12 on the fourth) and 0.02-0.03 at 1.5 on all
+//    four.  Skin above 1 adds little (0.01-0.10 stops).
+// The stored default stays -1, "stock": at the default Structure 1 the
+// runtime uses 1 for it.  0 is the least the model does to skin, not a
+// neutral midpoint.  NRSkinIndependent decides what is sent for it.
 inline constexpr float kSkinStructure = -1.f;
+// Skin independent of Structure (NRSkinIndependent), SentSkinSteering.  On
+// by default; it acts only on a pass whose Character mask is on, the one
+// state in which the runtime reads Skin.  Off sends the stored values as
+// they are, as through rc10.
 inline constexpr bool kSkinIndependent = true;
 inline constexpr bool kAutoMask = false;
 inline constexpr bool kUiCorrection = false;
@@ -1270,7 +1552,9 @@ inline constexpr float kProxyAnchorNits = 4.f;
 inline constexpr float kPqCalibration = 1.f;
 // Source-interpretation overrides (advanced).  0 = infer from the resource
 // format (float -> linear HDR, R10G10B10A2 -> PQ, otherwise SDR).
-// NRSourceEncoding 1/2/3 force linear/PQ/SDR; NRLinearUnitNits > 0 declares
+// NRSourceEncoding 1/2/3 force SDR (display-referred sRGB-encoded values in
+// a float buffer, decoded to linear light) / scene-linear / PQ, the UI's
+// order (InterpretSourceUnits); NRLinearUnitNits > 0 declares
 // an absolute scRGB scaling (nits per 1.0); NRSourcePrimaries is accepted
 // and logged (the NR proxy is gamut-agnostic today - explicit gamut mapping
 // is future work).
@@ -1298,10 +1582,26 @@ inline constexpr float kChromaClampStops = 1.f;
 // correction g(m_P)/g(m_N) (harness: 0.004).  The default stays 0 until an
 // in-game A/B with readback; both modes feed the model an identical proxy.
 inline constexpr uint32_t kTransferMode = 0;
+// Style highlight guard (v8.0.1, the CONTROL Resonant field report): the
+// Natural/Cinematic DLSSNR styles carry a filmic tone look that darkens
+// bright regions (measured -0.44 stops on a near-white field area, read as
+// "the bottom quarter gets no neural rendering").  The resolve transfers
+// that edit undamped; this bounds the NEGATIVE luma edit above the Display
+// knee, in stops.  0 = off, the exact previous math (bit-identical); 2 =
+// no-op (the existing +/-2 bound).  Resolve-side like Chroma clamp and
+// TransferMode: next frame, no history reset.
+inline constexpr float kStyleHighlightGuard = 0.f;
 // The commit's dark-pedestal removal on Display-codec frames
 // (FramePedestalRemoval).  0 = Auto: skipped where the units are relative;
 // 1 = Always: the removal on every HDR frame, the behavior through rc7.
+// 2 = Smooth Auto: the Auto policy with a continuous dark-gate taper.
 inline constexpr uint32_t kDisplayPedestal = 0;
+// The SDR black-level restore (RunBlackLevelRestore, legacy_apply), ini-only
+// NRSdrBlackRestore.  0 = Auto: only blocks whose brightest untouched pixel
+// is near-black give back NR's lift (the v6 commit's dark gate, rc11);
+// 1 = Every block: the restore on every block, the behavior through rc10.
+// 2 = Smooth: the Auto dark range with a continuous taper at its cutoff.
+inline constexpr uint32_t kSdrBlackRestore = 0;
 // Neural-floor chroma guard on the divisor-family resolve (v6_common
 // UpgradeToneMap, Curve 2; ported from v6.6.0's C6, PLAN_REHAB_V7 section 8
 // item 8).  Where the model's value sits at the floor and the pixel is
@@ -1336,6 +1636,22 @@ inline constexpr uint32_t kNormGovernor = 2;
 // stops/s, so a 0.5 st/s release never outruns the game's own exposure.
 inline constexpr float kNormAttackStops = 4.f;
 inline constexpr float kNormReleaseStops = 0.5f;
+// Cut-aware Stable (NRNormCutAware, v7.0.0-rc11; 1 = on, 0 = the rc10
+// Stable path).  Three changes, each falling back to Stable when its signal
+// is absent:
+//   - a frame the meter cannot read (black, the end of a fade) holds the
+//     committed divisor instead of releasing toward 1 (v6_autoscale mode 3);
+//   - the game's DLSS Reset re-primes it (a snap to the first readable
+//     frame), unless the stream's previous Reset came under
+//     kNormResetQuietNs earlier: a title that sets Reset on every frame
+//     would otherwise run with no governor at all, so it keeps Stable's;
+//   - the per-second rates use the stream's real dt, with no 1/240 s floor
+//     (a second evaluate in one frame moves nothing, and more than 240
+//     evaluates a second no longer speeds the rates up).  The 0.1 s ceiling
+//     stays: after a stall the divisor moves at most 0.4 st up / 0.05 st
+//     down in one frame, never one unbounded step.
+inline constexpr bool kNormCutAware = true;
+inline constexpr int64_t kNormResetQuietNs = 250'000'000;
 // Rate limit in log2 stops per frame.  present_generation is this addon's
 // per-frame clock (there is no frame-time feed), so the bound is per frame:
 // 0.02 is ~1.2 stops/s at 60 Hz, comfortably faster than engine eye
@@ -1354,27 +1670,47 @@ inline constexpr uint32_t kFeedMode = 0;
 inline constexpr float kPassStrength = 1.f;
 inline constexpr bool kFollowInputRes = false;
 inline constexpr float kResolutionScale = 1.f;
-// Foveated NR (after-upscale path): off by default.  A 3000 x 1800 output-
-// pixel centre at full density, a 400 px smoothstep fall-off on all four
-// sides, half density (per axis) beyond.  Clamped per output resolution.
-inline constexpr bool kFoveation = false;
-inline constexpr uint32_t kFoveationWidth = 3000;
-inline constexpr uint32_t kFoveationHeight = 1800;
-inline constexpr uint32_t kFoveationFalloff = 400;
-inline constexpr float kFoveationEdge = 0.5f;
-// Config/overlay bounds for the pixel settings (the output clamps further).
-inline constexpr uint32_t kFoveationMaxPixels = 16384;
+// Output rect source (v8.0.0-rc2): 0 Auto - the create contract's
+// OutWidth/OutHeight decide, an evaluate block that declares a different
+// size loses (the KCD2 shape); 1 Declared - the evaluate block wins, the
+// v8.0.0 reading; 2 Resource - the whole output resource, through rc10.
+inline constexpr uint32_t kOutputRect = 0;
 inline constexpr uint32_t kToggleHotkey = VK_F6;
 inline constexpr uint32_t kScreenshotHotkey = VK_F5;
 // Per-stage GPU timestamp diagnostics around the injected chain
 // (gpu_timers.hpp).  Off by default: the frame path pays nothing until the
 // user (or a profiling session) asks for numbers.
 inline constexpr bool kGpuTimers = false;
-// The NR look stage (PLAN_NR_LOOK_V71.md): Shape result off, and every gain
+// NRCrashDump (v8.5.0-rc9, lastgasp.hpp dumps_on): a minidump beside the
+// crash log when the game crashes.  Off: a dump holds process memory, so the
+// player turns it on for a crash they will send.
+inline constexpr bool kCrashDump = false;
+// NRCostMeter (rc11): the same timestamps on one chain every 250 ms, so the
+// panel can say what NR costs the frame rate (the NR cost window).  On: a
+// player who loses a third of their frame rate to NR has to be able to see
+// it and the cheaper settings (a 57 -> 38 fps report was answered "it's the
+// settings").  A device whose timestamps cannot be set up turns it off for
+// the session, with one line (cost_meter_unavailable).
+inline constexpr bool kCostMeter = true;
+// The NR look stage (PLAN_NR_LOOK_V71.md): Adjust NR's look off, and every gain
 // the identity (look::Settings{}).  Off means the stage is never dispatched,
 // so the resolve reads the model's output bit for bit.
 inline constexpr bool kLookMode = false;
 inline constexpr look::Settings kLook{};
+// Detail stability (NRDetailStability, rc11): 0 Auto, 1 Off, 2 Always.  NR
+// re-decides its fine-detail edit every frame from DLSS's output, and DLSS's
+// sub-pixel detail differs from frame to frame, so the edit boils: in a
+// panning 3x foliage scene NR-on changed 66 % of pixels per frame against
+// 44 % for DLSS alone.  The mode runs the look's temporal filter on the
+// WHOLE edit, reprojected with the game's motion vectors, at a per-frame
+// blend weight.  Auto engages it on the after path when the game supplies
+// motion vectors, and leaves every other stream as it was.
+inline constexpr uint32_t kDetailStability = 0;
+// The per-frame blend weight of a new edit (1 = no filtering).  Measured on
+// the foliage scene's pans (3x and 1.5x, NR at 100 % and 50 %): 0.25 left
+// 1.5x at half NR resolution 0.9 points above DLSS alone, 0.15 puts every
+// shape below it; full resolution gives back about a point at 0.15.
+inline constexpr float kDetailStabilityAlpha = 0.15f;
 // NREditTrace: observe-only statistics of the model's edit, off.
 inline constexpr bool kEditTrace = false;
 // Per-pass model steering (group G): passes 2+ follow pass 1.
@@ -1383,15 +1719,60 @@ inline constexpr bool kPassFollow = true;
 }  // namespace defaults
 
 inline std::atomic_bool enabled = defaults::kEnabled;
-// NR insertion point.  false (default) = "after": NR runs on the game's DLSS
-// OUTPUT at display resolution.  true = "pre-SR": NR runs on the game's DLSS
-// INPUT color at render resolution BEFORE the game's evaluate, so the
-// NR network sees render-res color with resolution-matched depth/motion
-// guides and the game's own DLSS upscales the already-enhanced image.  The two paths
-// are mutually exclusive per frame; the pre-SR path additionally hard-requires
-// guide resources that exactly match the color dimensions (else it declines
-// for that frame and the game evaluates its own color).
-inline std::atomic_bool nr_before_upscale = defaults::kPreSr;
+// NR insertion point (NRHookPoint).  kHookUpscaled (default) = "after": NR
+// runs on the game's DLSS OUTPUT at display resolution.  kHookRender =
+// "pre-SR": NR runs on the game's DLSS INPUT color at render resolution
+// BEFORE the game's evaluate, so the NR network sees render-res color with
+// resolution-matched depth/motion guides and the game's own DLSS upscales the
+// already-enhanced image; it hard-requires guide resources that exactly match
+// the color dimensions (else it declines for that frame and the game
+// evaluates its own color).  kHookPresent (rc11): NR runs on the swapchain's
+// back buffer at the present, before ReShade's effects and overlay, with the
+// DLSS guides captured at the evaluate (present_path.hpp).  The three are
+// mutually exclusive per frame.
+inline constexpr uint32_t kHookUpscaled = 0;
+inline constexpr uint32_t kHookRender = 1;
+inline constexpr uint32_t kHookPresent = 2;
+inline std::atomic_uint32_t hook_point = defaults::kHookPoint;
+inline std::atomic_uint32_t auto_fg_fallback = defaults::kAutoFgFallback;
+inline std::atomic_bool auto_fg_fallback_active{false};
+// The pre-SR selection as the evaluate paths ask for it: a view of
+// hook_point, so there is one stored insertion point.
+struct PreSrSelection {
+  bool load(std::memory_order order = std::memory_order_seq_cst) const {
+    return hook_point.load(order) == kHookRender && !screenshot::WantsFinalPresent();
+  }
+};
+inline constexpr PreSrSelection nr_before_upscale{};
+// The Present hook point's settings (defaults:: explains each).
+inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
+inline std::atomic_uint32_t present_encoding = defaults::kPresentEncoding;
+inline std::atomic<float> present_white_nits = defaults::kPresentWhiteNits;
+inline std::atomic_uint32_t present_white_source = defaults::kPresentWhiteSource;
+inline std::atomic_bool present_ui_correction = defaults::kPresentUiCorrection;
+// The Present hook point as the evaluate hooks and the reporting sites ask
+// for it: selected AND in a session it serves.  A Direct3D 11 session is
+// served on the native route only (present_path.hpp RunPresentPath, through
+// the bridge); on the foreign route the D3D12 evaluates are a third-party
+// tool's, no present runs NR for them, so they keep the Upscaled hook point,
+// and under DX11Source=off (the route stays undecided) the addon is inert.
+// The verdict, the card and the DLSS hint follow it: the D3D12-only build
+// once reported path=present while the D3D11 bridge ran the Upscaled path
+// on 239 of 240 evaluates.
+inline bool PresentHookServes(bool include_auto = true) {
+  // Vulkan (v8.1): the Present hook point has no Vulkan path; the evaluates
+  // keep Upscaled (vulkan_path.hpp counts vk[present_fallback=]).
+  return (hook_point.load(std::memory_order_relaxed) == kHookPresent
+          || (include_auto && auto_fg_fallback_active.load(std::memory_order_relaxed))
+          || screenshot::WantsFinalPresent())
+         && !vulkan_present_seen.load(std::memory_order_relaxed)
+         && (!D3D11OnlySession() || Dx11NativeRoute());
+}
+inline std::atomic_uint32_t present_frames = defaults::kPresentFrames;
+inline std::atomic_uint32_t present_fg_source = defaults::kPresentFgSource;
+inline std::atomic_uint32_t present_pre_fg = defaults::kPresentPreFg;
+inline std::atomic_uint32_t present_pre_fg_contract = defaults::kPresentPreFgContract;
+inline std::atomic_uint32_t present_mvec_units = defaults::kPresentMvecUnits;
 // Global hotkeys (Windows virtual-key codes, persisted in [RenoDX.DLSS5] as
 // NRToggleKey / NRScreenshotKey).  F6 is the default NR toggle because F5
 // belongs to the screenshot pair.  hotkey_capture_target arms the overlay's
@@ -1407,6 +1788,11 @@ inline std::atomic_uint32_t hotkey_capture_target = 0;
 // ReShade's overlay is open (OnReshadeOpenOverlay): the HUD hides and the
 // hotkeys switch from GetAsyncKeyState to ReShade's own input.
 inline std::atomic_bool hud_overlay_open{false};
+// ReShade's live effect runtimes, for the overlay listeners (see OnPresent).
+// Guarded by overlay_listener_mutex, which is also held while they change.
+inline std::mutex overlay_listener_mutex;
+inline std::vector<reshade::api::effect_runtime*> live_effect_runtimes;
+inline std::atomic_bool logged_overlay_frozen{false};
 // The ImGui frame in which OnOverlay found this addon's window floating at a
 // size no one would pick, or -1 (OnDockOverlayWindow docks it; see there).
 inline std::atomic_int overlay_window_stranded{-1};
@@ -1416,6 +1802,9 @@ inline std::atomic_uint32_t overlay_dock_step{0};
 // NRGpuTimers: per-stage GPU timestamps for the injected chain (see
 // gpu_timers.hpp).  Diagnostic instrumentation, not a behavior knob.
 inline std::atomic_bool gpu_timers_enabled = defaults::kGpuTimers;
+// NRCostMeter: the stage timers on one chain per kCostSampleNs (the NR cost
+// window, beside the telemetry window).
+inline std::atomic_bool cost_meter_enabled = defaults::kCostMeter;
 // Global history-reset epoch (v5.3).  Advances once for every event that
 // must reset every stream's temporal history (startup, globally signaled
 // scene cut, codec/style/config change).  Each slot carries the epoch it has
@@ -1506,23 +1895,73 @@ inline std::atomic<float> look_highlights = defaults::kLook.highlights;
 inline std::atomic<float> look_tone = defaults::kLook.tone;
 inline std::atomic<float> look_detail = defaults::kLook.detail;
 inline std::atomic<float> look_halo = defaults::kLook.halo;
+inline std::atomic<float> look_halo_bright = defaults::kLook.halo_bright;
 inline std::atomic<float> look_detail_radius = defaults::kLook.detail_radius;
 inline std::atomic_uint32_t look_stabilize = defaults::kLook.stabilize;
 inline std::atomic<float> look_stabilize_ms = defaults::kLook.stabilize_ms;
 inline std::atomic_bool look_stabilize_detail = defaults::kLook.stabilize_detail;
 inline std::atomic_uint32_t look_upsample = defaults::kLook.upsample;
+// Whether the last look snapshot fed NR the area input (NRLookUpsample 3):
+// 0 no, 1 yes, 2 none taken yet (LookSettingsSnapshot).
+inline std::atomic_uint32_t look_area_input_applied = 2;
+inline std::atomic_uint32_t detail_stability = defaults::kDetailStability;
 inline std::atomic_bool edit_trace_enabled = defaults::kEditTrace;
 // Latched when the look's programs or surfaces could not be created: the
 // look (and the trace) stay off for the session, NR runs on without them.
 inline std::atomic_bool look_unavailable = false;
 // Look stage counters (telemetry and the support report): shaped passes,
-// transported passes, traced passes, history restarts, and frames that ran
-// the temporal filter without motion because the ring was full.
+// passes Detail stability filtered, transported passes, traced passes,
+// history restarts, motion ring entries recycled for a new motion-vector
+// resource, and frames that ran the temporal filter without motion because
+// the ring was full with no entry provably idle.
 inline std::atomic_uint64_t look_shaped_passes{0};
+inline std::atomic_uint64_t look_stability_passes{0};
 inline std::atomic_uint64_t look_transport_passes{0};
 inline std::atomic_uint64_t look_traced_passes{0};
 inline std::atomic_uint64_t look_history_restarts{0};
+inline std::atomic_uint64_t look_motion_ring_recycled{0};
 inline std::atomic_uint64_t look_motion_ring_full{0};
+// The health ledger's motion rows (health.hpp): Look passes with Stabilize
+// on, with it set to Motion, and of those the passes that ran without motion
+// vectors for ANY reason (ring full, no history, no grid); and every game
+// DLSS evaluate an insertion point looked for motion vectors on, the ones
+// that had none, and the after-path ones whose declared motion window
+// overruns its texture (per evaluate: the contract note logs one).
+inline std::atomic_uint64_t look_stabilized_passes{0};
+inline std::atomic_uint64_t look_motion_wanted_passes{0};
+inline std::atomic_uint64_t look_motion_missing_passes{0};
+inline std::atomic_uint64_t motion_checked_evaluates{0};
+inline std::atomic_uint64_t motion_missing_evaluates{0};
+inline std::atomic_uint64_t motion_misfit_evaluates{0};
+inline void CountMotionPresence(bool present) {
+  motion_checked_evaluates.fetch_add(1, std::memory_order_relaxed);
+  if (!present) motion_missing_evaluates.fetch_add(1, std::memory_order_relaxed);
+}
+// Guide-contract counters (rc11, ReportGuideContract), in evaluates: vectors
+// read at display resolution (MVLowRes unset); MVLowRes unset but the
+// resources say render grid, render window kept (degraded); MV scale absent
+// or unusable, read as DLSS's 1.0; a partial DLSS output rect honoured; a
+// declared output rect clamped to the resource (degraded); the evaluate
+// block declaring a different output size than the create contract, the
+// create contract wins (rc2, the KCD2 shape); an exposure
+// texture the feed cannot read, shape or format (degraded: feed v1); and
+// MVJittered vectors, which NR has no jitter key to correct (degraded); and
+// the v8-hardening overrun readouts: the game's base+window extending past
+// the motion or depth resource, counted and named on the guide contract line
+// with nothing clamped - NR keys off the actual resources, and clamping is a
+// behavior change no reproduced field failure justifies (compatibility
+// policy).  Printed as guide[...] on the telemetry line once any is nonzero.
+inline std::atomic_uint64_t guide_mv_display_frames{0};
+inline std::atomic_uint64_t guide_mv_contradiction_frames{0};
+inline std::atomic_uint64_t guide_mv_scale_absent_frames{0};
+inline std::atomic_uint64_t guide_mv_scale_invalid_frames{0};
+inline std::atomic_uint64_t guide_out_rect_frames{0};
+inline std::atomic_uint64_t guide_out_rect_clamped_frames{0};
+inline std::atomic_uint64_t guide_out_declared_disagree{0};
+inline std::atomic_uint64_t guide_exposure_unreadable_frames{0};
+inline std::atomic_uint64_t guide_mv_jittered_frames{0};
+inline std::atomic_uint64_t guide_mv_window_outside_frames{0};
+inline std::atomic_uint64_t guide_depth_window_outside_frames{0};
 // Opt-in chained temporal history (v5.2): with the toggle ON, stacked passes
 // 2+ keep their temporal history like pass 1 (the documented NVIDIA warning
 // is that Reset on every frame causes temporal flicker); OFF (default) is the
@@ -1536,31 +1975,9 @@ inline std::atomic_bool chained_temporal_history = defaults::kChainedHistory;
 // avoids the low-res Color contract the signed runtime rejects outright.
 inline std::atomic_bool nr_follow_input_res = defaults::kFollowInputRes;
 inline std::atomic<float> nr_resolution_scale = defaults::kResolutionScale;
-// Foveated NR working grid (foveation.hpp), after-upscale path only: the
-// working image is warped per axis - density 1 (relative to the resolution
-// above) inside a centre zone of width x height OUTPUT pixels, a smoothstep
-// fall-off of `falloff` pixels on every side, `edge` beyond - and NR runs
-// once on it with warped guides.  Pre-SR keeps the uniform grid.
-inline std::atomic_bool nr_foveation = defaults::kFoveation;
-inline std::atomic_uint32_t nr_foveation_width = defaults::kFoveationWidth;
-inline std::atomic_uint32_t nr_foveation_height = defaults::kFoveationHeight;
-inline std::atomic_uint32_t nr_foveation_falloff = defaults::kFoveationFalloff;
-inline std::atomic<float> nr_foveation_edge = defaults::kFoveationEdge;
-
-// The grid for an output of width x height (uniform when off, when the
-// centre covers the screen, or when it would save under 5% of the NR
-// pixels).  Snapshot once per evaluate: the encode, guides, NR, look and
-// resolve of one frame must agree on it.
-inline foveation::Grid CurrentFoveation(
-    uint32_t width, uint32_t height, foveation::Inactive* why = nullptr) {
-  return foveation::MakeGrid(
-      nr_foveation.load(),
-      {.center_width = nr_foveation_width.load(),
-       .center_height = nr_foveation_height.load(),
-       .falloff = nr_foveation_falloff.load(),
-       .edge = nr_foveation_edge.load()},
-      width, height, why);
-}
+// NROutputRect (ini-only, defaults::kOutputRect above): which contract names
+// the DLSS output rect NR reads and writes.
+inline std::atomic<uint32_t> nr_output_rect = defaults::kOutputRect;
 // An overlay resolution commit arms this so the next evaluation applies the
 // new working dimensions immediately, without the kContractDebounceFrames
 // settle window (that window protects against game-driven contract
@@ -1583,23 +2000,29 @@ inline std::atomic<float> color_strength = defaults::kColorStrength;
 // v9 Phase 6 bounded log-space transfer (see defaults).
 inline std::atomic<float> chroma_clamp_stops = defaults::kChromaClampStops;
 inline std::atomic<uint32_t> transfer_mode = defaults::kTransferMode;
+// Style highlight guard bound (see defaults), stops.
+inline std::atomic<float> style_highlight_guard = defaults::kStyleHighlightGuard;
 inline std::atomic<uint32_t> display_pedestal = defaults::kDisplayPedestal;
-// The last evaluated frame had nothing for HDR Transfer Strength to scale
-// (a Display frame without the pedestal removal): the panel greys it out.
-inline std::atomic_bool transfer_strength_inert = false;
+inline std::atomic<uint32_t> sdr_black_restore = defaults::kSdrBlackRestore;
+// Why the last evaluated frame had nothing for HDR Transfer Strength to
+// scale, for the panel to grey it out with the reason: 0 it scales, 1 a
+// Display frame without the pedestal removal, 2 an SDR frame.
+inline std::atomic<uint32_t> transfer_strength_inert = 0u;
 inline std::atomic_bool neural_floor_guard = defaults::kNeuralFloorGuard;
 // Normalization governor mode and its rate limits (see defaults).
 inline std::atomic<uint32_t> norm_governor = defaults::kNormGovernor;
 inline std::atomic<float> norm_slew_stops = defaults::kNormSlewStops;
 inline std::atomic<float> norm_attack_stops = defaults::kNormAttackStops;
 inline std::atomic<float> norm_release_stops = defaults::kNormReleaseStops;
+inline std::atomic_bool norm_cut_aware = defaults::kNormCutAware;
 // Counts the frames the governor adopted a candidate outright instead of
-// slewing (workset creation, reset-epoch advance, game-signalled cut).  CPU
-// side because every input to the decision is CPU side; the committed value
-// itself never leaves the GPU.
+// slewing (a stream's first governed frame, reset-epoch advance,
+// game-signalled cut).  CPU side because every input to the decision is CPU
+// side; the committed value itself never leaves the GPU.
 inline std::atomic_uint64_t norm_snap_count{0};
 // The same snaps by reason (a frame can carry several): first governed frame
-// of a workset, epoch advance, and the game's own NGX Reset flag.
+// of a stream, epoch advance, and the game's own NGX Reset flag (Slew, and
+// cut-aware Stable outside a Reset burst).
 inline std::atomic_uint64_t norm_snap_prime{0};
 inline std::atomic_uint64_t norm_snap_epoch{0};
 inline std::atomic_uint64_t norm_snap_reset{0};
@@ -1623,16 +2046,37 @@ inline uint64_t worksets_retired = 0;
 // game changed geometry or the session ended.  The difference matters:
 // this is the only path that retires a workset that is still current.
 inline uint64_t worksets_evicted = 0;
-// One-shot latch for the thrash warning beside it.  Not reset per session
-// because there is only ever one session per process.
-inline bool logged_workset_thrash = false;
+// Worksets the pool re-keyed to a new output (or pre-SR color) instead of
+// evicting: `worksets[... recycled=N]`.
+inline uint64_t worksets_recycled = 0;
+// The peak of own_mib[live=] since the previous telemetry line
+// (`own_mib[... live_max=]`, rc5): live bytes rise only when EnsureWorkset
+// builds a new workset, so the peak is sampled there and at each line.  AW2
+// (rc4) held 4 x 397 MiB for about 4 s between two lines that read 795 and
+// 397 MiB.
+inline uint64_t live_bytes_max = 0;
+// Game feature creates that returned a handle still on record, i.e. whose
+// release never reached the addon (RegisterCreatedFeatureLocked):
+// `ngx[... over_live=N]`, 0 in a healthy session.
+inline uint64_t features_created_over_live = 0;
 // One-shot latches for the recycle and second-workset lines (EnsureWorkset).
 inline bool logged_workset_recycle = false;
 inline bool logged_second_workset = false;
+// One-shot latch for the style tone-look advisory (the model parameter log).
+inline bool style_tone_advisory_logged = false;
 inline uint64_t worksets_released = 0;
+// Release lines emitted for retired worksets (DrainRetiredResources /
+// FlushRetiredResources), capped: a session retires a handful, a thrashing
+// one must not line-spam.  A fault log without these lines now says the
+// memory was still held when the log ended.
+inline uint32_t worksets_released_logged = 0;
 inline uint64_t nr_features_created = 0;
 inline uint64_t nr_features_retired = 0;
 inline uint64_t nr_features_released = 0;
+// NR features retired with no exact submission proof: the queue tracker was
+// not live, so only the every-queue lease can release them (TIME-09).  Zero
+// in a session whose queue hook installed; telemetry lifecycle[nr_on_lease=].
+inline uint64_t nr_features_retired_on_lease = 0;
 inline uint32_t next_workset_id = 1;
 
 // Per-pass strength lookups (stack pass index, 0-based).  Pass 1 IS the
@@ -1665,37 +2109,90 @@ inline T PassModel(uint32_t pass_index, const std::atomic<T>& pass_one,
       ? pass_one.load()
       : passes[pass_index - 1].load();
 }
+// What one pass sends the model for Structure and Character / skin.  With
+// Skin independent of Structure on and the pass's Character mask on:
+//  - Skin is sent as the player set it, and the stored "stock" (any
+//    negative) as 1, the value the runtime itself used for it at the default
+//    Structure 1.  The runtime's own reading of a negative Skin is "follow
+//    Structure", which made every Structure change move faces;
+//  - Structure is sent at most 1: above 1 the model reads Skin less and less
+//    (hardly at all by 1.5), and Structure 1.5-2 adds only about 2 % detail
+//    to the rest of the frame (none on one of four frames; README
+//    "Character / skin").
+// The defaults (Structure 1, stock) therefore send what rc10 sent.  Below
+// Structure 1 faces still move with Structure more than the rest does
+// (1.4-4x on four game frames): that is the model's own Structure input,
+// which no Skin value undoes.  Off, or with the mask off, the stored values
+// go out unchanged.
+struct SkinSteering {
+  float structure;
+  float skin;
+};
+inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask) {
+  if (!auto_mask || !skin_independent.load()) return {structure, skin};
+  return {(std::min)(structure, 1.f), skin < 0.f ? 1.f : skin};
+}
 // The look values one chain shapes with, read once so every pass of a frame
 // sees the same ones while the overlay may be changing them.  With Shape
 // result off every gain is the identity, and Upsampling still applies: it
 // is how NR's edit reaches the output resolution, not a look (rc5; through
 // rc4 it needed the look on).
-inline look::Settings LookSettingsSnapshot() {
-  if (!look_mode.load()) return {.upsample = look_upsample.load()};
-  return {
-      .strength = look_strength.load(),
-      .brighten = look_brighten.load(),
-      .darken = look_darken.load(),
-      .max_brighten = look_max_brighten.load(),
-      .max_darken = look_max_darken.load(),
-      .colour = look_colour.load(),
-      .hue = look_hue.load(),
-      .max_colour = look_max_colour.load(),
-      .shadows = look_shadows.load(),
-      .midtones = look_midtones.load(),
-      .highlights = look_highlights.load(),
-      .tone = look_tone.load(),
-      .detail = look_detail.load(),
-      .halo = look_halo.load(),
-      .detail_radius = look_detail_radius.load(),
-      .stabilize = look_stabilize.load(),
-      .stabilize_ms = look_stabilize_ms.load(),
-      .stabilize_detail = look_stabilize_detail.load(),
-      .upsample = look_upsample.load(),
-  };
+//
+// Detail stability (rc11) rides on the snapshot: with the player's own
+// Stabilize off, NRDetailStability puts the temporal filter on the whole
+// edit at a per-frame weight.  `auto_engages`: this stream is one Auto
+// filters (the after path with the game's motion vectors).  The player's
+// Stabilize, when on, is left exactly as set.
+inline look::Settings LookSettingsSnapshot(bool auto_engages) {
+  look::Settings settings{.upsample = look_upsample.load()};
+  // Upsampling modes 0-2 differ only after the model; the area input (3)
+  // changes what the model is fed, so only crossing that boundary restarts
+  // its history.  Checked where the value is used, so a reset-all or an
+  // ini reload counts as well as the menu (v8.5.0-rc4; through rc3 every
+  // Upsampling change restarted it, NRLookUpsample was kHistory).
+  const uint32_t area = settings.upsample == look::kUpsampleAreaInput ? 1u : 0u;
+  if (const uint32_t before = look_area_input_applied.exchange(area, std::memory_order_relaxed);
+      before != 2u && before != area) {
+    RequestHistoryReset();
+  }
+  if (look_mode.load()) {
+    settings = {
+        .strength = look_strength.load(),
+        .brighten = look_brighten.load(),
+        .darken = look_darken.load(),
+        .max_brighten = look_max_brighten.load(),
+        .max_darken = look_max_darken.load(),
+        .colour = look_colour.load(),
+        .hue = look_hue.load(),
+        .max_colour = look_max_colour.load(),
+        .shadows = look_shadows.load(),
+        .midtones = look_midtones.load(),
+        .highlights = look_highlights.load(),
+        .tone = look_tone.load(),
+        .detail = look_detail.load(),
+        .halo = look_halo.load(),
+        .halo_bright = look_halo_bright.load(),
+        .detail_radius = look_detail_radius.load(),
+        .stabilize = look_stabilize.load(),
+        .stabilize_ms = look_stabilize_ms.load(),
+        .stabilize_detail = look_stabilize_detail.load(),
+        .upsample = look_upsample.load(),
+    };
+  }
+  const uint32_t stability = detail_stability.load();
+  if (settings.stabilize == 0u && (stability == 2u || (stability == 0u && auto_engages))) {
+    settings.stabilize = 2u;
+    settings.stabilize_detail = true;
+    settings.stabilize_alpha = defaults::kDetailStabilityAlpha;
+  }
+  return settings;
 }
 inline std::atomic_uint32_t last_result = NVSDK_NGX_Result_FAIL_NotInitialized;
 inline std::atomic_uint64_t successful_evaluations = 0;
+// v8.5.0-rc4: SteadyNowNs of the D3D12 path's last NR pass (inline or
+// pre-SR), 0 before one.  The Vulkan hook yields to a DX11 bridge add-on's
+// D3D12 re-issue only while it is recent (vulkan_path.hpp).
+inline std::atomic_int64_t d3d12_nr_success_ns{0};
 // v6 audit issue 23: a bypass frame (hard-invalid evidence, or an
 // all-zero-strength chain that copies through) is NOT a successful NR frame;
 // count it separately so "Successful NR frames" means model evaluations.
@@ -1707,11 +2204,20 @@ inline std::atomic_uint32_t active_features = 0;
 // other rung in the ladder is cumulative; see funnel.hpp for what reading
 // the live count instead cost.
 inline std::atomic_bool nr_feature_ever_ready = false;
+// The last NR evaluate's working size and its reference (the DLSS output
+// after upscaling, the render resolution before it).
 inline std::atomic_uint32_t last_input_width = 0;
 inline std::atomic_uint32_t last_input_height = 0;
 inline std::atomic_uint32_t last_output_width = 0;
 inline std::atomic_uint32_t last_output_height = 0;
+// The game's render area over its DLSS output area, from the last NR
+// evaluate after upscaling (the path that sees both); 0 until one ran.  The
+// Faster estimates need it to price a move between the insertion points.
+inline std::atomic<float> dlss_render_share{0.f};
 inline std::atomic_uint64_t intercepted_creates = 0;
+// Game creates that entered a hooked copy while a teardown held
+// `shutting_down` and so went unrecorded (HookedCreateFeatureSlot, F3).
+inline std::atomic_uint64_t ngx_creates_in_teardown = 0;
 // One-shot diagnostics: a game can route NGX through a different module copy
 // than the one hooked, so the first interception is logged to prove calls
 // actually pass through the hooked exports.  Create and skip logging is
@@ -1719,6 +2225,10 @@ inline std::atomic_uint64_t intercepted_creates = 0;
 // game's DLSS/RR, and a later DLSSG (frame generation) or DeepDVC create is
 // exactly the event a field log must not hide.
 inline std::atomic_uint32_t logged_create_ids = 0;
+// A late-installed hook can miss CreateFeature and register DLSS lazily
+// from EvaluateFeature (the Feeder helper does this). Hints must accept
+// that evidence too, even when NR itself cannot inject that frame.
+inline std::atomic_bool ngx_dlss_evaluate_seen{false};
 // One-shot RESULT line per feature ID (v6.5.3, 007 First Light field log):
 // that session's last line was this wrapper's "intercepted" line, so whether
 // the runtime's own create ever returned was unknowable from the log.  The
@@ -1728,6 +2238,41 @@ inline std::atomic_uint32_t logged_create_result_ids = 0;
 inline std::atomic_bool logged_first_evaluate = false;
 inline std::atomic_uint32_t streamline_hook_attempts = 0;
 inline std::atomic_bool logged_no_streamline = false;
+// Hook-surface tallies, stated by the telemetry line's hooks[...] group only
+// in a session where one of them is non-zero (every other line is
+// unchanged).  Each counts a degraded path that used to be silent:
+//   partial        NGX module copies with a resolved export Detours could
+//                  not attach: calls through it pass by without NR
+//   stale          detoured copies whose image was unloaded, reloaded or
+//                  restored under the detour; released so the image mapped
+//                  now is hooked again
+//   full           copies refused because every slot of their API was taken
+//   foreign        detours found under another hooker's patch at removal:
+//                  left in place and passed through, never overwritten
+//   stranded       of those, trampolines that could not be passed through
+//                  (the other hooker's chain still enters this addon)
+//   unknown        nvngx* copies detoured by the module scan whose name is
+//                  not a known NGX core or DLSS plugin
+//   sl_missing     Streamline loaded but its implementation not hookable
+//                  (sl.common without slGetPluginFunction, or not 2.x)
+//   sl_free        slFreeResources calls that released an NR stream
+//   sl_frame_miss  Streamline evaluates whose frame had no tags of its own
+//                  while other frames' tags were held
+//   overlay_frozen presents on which the overlay listeners could not change
+//                  because a second ReShade effect runtime was live
+struct HookSurfaceCounters {
+  std::atomic_uint64_t partial{0};
+  std::atomic_uint64_t stale{0};
+  std::atomic_uint64_t full{0};
+  std::atomic_uint64_t foreign{0};
+  std::atomic_uint64_t stranded{0};
+  std::atomic_uint64_t unknown{0};
+  std::atomic_uint64_t sl_missing{0};
+  std::atomic_uint64_t sl_free{0};
+  std::atomic_uint64_t sl_frame_miss{0};
+  std::atomic_uint64_t overlay_frozen{0};
+};
+inline HookSurfaceCounters hook_surface;
 inline std::atomic_uint64_t intercepted_evaluations = 0;
 // R1 funnel accounting.  `intercepted_evaluations` is the RAW count - every
 // evaluate that reached a hook, including ones that were never ours - and it
@@ -1902,13 +2447,47 @@ inline void RecordInjectionCpu(int64_t started_ns) {
 inline std::atomic<int64_t> last_present_steady_ns = 0;
 inline std::atomic<int64_t> last_synthetic_tick_ns = 0;
 inline std::atomic_bool synthetic_tick_active = false;
-// No present event for this long while NGX evaluates continue counts as
-// starvation.  Synthetic ticks then pace at most once per ~2 ms so
-// multi-feature or dual-export frames collapse into a single tick.
+// Outermost game evaluates since the last present event (OnPresent zeroes it).
+inline std::atomic_uint32_t evaluates_since_present = 0;
+// No present event for this long AND for this many outermost evaluates
+// counts as starvation.  Synthetic ticks then pace at most once per ~2 ms so
+// multi-feature or dual-export frames collapse into a single tick.  TIME-11:
+// with the time bound alone every hitch over 250 ms (a load, a shader
+// compile: 9 in one Townfall log, 6 in MSFS) fired a "present events
+// starved" episode although presents had not stopped - a hitch is ONE frame
+// with its one or two evaluates, a starved present path is evaluates that
+// keep coming.  8 is four frames of a two-feature title.
 inline constexpr int64_t kPresentStarvationNs = 250'000'000;
+inline constexpr uint32_t kPresentStarvationEvaluates = 8;
 inline constexpr int64_t kSyntheticTickMinIntervalNs = 2'000'000;
+// The game-is-leaving latch (v8.0.1, the 2026-09-25 RTX 5090 crash report);
+// the policy comment and UpdateShutdownQuiesce live with RunLifecycleTick.
+// State sits here because EmitTelemetry reports it (worksets[... quiesce=N]).
+inline constexpr int64_t kQuiesceResetWindowNs = 2'000'000'000;
+// A present at this cadence or faster is a living game: any real frame rate
+// is far below it, while the shutdown trickle in the fault logs presented
+// seconds apart between starved windows.
+inline constexpr int64_t kQuiesceHealthyPresentNs = 500'000'000;
+inline std::atomic_bool shutdown_quiesce_enabled{true};
+inline std::atomic_bool shutdown_quiesce_latched{false};
+inline std::atomic_uint32_t shutdown_quiesce_arms{0};
 // Defined with the OnPresent lifecycle below; the NGX evaluate hooks call it.
 inline void NgxLifecycleTick();
+// The Present hook point's evaluate side (present_path.hpp), called by the
+// evaluate hooks under runtime_mutex after the game's real evaluate.
+inline bool PresentTakesEvaluate();
+inline void CapturePresentGuides(
+    ID3D12GraphicsCommandList* command_list,
+    const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters,
+    D3D12_RESOURCE_STATES motion_state,
+    D3D12_RESOURCE_STATES depth_state);
+inline void CapturePresentGuides11(
+    ID3D11DeviceContext* context,
+    const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters);
+inline void PreservePresentCaptureProof(
+    const void* marker, const std::vector<submission::GenerationSubmission>& submissions);
 
 // Multi-pass admission: returns false when a pass from `handle` on `resource`
 // must stay skipped for this present (map is cleared per present).  The pass
@@ -1948,17 +2527,93 @@ inline bool AdmitOutputPass(const ID3D12Resource* resource, const void* handle) 
   return true;
 }
 
+// processed_outputs is read only by OutputPassAllowed, which only the
+// per-present mode calls: under the default per-evaluate mode the map write
+// (a node and a vector allocation per output per present) was never read.
 inline void RecordOutputPass(const ID3D12Resource* resource, const void* handle) {
-  processed_outputs[resource].push_back(handle);
+  if (dedupe_mode.load(std::memory_order_relaxed) == kDedupePerPresent) {
+    processed_outputs[resource].push_back(handle);
+  }
   evaluate_chain.MarkInjected(resource);
 }
 
 inline decltype(&slEvaluateFeature) real_streamline_evaluate = nullptr;
 inline decltype(&slSetTag) real_streamline_set_tag = nullptr;
 inline decltype(&slSetTagForFrame) real_streamline_set_tag_for_frame = nullptr;
+// slFreeResources is implemented per feature plugin: [0] sl.dlss, [1]
+// sl.dlss_d (DLSS-RR).  Each detour calls its own plugin's original.
+inline decltype(&slFreeResources) real_streamline_free[2] = {};
+// detour_guard records, in kStreamlineHooks order.
+inline detour_guard::Record streamline_records[5];
 
 inline void Log(reshade::log::level level, const std::string& message) {
   reshade::log::message(level, ("DLSS5 Generic: " + message).c_str());
+}
+
+// ---- NR's cost, as the player sees it (rc11, NRCostMeter) -------------------
+// The evaluate hooks time one NR chain per kCostSampleNs (BeginChainTimers);
+// the lifecycle tick folds the published chain times and the present
+// intervals into windows of kCostWindowNs (TickNrCost) and publishes three
+// numbers.  nr_cost_gpu_ms: NR's GPU time per NR evaluate (the mean sampled
+// chain), the number the panel states.  nr_cost_present_ms: NR's GPU time
+// per presented frame, chain x evaluates / presents: two NR chains a frame
+// cost twice, and under frame generation two presents share one chain, so
+// frame_ms - present_ms is the frame time without NR either way - when the
+// GPU is what limits the frame, which is why every place that shows it says
+// "estimate".  nr_cost_frame_ms: the mean present interval.  The per-present
+// figure is NOT what NR costs: AW2 (rc4, DLSS-G, NR toggled in the window)
+// read 0.8 ms "per frame" over 4,891 presents and 854 evaluates while one
+// evaluate cost 4.1 ms, which is why the panel states the per-evaluate time
+// (rc5).  Presents with NR off (F6) are left out of the window: their
+// frames carry no NR, and counting them diluted both numbers.  Measured at
+// 4K on the e2e host (README, Performance): the GPU-bound frame moves by
+// NR's chain time to within 0.1 ms.  0 = not measured: the meter off, no
+// timestamps on this device, NR idle or off, or presents too few to pace.
+// The window is runtime_mutex's; the overlay and the health ledger read the
+// atomics.
+inline constexpr int64_t kCostSampleNs = 250'000'000;
+inline constexpr int64_t kCostWindowNs = 1'000'000'000;
+inline std::atomic<float> nr_cost_gpu_ms{0.f};
+inline std::atomic<float> nr_cost_present_ms{0.f};
+inline std::atomic<float> nr_cost_frame_ms{0.f};
+inline bool cost_meter_unavailable = false;
+inline int64_t cost_sample_due_ns = 0;
+struct CostWindow {
+  int64_t start_ns = 0;
+  uint64_t start_evals = 0;
+  uint32_t presents = 0;  // with NR on
+  double frame_ms = 0.0;  // sum of those presents' intervals
+  double chain_ms = 0.0;  // sum of the sampled chains
+  uint32_t samples = 0;
+};
+inline CostWindow cost_window;
+// The last window's mean chain, carried into a window without a sample.
+inline double cost_chain_ms = 0.0;
+inline uint64_t cost_seen_published = 0;
+
+// Starts this chain's stage timers when it is timed (evaluate hooks,
+// runtime_mutex): every chain under NRGpuTimers, one per kCostSampleNs under
+// NRCostMeter.  A device whose timestamps cannot be set up turns the meter
+// off for the session with one line - the cost stays unmeasured, NR runs as
+// before - and profiling keeps trying, as it always has.
+inline bool BeginChainTimers(ID3D12GraphicsCommandList* command_list, ID3D12Device* device,
+                             const char* path, uint32_t width, uint32_t height) {
+  const bool profiling = gpu_timers_enabled.load(std::memory_order_relaxed);
+  const int64_t now_ns = SteadyNowNs();
+  if (!profiling
+      && (!cost_meter_enabled.load(std::memory_order_relaxed) || cost_meter_unavailable
+          || now_ns < cost_sample_due_ns)) {
+    return false;
+  }
+  cost_sample_due_ns = now_ns + kCostSampleNs;
+  if (gpu_timers::Begin(command_list, device, path, width, height)) return true;
+  if (!profiling && !cost_meter_unavailable) {
+    cost_meter_unavailable = true;
+    Log(reshade::log::level::warning,
+        "NR cost meter: GPU timestamps could not be set up on this device, so the"
+        " panel cannot show what NR costs; NR itself is unaffected (NRCostMeter)");
+  }
+  return false;
 }
 
 // Logs the first foreign-producer signal of each kind; only a strong one
@@ -2007,7 +2662,10 @@ inline bool NrWaitsForTeardown(ID3D12GraphicsCommandList* command_list) {
         renodx::utils::directx::SameNativeObject(direct_device, device);
     device->Release();
   }
-  if (!same_device) return true;
+  if (!same_device) {
+    teardown_other_device_waiting.store(true, std::memory_order_release);
+    return true;
+  }
   if (teardown_pending.exchange(false, std::memory_order_acq_rel)) {
     Log(reshade::log::level::info,
         "the game kept rendering on the device NR was initialized on after"
@@ -2015,6 +2673,37 @@ inline bool NrWaitsForTeardown(ID3D12GraphicsCommandList* command_list) {
         " (nothing was released)");
   }
   return false;
+}
+
+// The same rule for an evaluate that arrives while a proof-gated teardown
+// drains callbacks (TIME-10).  Its CallbackScope is down, so it passes through
+// without reaching NrWaitsForTeardown, and the teardown used to release on a
+// device that had just resumed - and the next evaluate rebuilt everything.
+// Here it withdraws the pending teardown, which Shutdown re-checks after the
+// drain.  Touches only atomics and the list's own device: addon state may be
+// mid-release.  8 vtable slots: IUnknown, ID3D12Object and GetDevice.
+inline void ResumeTeardownFromDrain(ID3D12GraphicsCommandList* command_list) {
+  const uint64_t tracked = teardown_device_native.load(std::memory_order_acquire);
+  if (tracked == 0 || !teardown_pending.load(std::memory_order_acquire)
+      || ClassifyComArgument(command_list, 8 * sizeof(void*))
+             == ArgPlausibility::kImplausible) {
+    return;
+  }
+  ID3D12Device* device = nullptr;
+  if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr) {
+    return;
+  }
+  ID3D12Device* native = device;
+  renodx::utils::directx::NativeFromReShadeProxy(&native);  // borrowed
+  const bool same_device = reinterpret_cast<uint64_t>(native) == tracked;
+  device->Release();
+  if (same_device && teardown_pending.exchange(false, std::memory_order_acq_rel)) {
+    teardown_resumes_in_drain.fetch_add(1, std::memory_order_relaxed);
+    Log(reshade::log::level::info,
+        "the game kept rendering on the device NR was initialized on while its"
+        " swapchain teardown was draining; NR continues on its current state"
+        " (nothing was released)");
+  }
 }
 
 inline std::string NarrowPath(const wchar_t* path) {
@@ -2067,7 +2756,11 @@ inline void RecordStreamlineTagBatch(uint32_t num_tags, uint32_t tag_mask) {
 
 inline StreamlineResourceRef ToStreamlineResourceRef(const sl::ResourceTag& tag) {
   StreamlineResourceRef result;
-  if (tag.resource == nullptr || tag.resource->native == nullptr) return result;
+  // A Vulkan title's native is a VkImage: no COM object to ask (v8.1).
+  if (tag.resource == nullptr || tag.resource->native == nullptr
+      || vulkan_device_seen.load(std::memory_order_relaxed)) {
+    return result;
+  }
 
   // A Streamline resource may be a ReShade proxy.  QueryInterface is used as
   // an ABI-safe D3D12 test; no blind ID3D12Resource cast is allowed here.
@@ -2089,22 +2782,36 @@ inline StreamlineResourceRef ToStreamlineResourceRef(const sl::ResourceTag& tag)
   return result;
 }
 
+// `frame` is slSetTagForFrame's frame index; slSetTag passes none.
 inline void CaptureStreamlineTagSet(
     uint32_t viewport,
     const sl::ResourceTag* tags,
     uint32_t count,
-    uint32_t frame) {
+    std::optional<uint32_t> frame) {
   if (tags == nullptr && count != 0) return;
   auto& state = streamline_viewports[viewport];
-  state.frame = frame;
+  StreamlineViewportState::Tags* target = &state.resources;
+  if (frame.has_value()) {
+    auto framed = std::find_if(
+        state.frames.begin(), state.frames.end(),
+        [&](const auto& entry) { return entry.first == *frame; });
+    if (framed == state.frames.end()) {
+      if (state.frames.size() == StreamlineViewportState::kFrames) {
+        state.frames.erase(state.frames.begin());
+      }
+      framed = state.frames.emplace(state.frames.end(), *frame,
+                                    StreamlineViewportState::Tags{});
+    }
+    target = &framed->second;
+  }
   for (uint32_t i = 0; i < count; ++i) {
     if (tags[i].resource == nullptr) {
-      state.resources.erase(tags[i].type);
+      target->erase(tags[i].type);
       continue;
     }
     StreamlineResourceRef resource = ToStreamlineResourceRef(tags[i]);
     if (resource.resource != nullptr) {
-      state.resources[tags[i].type] = std::move(resource);
+      (*target)[tags[i].type] = std::move(resource);
     }
   }
 }
@@ -2170,10 +2877,22 @@ inline StreamlineCapture BuildStreamlineCapture(
     }
   }
 
+  // Precedence: the evaluate's own local tags, then this frame's, then the
+  // frameless ones (insert never overwrites).  Another frame's are never
+  // used; an evaluate that finds only those is counted.
   if (capture.has_viewport) {
     const auto it = streamline_viewports.find(capture.viewport);
     if (it != streamline_viewports.end()) {
-      local.resources.insert(it->second.resources.begin(), it->second.resources.end());
+      const StreamlineViewportState& state = it->second;
+      const auto framed = std::find_if(
+          state.frames.begin(), state.frames.end(),
+          [&](const auto& entry) { return entry.first == capture.frame; });
+      if (framed != state.frames.end()) {
+        local.resources.insert(framed->second.begin(), framed->second.end());
+      } else if (!state.frames.empty()) {
+        hook_surface.sl_frame_miss.fetch_add(1, std::memory_order_relaxed);
+      }
+      local.resources.insert(state.resources.begin(), state.resources.end());
     }
   }
   const auto take = [&local](sl::BufferType type) -> StreamlineResourceRef {
@@ -2255,6 +2974,15 @@ inline bool GetFloatIfPresent(
   return parameters != nullptr
       && NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetF(
              const_cast<NVSDK_NGX_Parameter*>(parameters), name, &value));
+}
+
+inline bool GetUIntIfPresent(
+    const NVSDK_NGX_Parameter* parameters,
+    const char* name,
+    uint32_t* value) {
+  return parameters != nullptr
+      && NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetUI(
+             const_cast<NVSDK_NGX_Parameter*>(parameters), name, value));
 }
 
 // DLSS-NR's private contract asks the host to provide this callback during
@@ -2421,7 +3149,12 @@ inline const std::filesystem::path& AddonDirectory() {
   return addon_dir;
 }
 
-// ReShade.ini belongs to this game even when AddonPath is shared.
+// ReShade's base path: the folder that holds the ReShade.ini and ReShade.log
+// of THIS game.  It is the addon's folder only when the addon sits beside
+// ReShade: an [ADDON] AddonPath serves many games from one addon folder (which
+// may be read-only), and each game keeps its ini and log in its own base path
+// (ENV-12).  Our traces and the config backup belong there.  Cached like
+// AddonDirectory; LoadConfiguration resolves it at addon load.
 inline const std::filesystem::path& ReShadeBaseDirectory() {
   static const std::filesystem::path base = renodx::utils::path::GetReShadeBasePath();
   return base;
@@ -2448,10 +3181,10 @@ inline std::filesystem::path FindNrRuntimePath() {
 }
 
 // Cached by path, size and write time (v7.0.0-rc10): a device-rebuild
-// teardown unmaps the runtime and the re-arm loads it again, and hashing its
-// ~20 MB again cost 156-207 ms on the re-arming thread at every rebuild -
-// an alt-tab hitch in games that rebuild on focus changes.  Caller holds
-// ngx_loader_prime_mutex, which guards the cache.
+// teardown unmaps the runtime and the re-arm loads it again, and hashing
+// its 166 MB (310.8.0) again cost 156-207 ms on the re-arming thread at
+// every rebuild - an alt-tab hitch in games that rebuild on focus changes.
+// Caller holds ngx_loader_prime_mutex, which guards the cache.
 inline std::string ComputeRuntimeSha256(const std::filesystem::path& path) {
   struct CachedHash {
     std::filesystem::path path;
@@ -2548,7 +3281,26 @@ inline std::string ComputeRuntimeSha256(const std::filesystem::path& path) {
 // scheme worth adding at this size.  A session publishes one for the
 // runtime, one for the NGX core, and one per device rebuild.
 //
-// The sha256 of the ~20 MB runtime comes along for the ride: it is file IO
+// What the NR runtime's version resource declares and what this system has,
+// read once at load by ReadNrRuntimeRequirements.  Zero or empty means "could
+// not be read", which every consumer treats as unknown.
+struct NrRuntimeRequirements {
+  std::string file_version;      // "310.8.0.0"
+  std::string gpu_architecture;  // NGXGpuArchitecture
+  uint32_t minimum_driver_x100 = 0;
+  uint32_t driver_x100 = 0;
+  // Read only when the runtime declares a Blackwell architecture: the PCI
+  // device id of the NVIDIA hardware adapter the served D3D12 device sits
+  // on, and whether that adapter is Blackwell.
+  uint32_t nvidia_device_id = 0;
+  bool blackwell_gpu = false;
+
+  bool DriverBelowMinimum() const {
+    return driver_x100 != 0 && minimum_driver_x100 != 0 && driver_x100 < minimum_driver_x100;
+  }
+};
+
+// The sha256 of the 166 MB runtime comes along for the ride: it is file IO
 // with nothing to do with the lock, and it was being done under it.
 struct NgxLoaderSymbols {
   // Readiness travels WITH the symbols rather than beside them, so one
@@ -2570,7 +3322,7 @@ struct NgxLoaderSymbols {
   DirectShutdownFn shutdown = nullptr;
   std::filesystem::path nr_path;
   std::string nr_sha256;
-  std::string nr_file_version;
+  NrRuntimeRequirements nr_requirements;
   // The game's public NGX core, when it has one.
   HMODULE core = nullptr;
   AllocateParametersFn core_allocate = nullptr;
@@ -2587,6 +3339,50 @@ inline std::atomic<const NgxLoaderSymbols*> ngx_loader_published{nullptr};
 // mutex, which no holder of runtime_mutex ever takes.
 inline NgxLoaderSymbols ngx_loader_staging;
 inline std::mutex ngx_loader_prime_mutex;
+
+// The runtime's declarations as LoadDirectApi adopted them, and the ENV-05
+// verdict the status card reads.
+inline NrRuntimeRequirements direct_runtime_requirements;
+inline std::atomic_bool nr_gpu_older{false};
+// The feature 18 create failure's advice is logged once (runtime_mutex).
+inline bool logged_nr_create_advice = false;
+
+// What to do when the NR runtime did not start (Init or the feature 18
+// create failed), from what it declares: the GPU generation first, then a
+// driver below the declared minimum, and only then the build itself.  A
+// driver that meets the minimum is no longer blamed (ENV-04), and an
+// unreadable value keeps the old two-way advice.
+inline std::string NrStartAdvice() {
+  const NrRuntimeRequirements& declared = direct_runtime_requirements;
+  char text[320] = {};
+  if (nr_gpu_older.load(std::memory_order_relaxed)) {
+    snprintf(text, sizeof(text),
+             "this runtime build declares %s and this system's NVIDIA GPU"
+             " (device 0x%04X) is an earlier generation, so a driver update"
+             " cannot help: use an nvngx_dlssnr.dll build that supports this"
+             " GPU and restart",
+             declared.gpu_architecture.c_str(), declared.nvidia_device_id);
+  } else if (declared.DriverBelowMinimum()) {
+    snprintf(text, sizeof(text),
+             "NVIDIA driver %u.%02u is below the %u.%02u this runtime declares:"
+             " update the NVIDIA driver to %u.%02u or newer and restart",
+             declared.driver_x100 / 100, declared.driver_x100 % 100,
+             declared.minimum_driver_x100 / 100, declared.minimum_driver_x100 % 100,
+             declared.minimum_driver_x100 / 100, declared.minimum_driver_x100 % 100);
+  } else if (declared.driver_x100 != 0 && declared.minimum_driver_x100 != 0) {
+    snprintf(text, sizeof(text),
+             "NVIDIA driver %u.%02u meets the %u.%02u this runtime declares, so"
+             " the driver is not the likely cause: replace nvngx_dlssnr.dll"
+             " with the reference build (sha256 in the addon README) and restart",
+             declared.driver_x100 / 100, declared.driver_x100 % 100,
+             declared.minimum_driver_x100 / 100, declared.minimum_driver_x100 % 100);
+  } else {
+    snprintf(text, sizeof(text),
+             "update your NVIDIA driver, or replace nvngx_dlssnr.dll with the"
+             " reference build (sha256 in the addon README) and restart");
+  }
+  return text;
+}
 
 // What a reader sees.  An empty snapshot when nothing has been published, so
 // callers need no null check and cannot forget one.
@@ -2607,21 +3403,38 @@ inline void PublishNgxLoaderSymbols() {
   }
 }
 
-// The signed NR runtime names the oldest driver it runs on in its version
-// resource: `NGXMinimumDriverVersion` (615.00 on 310.8.0).  The NGX core reads
-// that for every snippet it loads and refuses one that asks for a newer
-// driver ("snippet requires newer driver"); this addon drives the runtime
-// directly, so nothing checked it, and a user on an older driver saw NR
-// silently not work (Borderlands 4, driver 595.97, 2026-09-23).  The installed
-// driver is System32\nvapi64.dll's file version, which NVIDIA stamps
-// 32.0.1X.YYYY for driver XYY.YY (616.56 = 32.0.16.1656).  Observe-only: one
-// line, no decline, and none when either version cannot be read.  Makes
-// loader calls, so it runs from the prime, with no runtime_mutex held.
-inline void LogNrDriverRequirement(const std::filesystem::path& runtime) {
+// The NR runtime names the oldest driver it runs on in its version resource:
+// `NGXMinimumDriverVersion` (615.00 on 310.8.0).  The NGX core reads that for
+// every snippet it loads and refuses one that asks for a newer driver; this
+// addon drives the runtime directly, so nothing enforces it here - and the
+// field shows it is not a hard floor for this runtime: the reference build
+// runs NR on 610.88 (RTX 5090) and 610.62 (RTX 5070 Ti), 2026-09 reports.
+// Until rc11 this line said "NR is not expected to work" below the floor and
+// sent every such user to a driver update NR did not need (ENV-04).  Now it
+// states what the runtime declares, at info, and the start result pairs with
+// it (NrStartAdvice): the driver is blamed only when the runtime did not
+// start AND the driver is below the declared minimum.
+//
+// The same resource names the GPU architecture the build targets
+// (`NGXGpuArchitecture = NVSDK_NGX_GPU_Arch_Blackwell2` on 310.8.0, which
+// NVIDIA ships Blackwell-only).  ENV-05: an RTX 20/30/40 owner who installs
+// that build was told to update the driver, which cannot help.  The GPU
+// identity reads the PCI device id off the adapter of the device the prime's
+// caller supplies: every Blackwell part NVIDIA ships is at
+// 0x2900 or above (GB100 0x29xx, GB202 0x2Bxx, GB203 0x2Cxx, GB206 0x2Dxx,
+// GB205 0x2Fxx) and every Ada part below it (AD102 0x26xx through AD107
+// 0x28xx).  The installed driver is System32\nvapi64.dll's file version,
+// which NVIDIA stamps 32.0.1X.YYYY for driver XYY.YY (616.56 = 32.0.16.1656).
+// Any value that cannot be read stays zero/empty and every consumer treats
+// that as "unknown", never as a verdict.  Makes loader calls, so it runs from
+// the prime, with no runtime_mutex held.
+inline NrRuntimeRequirements ReadNrRuntimeRequirements(const std::filesystem::path& runtime,
+                                                       ID3D12Device* device) {
+  NrRuntimeRequirements requirements;
   const auto read_version_info = [](const std::wstring& path) {
     std::vector<char> block;
     DWORD ignored = 0;
-    NoteLoaderCall("LogNrDriverRequirement/GetFileVersionInfoW",
+    NoteLoaderCall("ReadNrRuntimeRequirements/GetFileVersionInfoW",
                    LoaderCallSafety::kUnsafeUnderLoaderLock);
     const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
     if (size == 0) return block;
@@ -2629,28 +3442,33 @@ inline void LogNrDriverRequirement(const std::filesystem::path& runtime) {
     if (GetFileVersionInfoW(path.c_str(), 0, size, block.data()) == FALSE) block.clear();
     return block;
   };
+  const auto fixed_info = [](std::vector<char>* block) -> const VS_FIXEDFILEINFO* {
+    VS_FIXEDFILEINFO* fixed = nullptr;
+    UINT fixed_bytes = 0;
+    if (block->empty()
+        || !VerQueryValueW(block->data(), L"\\", reinterpret_cast<void**>(&fixed), &fixed_bytes)
+        || fixed == nullptr || fixed->dwSignature != 0xFEEF04BD) {
+      return nullptr;
+    }
+    return fixed;
+  };
 
   std::vector<char> runtime_info = read_version_info(runtime.wstring());
-  if (runtime_info.empty()) return;
-  VS_FIXEDFILEINFO* runtime_version = nullptr;
-  UINT version_bytes = 0;
-  if (VerQueryValueW(runtime_info.data(), L"\\", reinterpret_cast<void**>(&runtime_version),
-                     &version_bytes)
-      && runtime_version != nullptr && version_bytes >= sizeof(VS_FIXEDFILEINFO)
-      && runtime_version->dwSignature == 0xFEEF04BD) {
-    ngx_loader_staging.nr_file_version =
-        std::to_string(HIWORD(runtime_version->dwFileVersionMS)) + "."
-        + std::to_string(LOWORD(runtime_version->dwFileVersionMS)) + "."
-        + std::to_string(HIWORD(runtime_version->dwFileVersionLS)) + "."
-        + std::to_string(LOWORD(runtime_version->dwFileVersionLS));
+  if (const VS_FIXEDFILEINFO* fixed = fixed_info(&runtime_info)) {
+    char version[48] = {};
+    snprintf(version, sizeof(version), "%u.%u.%u.%u", HIWORD(fixed->dwFileVersionMS),
+             LOWORD(fixed->dwFileVersionMS), HIWORD(fixed->dwFileVersionLS),
+             LOWORD(fixed->dwFileVersionLS));
+    requirements.file_version = version;
   }
   // The string table the runtime's own translation entry names, then the two
   // US-English tables NVIDIA builds use (310.8.0 ships 040904E4).
   std::vector<std::wstring> tables;
   WORD* translation = nullptr;
   UINT translation_bytes = 0;
-  if (VerQueryValueW(runtime_info.data(), L"\\VarFileInfo\\Translation",
-                     reinterpret_cast<void**>(&translation), &translation_bytes)
+  if (!runtime_info.empty()
+      && VerQueryValueW(runtime_info.data(), L"\\VarFileInfo\\Translation",
+                        reinterpret_cast<void**>(&translation), &translation_bytes)
       && translation_bytes >= 2 * sizeof(WORD)) {
     wchar_t table[9] = {};
     swprintf_s(table, L"%04x%04x", translation[0], translation[1]);
@@ -2658,64 +3476,205 @@ inline void LogNrDriverRequirement(const std::filesystem::path& runtime) {
   }
   tables.emplace_back(L"040904E4");
   tables.emplace_back(L"040904B0");
-  double minimum = 0.0;
-  for (const std::wstring& table : tables) {
-    wchar_t* value = nullptr;
-    UINT length = 0;
-    if (VerQueryValueW(runtime_info.data(),
-                       (L"\\StringFileInfo\\" + table + L"\\NGXMinimumDriverVersion").c_str(),
-                       reinterpret_cast<void**>(&value), &length)
-        && value != nullptr && length > 1) {
-      minimum = wcstod(value, nullptr);
-      break;
+  const auto read_string = [&](const wchar_t* name) -> const wchar_t* {
+    if (runtime_info.empty()) return nullptr;
+    for (const std::wstring& table : tables) {
+      wchar_t* value = nullptr;
+      UINT length = 0;
+      if (VerQueryValueW(runtime_info.data(),
+                         (L"\\StringFileInfo\\" + table + L"\\" + name).c_str(),
+                         reinterpret_cast<void**>(&value), &length)
+          && value != nullptr && length > 1) {
+        return value;
+      }
+    }
+    return nullptr;
+  };
+  if (const wchar_t* minimum = read_string(L"NGXMinimumDriverVersion")) {
+    const double value = wcstod(minimum, nullptr);
+    if (value > 0.0) {
+      requirements.minimum_driver_x100 = static_cast<uint32_t>(std::lround(value * 100.0));
     }
   }
-  if (minimum <= 0.0) return;
+  if (const wchar_t* architecture = read_string(L"NGXGpuArchitecture")) {
+    requirements.gpu_architecture = NarrowPath(architecture);
+  }
 
   wchar_t system_dir[MAX_PATH] = {};
   const UINT system_length = GetSystemDirectoryW(system_dir, MAX_PATH);
-  if (system_length == 0 || system_length >= MAX_PATH) return;
-  std::vector<char> driver_info =
-      read_version_info(std::wstring(system_dir) + L"\\nvapi64.dll");
-  VS_FIXEDFILEINFO* fixed = nullptr;
-  UINT fixed_bytes = 0;
-  if (driver_info.empty()
-      || !VerQueryValueW(driver_info.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixed_bytes)
-      || fixed == nullptr || fixed->dwSignature != 0xFEEF04BD) {
-    return;
+  if (system_length != 0 && system_length < MAX_PATH) {
+    std::vector<char> driver_info =
+        read_version_info(std::wstring(system_dir) + L"\\nvapi64.dll");
+    if (const VS_FIXEDFILEINFO* fixed = fixed_info(&driver_info)) {
+      requirements.driver_x100 = (HIWORD(fixed->dwFileVersionLS) % 10) * 10000
+                                 + LOWORD(fixed->dwFileVersionLS);
+    }
   }
-  const uint32_t driver_x100 = (HIWORD(fixed->dwFileVersionLS) % 10) * 10000
-                               + LOWORD(fixed->dwFileVersionLS);
-  const auto minimum_x100 = static_cast<uint32_t>(std::lround(minimum * 100.0));
-  char text[256] = {};
-  const bool too_old = driver_x100 < minimum_x100;
-  if (too_old) {
-    snprintf(text, sizeof(text),
-             "NVIDIA driver %u.%02u is older than %u.%02u, the minimum the signed"
-             " NR runtime declares; NGX refuses this runtime on this driver, so"
-             " Neural Rendering is not expected to work - update the NVIDIA"
-             " driver to %u.%02u or newer",
-             driver_x100 / 100, driver_x100 % 100, minimum_x100 / 100,
-             minimum_x100 % 100, minimum_x100 / 100, minimum_x100 % 100);
-  } else {
-    snprintf(text, sizeof(text),
-             "NVIDIA driver %u.%02u meets the signed NR runtime's declared"
-             " minimum %u.%02u",
-             driver_x100 / 100, driver_x100 % 100, minimum_x100 / 100,
-             minimum_x100 % 100);
+
+  // Only a Blackwell-declaring build needs the GPU identity; any other build
+  // makes no GPU claim this addon could check.  Identity comes from the
+  // device the runtime will be initialized for, not from an adapter
+  // enumeration: the enumeration built its factory through ReShade's own
+  // redirected CreateDXGIFactory1, re-entering the interposer from a
+  // device-init path, and the device's own adapter is the one NR will
+  // actually run on - strictly more correct than a first-match enumeration
+  // on a multi-GPU system.
+  //
+  // Read through the kernel thunks by the device's adapter LUID, no DXGI at
+  // all.  From v8.0.0 through v8.0.2 this asked the D3D12 device for
+  // IDXGIDevice, an interface only a D3D10/11 device implements, so it failed
+  // on every D3D12 device (every v8 field log: "did not yield its DXGI
+  // adapter") and the GPU-generation advice (ENV-04/05) could never fire.
+  if (requirements.gpu_architecture.find("Blackwell") != std::string::npos
+      && device != nullptr) {
+    D3DKMT_OPENADAPTERFROMLUID open = {.AdapterLuid = device->GetAdapterLuid()};
+    D3DKMT_QUERY_DEVICE_IDS ids = {};
+    bool adapter_read = false;
+    if (D3DKMTOpenAdapterFromLuid(&open) == 0) {
+      const D3DKMT_QUERYADAPTERINFO query = {
+          .hAdapter = open.hAdapter,
+          .Type = KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
+          .pPrivateDriverData = &ids,
+          .PrivateDriverDataSize = sizeof(ids),
+      };
+      adapter_read = D3DKMTQueryAdapterInfo(&query) == 0;
+      const D3DKMT_CLOSEADAPTER close = {.hAdapter = open.hAdapter};
+      D3DKMTCloseAdapter(&close);
+    }
+    // 0x10DE is NVIDIA's PCI vendor id; WARP and other software adapters
+    // carry Microsoft's (0x1414).
+    if (adapter_read && ids.DeviceIds.VendorID == 0x10DE) {
+      requirements.nvidia_device_id = ids.DeviceIds.DeviceID;
+      if (ids.DeviceIds.DeviceID >= 0x2900) requirements.blackwell_gpu = true;
+    } else if (!adapter_read) {
+      // One-shot: an unreadable adapter stays "unknown" for every consumer,
+      // never a verdict - the same contract as every other field here.
+      static std::atomic_bool logged_adapter_query_failure{false};
+      if (!logged_adapter_query_failure.exchange(true, std::memory_order_relaxed)) {
+        Log(reshade::log::level::info,
+            "the D3D12 device's adapter could not be identified by its LUID,"
+            " so the NR runtime's GPU claim stays unverified");
+      }
+    }
   }
-  Log(too_old ? reshade::log::level::warning : reshade::log::level::info, text);
+
+  char text[320] = {};
+  int length = snprintf(text, sizeof(text), "NR runtime declares file version %s",
+                        requirements.file_version.empty() ? "(none)"
+                                                          : requirements.file_version.c_str());
+  const auto append = [&](const char* format, auto... values) {
+    if (length > 0 && static_cast<size_t>(length) < sizeof(text)) {
+      length += snprintf(text + length, sizeof(text) - length, format, values...);
+    }
+  };
+  if (!requirements.gpu_architecture.empty()) {
+    append(", GPU architecture %s", requirements.gpu_architecture.c_str());
+  }
+  if (requirements.minimum_driver_x100 != 0) {
+    append(", minimum driver %u.%02u", requirements.minimum_driver_x100 / 100,
+           requirements.minimum_driver_x100 % 100);
+  }
+  if (requirements.driver_x100 != 0) {
+    append("; NVIDIA driver %u.%02u", requirements.driver_x100 / 100,
+           requirements.driver_x100 % 100);
+  }
+  if (requirements.nvidia_device_id != 0) {
+    append("; NVIDIA GPU device 0x%04X (%s)", requirements.nvidia_device_id,
+           requirements.nvidia_device_id >= 0x2900 ? "Blackwell or newer" : "older than Blackwell");
+  }
+  append("; declarations only - the runtime's start line says whether NR started");
+  Log(reshade::log::level::info, text);
+  return requirements;
 }
 
 // Set in the process environment once this addon has loaded the NR runtime
 // (see PrimeNgxLoaderSymbols).
 inline constexpr wchar_t kNrRuntimeLoadedMarker[] = L"RENODX_DLSS5_NR_RUNTIME_LOADED";
 
+// ---------------------------------------------------------------------------
+// SEH boundaries around the two native calls that can hard-crash the game
+// ---------------------------------------------------------------------------
+
+// LoadLibraryW of the NR runtime runs the DLL's DllMain and static
+// initializers (PrimeNgxLoaderSymbols), and the Streamline gateway is a jump
+// into another module's code (InstallStreamlineHooks): a faulting
+// nvngx_dlssnr.dll or sl.common currently kills the process.  /EHsc cannot
+// mix __try with a frame that unwinds C++ objects, so each raw call sits in
+// its own object-free helper and the caller - whose frame holds strings and
+// streams - stays outside the boundary.  Caught faults are counted and
+// routed to the degraded path the caller already has; never retried from
+// inside the handler, and anything outside the fatal set propagates (a crash
+// shape we did not anticipate is signal, not something to swallow).
+inline std::atomic_uint64_t native_seh_faults{0};
+
+// EXCEPTION_ACCESS_VIOLATION and the other fatal hardware faults: a read or
+// execute past the mapping, a page that cannot be paged in, an instruction
+// the CPU refuses.  EXCEPTION_STACK_OVERFLOW deliberately propagates: a
+// handler returning onto the exhausted stack re-faults, and the crash dump
+// is the honest record.
+inline bool FatalNativeException(unsigned long code) noexcept {
+  return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR
+      || code == EXCEPTION_ILLEGAL_INSTRUCTION
+      || code == EXCEPTION_PRIV_INSTRUCTION;
+}
+
+// LoadLibraryW of the NR runtime; the only call site is PrimeNgxLoaderSymbols.
+// A fault becomes "unloadable" (nullptr, with the exception code in
+// *fault_code) instead of a dead game.  Single-site by design: the SEH
+// frame cannot live in the caller (see above).  The out-param is named
+// fault_code because excpt.h #defines exception_code (as a macro, without
+// parameters) since MSVC 14.44.
+//
+// Both wraps raise lastgasp::expected_fault_depth for their extent: a fault
+// they catch on purpose is counted here, not written as a [first-chance]
+// crash-log record.  The __finally lowers it on every exit, the C++
+// exception an outer frame catches included.
+inline HMODULE LoadLibraryWSeh(const wchar_t* path, DWORD* fault_code) noexcept {
+  ++lastgasp::expected_fault_depth;
+  __try {
+    __try {
+      return LoadLibraryW(path);
+    } __except (FatalNativeException(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER
+                                                         : EXCEPTION_CONTINUE_SEARCH) {
+      *fault_code = GetExceptionCode();
+      native_seh_faults.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+  } __finally {
+    --lastgasp::expected_fault_depth;
+  }
+}
+
+// Streamline 2's plugin gateway (slGetPluginFunction); the only call site is
+// InstallStreamlineHooks.  A fault leaves the hook unresolved, which the
+// install already treats as "this image is not hookable".  Not noexcept: an
+// exception type outside the fatal set must keep propagating.
+inline void* GatewayLookupSeh(void* (*gateway)(const char*), const char* name,
+                              DWORD* fault_code) {
+  ++lastgasp::expected_fault_depth;
+  __try {
+    __try {
+      return gateway(name);
+    } __except (FatalNativeException(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER
+                                                         : EXCEPTION_CONTINUE_SEARCH) {
+      *fault_code = GetExceptionCode();
+      native_seh_faults.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+  } __finally {
+    --lastgasp::expected_fault_depth;
+  }
+}
+
 // Ask the loader for everything, with no addon lock held.  Cheap and
 // lock-free once both halves are resolved; safe to call on every evaluate and
 // every present, which is what keeps a late-loading NGX core from being
 // missed.
-inline void PrimeNgxLoaderSymbols() {
+// `device` is the D3D12 device the NR runtime will be initialized for, read
+// once for the requirements' GPU identity (see ReadNrRuntimeRequirements);
+// null leaves that identity "unknown", which every consumer treats as no
+// verdict.
+inline void PrimeNgxLoaderSymbols(ID3D12Device* device) {
   {
     const NgxLoaderSymbols& published = NgxLoaderView();
     if ((published.nr_ready || published.nr_failed) && published.core_ready) {
@@ -2727,11 +3686,6 @@ inline void PrimeNgxLoaderSymbols() {
     return;
   }
   std::scoped_lock prime(ngx_loader_prime_mutex);
-  if (lastgasp::dumps_on.load(std::memory_order_relaxed)
-      && lastgasp::write_minidump.load(std::memory_order_acquire) == nullptr) {
-    NoteLoaderCall("crash-diagnostics/PrepareDumps", LoaderCallSafety::kUnsafeUnderLoaderLock);
-    lastgasp::PrepareDumps();
-  }
   NgxLoaderSymbols& symbols = ngx_loader_staging;
 
   if (!symbols.nr_ready && !symbols.nr_failed) {
@@ -2756,8 +3710,24 @@ inline void PrimeNgxLoaderSymbols() {
     }
     NoteLoaderCall("PrimeNgxLoaderSymbols/LoadLibraryW",
                    LoaderCallSafety::kUnsafeUnderLoaderLock);
-    HMODULE module = LoadLibraryW(symbols.nr_path.c_str());
-    const DWORD load_error = module == nullptr ? GetLastError() : 0;
+    DWORD load_exception = 0;
+    HMODULE module = LoadLibraryWSeh(symbols.nr_path.c_str(), &load_exception);
+    if (module == nullptr && load_exception != 0) {
+      // The fault the SEH wrap exists for (see the boundary block above).
+      // The unloadable-runtime line below prints the exception code as its
+      // Windows error; this line says it was a crash, not a refusal.
+      std::ostringstream message;
+      message << "nvngx_dlssnr.dll faulted while Windows was loading it"
+              << " (exception 0x" << std::hex << load_exception << std::dec
+              << "), which used to kill the game; the session continues with"
+                 " NR off. Count is on the telemetry line as"
+                 " native_seh_faults=.";
+      Log(reshade::log::level::error, message.str());
+    }
+    const DWORD load_error = module == nullptr
+                                 ? (load_exception != 0 ? load_exception
+                                                        : GetLastError())
+                                 : 0;
     if (module != nullptr) {
       SetEnvironmentVariableW(kNrRuntimeLoadedMarker, L"1");
     }
@@ -2827,10 +3797,10 @@ inline void PrimeNgxLoaderSymbols() {
       } else {
         // Identify the deployed runtime build (log + overlay only, see
         // kExpectedNrSha256).  Never fatal: diagnostics rely on swapping
-        // builds.  ~20 MB of file IO, which is exactly why it does not
+        // builds.  166 MB of file IO, which is exactly why it does not
         // belong on the far side of a lock every present takes.
         symbols.nr_sha256 = ComputeRuntimeSha256(symbols.nr_path);
-        LogNrDriverRequirement(symbols.nr_path);
+        symbols.nr_requirements = ReadNrRuntimeRequirements(symbols.nr_path, device);
         symbols.nr_module = module;
         symbols.nr_ready = true;
         PublishNgxLoaderSymbols();
@@ -2916,17 +3886,37 @@ inline bool LoadDirectApi() {
   direct_api.shutdown = symbols.shutdown;
   direct_runtime_sha256 = symbols.nr_sha256;
   direct_runtime_reference_match = direct_runtime_sha256 == kExpectedNrSha256;
-  Log(
-      direct_runtime_reference_match ? reshade::log::level::info
+  direct_runtime_requirements = symbols.nr_requirements;
+  // ENV-05: only the reference build is KNOWN to be Blackwell-only.  Patched
+  // builds that run on RTX 30/40 can keep the declaration they were made
+  // from, so for them the adapter check is logged and never becomes a claim.
+  nr_gpu_older.store(direct_runtime_reference_match
+                         && direct_runtime_requirements.nvidia_device_id != 0
+                         && !direct_runtime_requirements.blackwell_gpu,
+                     std::memory_order_relaxed);
+  // ENV-06: until rc11 every build was "signed runtime" - a community patch
+  // is by construction no longer NVIDIA's signed file - and a runtime the
+  // hasher could not open (another program holding it, a cloud placeholder)
+  // was "(unavailable)" and "custom" at once.  Three identities now: the
+  // reference build, a different build (named by its file version), and
+  // unreadable.  log_verdict.py reads all three wordings.
+  const std::string version = direct_runtime_requirements.file_version.empty()
+                                  ? std::string("unknown")
+                                  : direct_runtime_requirements.file_version;
+  Log(direct_runtime_reference_match ? reshade::log::level::info
                                      : reshade::log::level::warning,
-      "signed runtime sha256 "
-          + (direct_runtime_sha256.empty()
-                 ? std::string("(unavailable)")
-                 : direct_runtime_sha256)
-          + (direct_runtime_reference_match
-                 ? " (reference match)"
-                 : " (custom runtime accepted; untested build, NR failures may "
-                   "be specific to it)"));
+      direct_runtime_reference_match
+          ? "signed runtime sha256 " + direct_runtime_sha256
+                + " (reference match), file version " + version
+      : direct_runtime_sha256.empty()
+          ? "NR runtime sha256 unreadable (the file could not be read for"
+            " hashing: another program may hold it open, or it is a cloud"
+            " placeholder), file version "
+                + version + "; its build is unknown"
+          : "NR runtime sha256 " + direct_runtime_sha256
+                + " (custom runtime accepted; not the reference build, so not"
+                  " known to be NVIDIA-signed; file version "
+                + version + "; NR failures may be specific to it)");
   // An IAT patch on an already-loaded module: no loader lock, so it stays
   // here with the rest of the state it writes.  Its failure path no longer
   // unmaps the runtime, because the prime owns that reference now and a
@@ -2971,39 +3961,46 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.look_trace_blocks);
   for (ID3D12Resource*& motion : resources.motion_views) ReleaseCom(motion);
   for (ID3D12Resource*& exposure : resources.exposure_views) ReleaseCom(exposure);
-  ReleaseCom(resources.fov_motion);
-  ReleaseCom(resources.fov_depth);
-  for (ID3D12Resource*& view : resources.fov_depth_views) ReleaseCom(view);
-  for (ID3D12Resource*& view : resources.fov_motion_views) ReleaseCom(view);
   ReleaseCom(resources.pre_sr_source);
   resources = {};
 }
 
 // Every GPU object a workset recording can reference.  Keep this list equal to
 // the actual product path: frame surfaces, the same-frame autoscale resource,
-// the governor commit texel, the look surfaces and the game motion vectors the
-// motion ring views, and the shader-visible descriptor heap.  There are
+// the look surfaces, and the shader-visible descriptor heap.  There are
 // deliberately no readback resources in v6; norm_commit is the only
 // cross-frame normalization state and it is GPU-resident.
-// Feed v2's exposure ring entries are deliberately absent: PrepareFrameScale
-// tracks the one texture a frame binds, which is what lets a full ring prove
-// an entry idle and recycle it (listing them here tracked every entry on
-// every evaluate, so none ever was).  Retirement still covers them: every
-// list that binds an exposure set binds this workset's heap, listed below.
-inline void CollectWorksetGpuObjects(
-    const FinalResources& res, std::vector<const void*>& objects) {
+// The view rings' entries (feed v2's exposure textures, the look's motion
+// vectors) are deliberately absent: each bind tracks the one resource it
+// views (RingSlot), which is what lets a full ring prove an entry idle and
+// recycle it (listing them here tracked every entry on every evaluate, so
+// none ever was: the motion ring stayed full on 80 % of Silent Hill 2's
+// frames through rc10).  Retirement still covers them: every list that binds
+// a ring view binds this workset's heap, listed below.  norm_commit is
+// absent for the same reason (rc11): every workset of a stream binds the
+// stream's texel, so tracked here it would be in use on every evaluate and
+// no workset of a running stream could ever prove idle - no recycle, no
+// retirement.  This workset's uses of it are its heap's, and the texel lives
+// until the last workset holding it has retired.
+//
+// Runs on every evaluate (TrackWorksetRecording) and for every pooled
+// workset on every retirement/recycle check, so the list is one per-thread
+// buffer reused across calls instead of a heap allocation per call.  The
+// returned reference is valid until the next call on the same thread; no
+// caller calls it again while iterating.
+inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResources& res) {
+  static thread_local std::vector<const void*> objects;
+  objects.clear();
   for (const ID3D12Resource* look_object :
        {res.look_output, res.look_band_a, res.look_band_b, res.look_band_max_a,
         res.look_band_max_b, res.look_up_proxy, res.look_up_neural,
-        res.look_trace_histogram, res.look_trace_blocks, res.motion_views[0],
-        res.motion_views[1], res.motion_views[2], res.motion_views[3]}) {
+        res.look_trace_histogram, res.look_trace_blocks}) {
     if (look_object != nullptr) objects.push_back(look_object);
   }
-  static_assert(kMotionRingSize == 4, "list every motion ring slot above");
   if (res.original != nullptr) objects.push_back(res.original);
   if (res.proxy != nullptr) objects.push_back(res.proxy);
   if (res.nr_output != nullptr) objects.push_back(res.nr_output);
-  if (res.decoded != nullptr) objects.push_back(res.decoded);
+  if (res.decoded != nullptr && res.decoded != res.original) objects.push_back(res.decoded);
   if (res.decoded_alt != nullptr) objects.push_back(res.decoded_alt);
   if (res.pre_sr_color != nullptr) objects.push_back(res.pre_sr_color);
   if (res.pre_sr_source != nullptr) objects.push_back(res.pre_sr_source);
@@ -3012,25 +4009,15 @@ inline void CollectWorksetGpuObjects(
   if (res.work_a != nullptr) objects.push_back(res.work_a);
   if (res.work_b != nullptr) objects.push_back(res.work_b);
   if (res.norm_scale != nullptr) objects.push_back(res.norm_scale);
-  if (res.norm_commit != nullptr) objects.push_back(res.norm_commit);
-  if (res.fov_motion != nullptr) objects.push_back(res.fov_motion);
-  if (res.fov_depth != nullptr) objects.push_back(res.fov_depth);
-  for (const ID3D12Resource* view : res.fov_depth_views) {
-    if (view != nullptr) objects.push_back(view);
-  }
-  for (const ID3D12Resource* view : res.fov_motion_views) {
-    if (view != nullptr) objects.push_back(view);
-  }
   if (res.descriptors != nullptr) objects.push_back(res.descriptors);
+  return objects;
 }
 
 // True when no recorded or submitted command list can still reach any of the
 // workset's GPU objects (the submission tracker's exact proof).  Retirement
 // frees on it; the pool re-keys an idle workset on it.
 inline bool WorksetRecordingsComplete(const FinalResources& res) {
-  std::vector<const void*> objects;
-  CollectWorksetGpuObjects(res, objects);
-  for (const void* object : objects) {
+  for (const void* object : CollectWorksetGpuObjects(res)) {
     if (!submission::ResourceReleasable(object)) return false;
   }
   return true;
@@ -3044,9 +4031,7 @@ inline bool WorksetRecordingsComplete(const FinalResources& res) {
 // (D3D12 requires recording to finish before the first submit).
 inline void TrackWorksetRecording(
     ID3D12GraphicsCommandList* command_list, const FinalResources& res) {
-  std::vector<const void*> objects;
-  CollectWorksetGpuObjects(res, objects);
-  for (const void* object : objects) {
+  for (const void* object : CollectWorksetGpuObjects(res)) {
     submission::TrackUse(command_list, object);
   }
 }
@@ -3054,9 +4039,9 @@ inline void TrackWorksetRecording(
 // Set once the ExecuteCommandLists detour (and its post-submit signal
 // fences) is live - see InstallQueueCompletionHooks.  Retirement and the
 // exposure-probe generation swap read it to decide whether exact
-// submission-use proofs exist; before install (and from a device-rebuild
-// teardown to the next present) they fall back to the every-queue lease
-// proof.  Since v6.5.3 the detour also stays
+// submission-use proofs exist; before install (and inside a device-rebuild
+// teardown, which re-arms it on its way out) they fall back to the
+// every-queue lease proof.  Since v6.5.3 the detour also stays
 // GPU-inert until the first tracked use arms the tracker (see
 // HookedQueueExecuteCommandLists); every entry that reads exact proofs here
 // was necessarily recorded after that arming, so the meaning is unchanged.
@@ -3112,35 +4097,72 @@ inline void MarkWorksetUsed(FinalResources* resources) {
 // so outputs a game wrote once kept their scratch for the session: Alan
 // Wake 2 re-creating its DLSS evaluated into four outputs within a second,
 // and three worksets then held ~675 MiB idle to the end (rc4 field log).  A
-// workset retires once it has been idle kWorksetIdleRetireNs while a sibling
-// of the SAME game feature served within the last second.  A stream that
-// pauses as a whole (a menu without DLSS) keeps its worksets - no sibling is
-// recent - and rotating outputs are each used every few frames.  Retirement
-// is fence-backed like every other.  Caller holds runtime_mutex.
+// workset retires once it has been idle kWorksetIdleRetireNs while ANY
+// workset served within the last second: its own stream moved to another
+// output, or its stream stopped evaluating while another renders - a second
+// view, a scene capture, a feature kept after a resolution change.  rc10
+// required a sibling of the SAME feature, so a stream that stopped without a
+// release kept its worksets for the session, uncounted (LIFE-06).  A game
+// that pauses NR as a whole (a menu without DLSS) keeps its worksets -
+// nothing is recent - and rotating outputs are each used every few frames.
+// Retirement is fence-backed like every other.  Counted in
+// `worksets[... idle_retired=N]`.  Caller holds runtime_mutex.
 inline constexpr int64_t kWorksetIdleRetireNs = 5'000'000'000;
 inline uint32_t worksets_idle_retired_logged = 0;
+inline uint64_t worksets_idle_retired = 0;
+// Exempt: the Present path's pre-FG back-buffer stream (present_path.hpp,
+// RunPresentPreFg) while the pre-FG path served a game frame within the last
+// second.  With a HUD-less frame the HUD composite keeps that stream idle
+// for as long as the composite is trusted; retired, the first two-pass frame
+// back would be its fresh stream's warm-up, and that real frame would reach
+// the screen without NR.  One workset (a frame's surfaces) against that
+// flicker.  Under runtime_mutex.
+inline const NVSDK_NGX_Handle* workset_idle_exempt_handle = nullptr;
+inline int64_t workset_idle_exempt_ns = 0;
+inline void ReleaseAllNrSlots(FeatureState& state, bool retire);
 inline void RetireSupersededWorksets(int64_t now_ns) {
   for (auto it = worksets.begin(); it != worksets.end();) {
-    const int64_t idle_ns = now_ns - it->second.last_used_ns;
-    const bool superseded = idle_ns >= kWorksetIdleRetireNs
-        && std::any_of(worksets.begin(), worksets.end(), [&](const auto& other) {
-             return other.first.handle == it->first.handle
-                 && now_ns - other.second.last_used_ns < 1'000'000'000;
-           });
-    if (!superseded) {
+    if (it->first.handle == workset_idle_exempt_handle
+        && now_ns - workset_idle_exempt_ns < 1'000'000'000) {
       ++it;
       continue;
     }
+    const int64_t idle_ns = now_ns - it->second.last_used_ns;
+    bool live_session = false;  // a workset of any stream served recently
+    bool same_stream = false;   // ... one of this workset's own stream
+    for (const auto& [key, other] : worksets) {
+      if (idle_ns < kWorksetIdleRetireNs) break;
+      if (now_ns - other.last_used_ns >= 1'000'000'000) continue;
+      live_session = true;
+      same_stream = same_stream || key.handle == it->first.handle;
+    }
+    if (!live_session) {
+      ++it;
+      continue;
+    }
+    // A stream left without a workset has been idle as a whole for 5 s: its
+    // NR features go too, re-created by EnsureNrFeature if it evaluates again
+    // (their history resets through pending_reset, as after a contract change).
+    const auto state = same_stream ? features.end() : features.find(it->first.handle);
+    const bool stream_idle = state != features.end()
+        && std::count_if(worksets.begin(), worksets.end(), [&](const auto& other) {
+             return other.first.handle == it->first.handle;
+           }) == 1;
+    ++worksets_idle_retired;
     if (worksets_idle_retired_logged < 16) {
       ++worksets_idle_retired_logged;
       std::ostringstream message;
       message << "NR workset ws" << it->second.id << " retired: idle "
-              << idle_ns / 1'000'000'000 << " s while its stream serves another"
-              << " output (frees " << (it->second.allocated_bytes >> 20) << " MiB)";
+              << idle_ns / 1'000'000'000
+              << (same_stream ? " s while its stream serves another output"
+                              : " s while its stream is idle and another renders")
+              << " (frees " << (it->second.allocated_bytes >> 20) << " MiB"
+              << (stream_idle ? "; the stream's NR features retire too)" : ")");
       Log(reshade::log::level::info, message.str());
     }
     RetireWorksetResources(std::move(it->second));
     it = worksets.erase(it);
+    if (stream_idle) ReleaseAllNrSlots(state->second, true);
   }
 }
 
@@ -3165,6 +4187,27 @@ inline void RefreshActiveFeatureCount() {
   if (count != 0) nr_feature_ever_ready.store(true, std::memory_order_relaxed);
 }
 
+// The release proof of a retiring NR slot's objects (its look history, and
+// the caller adds the handle).  The tracker proves every use it saw whenever
+// it is live now (TIME-09).  A slot created before it was live - before the
+// queue hook's first install - also had uses it never saw; those were
+// submitted, if at all, before this point, so a lease over the work already
+// submitted (ahead 0) covers them.  Never a lease alone while the tracker is
+// live: a lease taken here for `last_assigned + 1` completes on whatever
+// submission comes next, and that need not be the list carrying this slot's
+// last evaluate.
+inline RetiredNrFeature NrRetirement(const NrFeatureSlot& slot) {
+  const bool tracked = queue_tracking_active.load(std::memory_order_relaxed);
+  return {
+      .generation = present_generation,
+      .lease = !tracked                   ? AcquireGpuLease()
+               : slot.tracked_since_create ? GpuLease{}
+                                           : AcquireGpuLease(0),
+      .tracker_proof = tracked,
+      .look_history = {slot.look_history.buffers[0], slot.look_history.buffers[1]},
+  };
+}
+
 // Releases one NR feature slot (stack pass) of a game feature state.
 inline void ReleaseNrSlot(
     FeatureState& state,
@@ -3176,16 +4219,15 @@ inline void ReleaseNrSlot(
     ++(retire ? nr_features_retired : nr_features_released);
   }
   if (retire) {
-    retired_nr_features.push_back({
-        .handle = slot.handle,
-        .parameters = slot.parameters,
-        .via_core = slot.via_core,
-        .generation = present_generation,
-        .lease = AcquireGpuLease(),
-        .tracker_proof = slot.tracked_since_create
-            && queue_tracking_active.load(std::memory_order_relaxed),
-        .look_history = {slot.look_history.buffers[0], slot.look_history.buffers[1]},
-    });
+    RetiredNrFeature retired = NrRetirement(slot);
+    retired.handle = slot.handle;
+    retired.parameters = slot.parameters;
+    retired.via_core = slot.via_core;
+    if (!retired.tracker_proof && slot.handle != nullptr) {
+      ++nr_features_retired_on_lease;
+    }
+    retired_nr_features.push_back(std::move(retired));
+    nr_retirement_pending.store(true, std::memory_order_relaxed);
   } else {
     for (ID3D12Resource*& buffer : slot.look_history.buffers) ReleaseCom(buffer);
     if (slot.handle != nullptr) {
@@ -3218,21 +4260,24 @@ inline void ReleaseAllNrSlots(FeatureState& state, bool retire = false) {
 
 inline void ReleaseFeatureState(FeatureState& state) {
   ReleaseAllNrSlots(state);
+  ReleaseCom(state.norm.commit);
 }
 
+// NR's side of every stream.  The game's create records (created_feature_ids,
+// create_contracts) stay: the game still owns those features.
 inline void ReleaseFeatureStates() {
   for (auto& [_, state] : features) ReleaseFeatureState(state);
   features.clear();
-  // The game's features and their create contracts still exist after re-arm.
   active_features = 0;
 }
 
 // Retired features and resources are released on the present thread only once
 // their GPU lease completed (every tracked queue's fence passed the values
 // recorded at retirement). If no queue fence could be created, completion is
-// unknown: retain the object until teardown rather than treating CPU presents
-// as evidence that GPU work finished. This intentionally trades bounded memory
-// growth in a broken/untracked queue configuration for use-after-free safety.
+// unknown: retain the object until a fence exists (the late lease in
+// DrainRetiredResources) or teardown, rather than treating CPU presents as
+// evidence that GPU work finished. This intentionally trades memory growth in
+// a permanently untracked queue configuration for use-after-free safety.
 
 // Bounded automatic retry after an NR feature failure.  A transient failure
 // (driver reset, level load with a dimension change, a one-off rejected
@@ -3270,14 +4315,20 @@ inline void ReleaseRetiredNrFeature(const RetiredNrFeature& retired) {
   }
 }
 
+// Late leases taken for entries retired while no queue fence existed:
+// `tracker[... late_leases=N]`.
+inline uint64_t retired_late_leases = 0;
+
 // Requires runtime_mutex. Releases only entries with a positive completion
 // proof: exact submission-use proofs where the queue hook was live (issue 01),
-// the every-queue lease otherwise.  Empty leases remain retained until
-// FlushRetiredResources at teardown.
-inline void DrainRetiredResources() {
+// the every-queue lease otherwise.  An entry retired while no queue fence
+// existed takes a late lease once one does; while none does it stays until
+// FlushRetiredResources at teardown, counted in retired[... unproven_*=N].
+inline void DrainRetiredResources(bool nr_release_allowed) {
   // Advance the exact proofs first: drop closed generations whose
   // submissions all completed.
-  submission::PruneCompletedGenerations();
+  submission::PruneCompletedGenerations(
+      screenshot::WantsFinalPresent() ? PreservePresentCaptureProof : nullptr);
   // A removed device will never execute the retired work, so releasing is
   // safe - but that must be diagnosed, not mistaken for a proven completion.
   static std::atomic<bool> logged_device_removal{false};
@@ -3294,19 +4345,66 @@ inline void DrainRetiredResources() {
     const GpuLeaseState state = QueryGpuLease(lease);
     if (state == GpuLeaseState::kDeviceRemoved
         && !logged_device_removal.exchange(true)) {
-      Log(reshade::log::level::error,
-          "D3D12 device removed: retired NR resources released without "
-          "proven GPU completion");
+      // The reason tells a hang or driver reset (DXGI_ERROR_DEVICE_HUNG,
+      // _RESET) from a page fault or bad command (_REMOVED) and a driver
+      // error (DXGI_ERROR_DRIVER_INTERNAL_ERROR) in a field log.
+      HRESULT reason = S_OK;
+      ID3D12Device* device = nullptr;
+      if (SUCCEEDED(lease.waits.front().first->GetDevice(IID_PPV_ARGS(&device)))) {
+        reason = device->GetDeviceRemovedReason();
+        device->Release();
+      }
+      std::ostringstream message;
+      message << "D3D12 device removed (GetDeviceRemovedReason 0x" << std::hex
+              << static_cast<uint32_t>(reason)
+              << "): retired NR resources released without proven GPU completion";
+      Log(reshade::log::level::error, message.str());
     }
     return state != GpuLeaseState::kPending;
   };
-  const auto workset_released = [&](const RetiredFinalResources& entry) {
+  // Late lease (LIFE-07).  An entry retired while no queue fence existed - a
+  // queue hook that installed on a retry, a faulted queue - held an empty
+  // lease and stayed until teardown even after the tracker came up: 14
+  // worksets, 160 MiB, in a lane whose hook installed 26 presents late.
+  // Queues execute in order, so a lease taken later proves everything an
+  // at-retirement lease would have, and more.  Two in a row: the first
+  // completes once every queue known so far signalled after it, and any
+  // queue that submitted meanwhile is known by then, so the second covers it
+  // too.  While no fence exists the entry stays retained, as before.
+  const auto lease_proven = [&](GpuLease* lease, uint8_t* late) {
+    if (!lease->empty()) {
+      if (!lease_released(*lease)) return false;
+      if (*late != 1) return true;
+    }
+    GpuLease next = AcquireGpuLease();
+    if (next.empty()) {
+      if (lease->empty()) lease_released(*lease);  // the one-shot "deferred" line
+      return false;
+    }
+    if (*late == 0) ++retired_late_leases;
+    *lease = std::move(next);
+    ++*late;
+    return false;
+  };
+  const auto workset_released = [&](RetiredFinalResources& entry) {
     return entry.tracker_proof ? WorksetRecordingsComplete(entry.resources)
-                               : lease_released(entry.lease);
+                               : lease_proven(&entry.lease, &entry.late_leases);
   };
   for (auto it = retired_final_resources.begin();
        it != retired_final_resources.end();) {
     if (workset_released(*it)) {
+      // Bounded release line (v8.0.1): the crash-report fault logs could not
+      // say whether a retired workset's memory was actually Release()d before
+      // the log ended - the retire line logs, the free was silent.
+      if (worksets_released_logged < 16) {
+        ++worksets_released_logged;
+        std::ostringstream message;
+        message << "NR workset ws" << it->resources.id << " released: proof="
+                << (it->tracker_proof ? "tracker" : "lease")
+                << (it->late_leases != 0 ? "+late" : "") << " (frees "
+                << (it->resources.allocated_bytes >> 20) << " MiB)";
+        Log(reshade::log::level::info, message.str());
+      }
       ReleaseFinalResources(it->resources);
       ++worksets_released;
       it = retired_final_resources.erase(it);
@@ -3314,11 +4412,16 @@ inline void DrainRetiredResources() {
       ++it;
     }
   }
+  // Worksets need only their GPU proof; releasing an NGX feature additionally
+  // needs the NGX turn acquired BEFORE runtime_mutex. A busy game call defers
+  // only these releases, never the rest of lifecycle service.
+  if (!nr_release_allowed) return;
   for (auto it = retired_nr_features.begin(); it != retired_nr_features.end();) {
     if (it->tracker_proof ? submission::ResourceReleasable(it->handle)
                                 && submission::ResourceReleasable(it->look_history[0])
                                 && submission::ResourceReleasable(it->look_history[1])
-                          : lease_released(it->lease)) {
+                                && (it->lease.empty() || lease_released(it->lease))
+                          : lease_proven(&it->lease, &it->late_leases)) {
       ReleaseRetiredNrFeature(*it);
       if (it->handle != nullptr) ++nr_features_released;
       it = retired_nr_features.erase(it);
@@ -3326,12 +4429,27 @@ inline void DrainRetiredResources() {
       ++it;
     }
   }
+  nr_retirement_pending.store(!retired_nr_features.empty(), std::memory_order_relaxed);
 }
 
 // Requires runtime_mutex. Releases every retired entry immediately - used
 // before the direct runtime shuts down, after which its stale handles could
 // no longer be released safely.
 inline void FlushRetiredResources() {
+  if (worksets_released_logged < 16 && !retired_final_resources.empty()) {
+    uint64_t flush_bytes = 0;
+    for (const auto& retired : retired_final_resources) {
+      flush_bytes += retired.resources.allocated_bytes;
+    }
+    std::ostringstream message;
+    message << "NR teardown flush: releasing " << retired_final_resources.size()
+            << " retired workset(s), " << (flush_bytes >> 20) << " MiB held for"
+               " teardown (the per-workset release lines end here)";
+    Log(reshade::log::level::info, message.str());
+  }
+  // The per-workset release lines end with the flush; a re-armed runtime
+  // starts a fresh line budget.
+  if (!retired_final_resources.empty()) worksets_released_logged = 0;
   for (auto& retired : retired_final_resources) {
     ReleaseFinalResources(retired.resources);
     ++worksets_released;
@@ -3342,6 +4460,7 @@ inline void FlushRetiredResources() {
     if (retired.handle != nullptr) ++nr_features_released;
   }
   retired_nr_features.clear();
+  nr_retirement_pending.store(false, std::memory_order_relaxed);
 }
 
 inline void ReleaseCodecPipeline() {
@@ -3359,7 +4478,6 @@ inline void ReleaseCodecPipeline() {
   ReleaseCom(codec_pipeline.resolve_v6);
   ReleaseCom(codec_pipeline.encode_v6);
   ReleaseCom(codec_pipeline.linearize);
-  ReleaseCom(codec_pipeline.fov_guides);
   ReleaseCom(codec_pipeline.root_signature);
   ReleaseCom(codec_pipeline.look.compose);
   ReleaseCom(codec_pipeline.look.band);
@@ -3370,15 +4488,61 @@ inline void ReleaseCodecPipeline() {
 }
 
 // The proof a swapchain teardown waits for: every recording that carries NR
-// work was submitted and has completed (submission::RecordedWorkComplete).
-// It needs the queue detour, which is what attaches submissions to
-// recordings; without it only a session that never recorded NR work has
-// nothing to wait for, and anything else keeps its state (v6's behavior)
-// rather than guess.
-inline bool TeardownProofHolds() {
-  if (!submission::HasEverTrackedUses()) return true;
+// work was submitted, has completed and was closed (submission::
+// RecordedWorkState).  It needs the queue detour, which is what attaches
+// submissions to recordings; without it only a session that never recorded
+// NR work has nothing to wait for, and anything else keeps its state (v6's
+// behavior) rather than guess.
+inline submission::RecordedWork TeardownProof() {
+  if (!submission::HasEverTrackedUses()) return submission::RecordedWork::kComplete;
   return queue_tracking_active.load(std::memory_order_acquire)
-         && submission::RecordedWorkComplete();
+             ? submission::RecordedWorkState()
+             : submission::RecordedWork::kPending;
+}
+
+// Whether the proof-gated teardown may release on `proof`.  A replayable
+// recording - completed, never Reset - keeps NR state (LIFE-08: releasing on
+// it let a replay run NR work against freed state and hang the device).
+// Keeping it costs nothing while the game stays on NR's device: its next
+// evaluate there resumes NR on that state (NrWaitsForTeardown).  Two things
+// end the wait, each counted (teardown_replayable_releases) and logged:
+//   - the game's last tracked queue was destroyed (the queue-destroy
+//     service point; a list runs only on a queue).  This is the exit: every
+//     engine leaves its last frame's lists un-Reset, and without it the
+//     release would wait for a list destroy, which cannot service a teardown
+//     (OnDestroyCommandListEvent), while NGX's reference kept the device -
+//     and so destroy_device - from ever coming;
+//   - an evaluate on ANOTHER device was declined for the teardown.  What
+//     that gives up is a replay of an old-device list after the game moved.
+//
+// A pending proof - a recording never submitted, or a submission that never
+// completed - would decline the new device for the rest of the session
+// (TIME-07: nothing aged the teardown).  After kTeardownAbandonNs of it with
+// the new device waiting, the old device's work is taken as abandoned and
+// the release goes ahead, counted (teardown_abandoned_releases) and logged:
+// NR off for good is the worst outcome, and a late submit of that work is a
+// fault on a device the game has left.  A parked submit (UE's RHI thread in
+// ReShade's queue lock, the case the proof exists for) lands within
+// milliseconds of the destroy.
+inline constexpr int64_t kTeardownAbandonNs = 2'000'000'000;
+
+// The replayable rule above, shared by the swapchain teardown and the
+// runtime switch (EnsureDirectRuntime): a completed recording that was never
+// Reset is given up once the game renders elsewhere, or once no queue is
+// left to replay it on.
+inline bool ReplayableMayRelease(bool game_elsewhere) {
+  return game_elsewhere || !AnyQueueTracked();
+}
+
+inline bool TeardownMayRelease(submission::RecordedWork proof) {
+  if (proof == submission::RecordedWork::kComplete) return true;
+  const bool other_device = teardown_other_device_waiting.load(std::memory_order_acquire);
+  if (proof == submission::RecordedWork::kReplayable) {
+    return ReplayableMayRelease(other_device);
+  }
+  return other_device
+         && SteadyNowNs() - teardown_pending_since_ns.load(std::memory_order_relaxed)
+                >= kTeardownAbandonNs;
 }
 
 // Waits for the work already submitted on every tracked queue, bounded to
@@ -3386,21 +4550,33 @@ inline bool TeardownProofHolds() {
 // leans on.  A removed device (UINT64_MAX) has nothing left to wait for.
 // Returns whether every queue finished in time.
 inline bool WaitForTrackedQueues() {
-  bool finished = true;
-  if (HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
-    for (const auto& [fence, value] : AcquireGpuLease(0).waits) {
-      if (fence->GetCompletedValue() < value
-          && SUCCEEDED(fence->SetEventOnCompletion(value, event))
-          && WaitForSingleObject(event, 1000) == WAIT_TIMEOUT) {
-        finished = false;
-      }
+  const GpuLease lease = AcquireGpuLease(0);
+  // A failed queue Signal leaves an incomplete lease even when another
+  // queue supplied a fence. Waiting only those healthy fences is not proof
+  // of all submitted work. With no queues left, the recording proof still
+  // controls release (including tokens from destroyed queues).
+  if (!lease.coverage_complete && AnyQueueTracked()) return false;
+  for (const auto& [fence, value] : lease.waits) {
+    if (fence->GetCompletedValue() >= value) continue;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (event == nullptr) return false;
+    if (SUCCEEDED(fence->SetEventOnCompletion(value, event))) {
+      WaitForSingleObject(event, 1000);
     }
     CloseHandle(event);
+    // Event allocation/registration/wait failures used to report success.
+    // Read the fence again as the final authority, including device removal;
+    // an event result alone never licenses freeing resources beneath GPU work.
+    if (fence->GetCompletedValue() < value) return false;
   }
-  return finished;
+  return true;
 }
 
-inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list) {
+// `decline`, when given, is set to the terminal of an evaluate the runtime
+// passes through while it waits to switch device or face (v8, LIFE-12), and
+// left as the caller set it for every other failure.
+inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
+                                NrDeclineReason* decline = nullptr) {
   if (command_list == nullptr || !LoadDirectApi()) return false;
   if (direct_runtime_failed && direct_device == nullptr) return false;
   if (!parameter_runtime_ready) {
@@ -3473,65 +4649,145 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list) {
   }
 
   if (direct_device == device) {
+    runtime_face_run = 0;
     device->Release();
     return true;
   }
   if (direct_device != nullptr) {
-    // Named, not silent (observe-only).  The compare above is by raw
-    // pointer on purpose: NGX has to run in the world of the list it records
-    // into, so a change of FACE - ReShade's device proxy to the native device
-    // or back, the evaluate's list having changed world - re-initializes like
-    // a change of device.  That rebuilds every feature and workset and, via
-    // FlushRetiredResources, releases retirements without waiting for their
-    // proofs; one flip is the Streamline layer arriving mid-session, a steady
-    // stream is two paths alternating worlds.  No lane produces either shape,
-    // so the line is capped rather than tuned.
-    //
-    // The frames NR recorded on the old face can still be executing when
-    // this runs (the same GPU, one or two frames in flight), so the tracked
-    // queues' submitted work is waited for first, as Shutdown does (v7.0.0-
-    // rc10; until then the release did not wait at all).  A recording that
-    // carries NR work and is not yet submitted cannot be waited for here -
-    // the thread that submits it may be this one - so it is counted and
-    // named, observe-only: no field log has shown this path (235 logs), and
-    // a new decline needs one first (AGENTS.md).
-    const bool queues_finished = WaitForTrackedQueues();
-    const bool proven = TeardownProofHolds();
-    if (!proven) {
-      nr_runtime_reinit_unproven.fetch_add(1, std::memory_order_relaxed);
+    // The compare above is by raw pointer on purpose: NGX has to run in the
+    // world of the list it records into, so a change of FACE - ReShade's
+    // device proxy to the native device or back, the evaluate's list having
+    // changed world - needs a re-initialization like a change of device.
+    // That rebuilds every feature and workset and resets all NR history.
+    // One flip is a Streamline layer arriving mid-session; a steady stream
+    // is two NGX paths alternating worlds, and re-initializing per flip
+    // would reset NR every frame (LIFE-12).  No lane produces either shape
+    // (a host alternating a proxied and a native list crashes bare), so the
+    // rules below are read from the code, not measured:
+    //   - the other face of the SAME device switches the runtime only after
+    //     it has been the only face for kRuntimeFaceSwitchEvaluates
+    //     evaluates in a row; until then each of its evaluates passes
+    //     through (runtime_face_alternation), and an evaluate in the
+    //     runtime's own face starts the count again, so strict alternation
+    //     never switches;
+    //   - any switch - a different device, or a face that settled - waits
+    //     until the work NR recorded on the old one is PROVEN complete
+    //     (v8; rc10 waited for the tracked queues and then released anyway,
+    //     counted as nr_runtime_reinit_unproven): the frames recorded there
+    //     can still be executing (the same GPU, one or two frames in flight)
+    //     or not yet submitted, and freeing their features and worksets
+    //     under them is a GPU use-after-free.  The evaluate passes through
+    //     (runtime_switch_pending) and the next one retries;
+    //   - only the FIRST attempt for a target runs the bounded queue wait
+    //     (up to 1 s per queue, under runtime_mutex); every retry polls the
+    //     proof and returns at once, so a pending switch never stalls the
+    //     evaluate thread;
+    //   - a replayable proof (every submission completed, a recording never
+    //     Reset) is given up by the swapchain teardown's rule
+    //     (ReplayableMayRelease), with the switch's own evaluates waiting
+    //     kTeardownAbandonNs since the first attempt as the evidence that
+    //     the game renders elsewhere, and counted as that teardown's
+    //     replayable releases are.  A pending proof (work unsubmitted or
+    //     unfinished) is never given up here: it stays a retry.
+    const bool same_device =
+        renodx::utils::directx::SameNativeObject(direct_device, device);
+    ID3D12Device* native_face = device;
+    const bool proxy_face =
+        renodx::utils::directx::NativeFromReShadeProxy(&native_face);
+    const char* const target =
+        !same_device ? "a different D3D12 device"
+        : proxy_face ? "ReShade's proxy of its D3D12 device"
+                     : "the native face of its D3D12 device";
+    if (same_device) {
+      if (runtime_face_candidate != device) {
+        runtime_face_candidate = device;
+        runtime_face_run = 0;
+      }
+      if (runtime_face_run < kRuntimeFaceSwitchEvaluates) {
+        ++runtime_face_run;
+        if (decline != nullptr) *decline = NrDeclineReason::kRuntimeFaceAlternation;
+        static uint64_t logged_face_alternation = 0;
+        if (++logged_face_alternation <= kRuntimeSwitchDeclineLogCap) {
+          Log(reshade::log::level::warning,
+              std::string("an evaluate is recorded in ") + target
+                  + " while NR's runtime runs in the other face (NGX records"
+                    " in the world of its list); it passes through without NR"
+                    " (runtime_face_alternation), and NR switches faces once"
+                    " this face is the only one for "
+                  + std::to_string(kRuntimeFaceSwitchEvaluates)
+                  + " evaluates in a row"
+                  + (logged_face_alternation == kRuntimeSwitchDeclineLogCap
+                         ? "; further occurrences are not logged"
+                         : ""));
+        }
+        device->Release();
+        return false;
+      }
+    }
+    bool queues_finished = true;
+    if (runtime_switch_target != device) {
+      runtime_switch_target = device;
+      runtime_switch_since_ns = SteadyNowNs();
+      queues_finished = WaitForTrackedQueues();
+    }
+    const submission::RecordedWork proof = TeardownProof();
+    const bool replay_given_up =
+        proof == submission::RecordedWork::kReplayable
+        && ReplayableMayRelease(SteadyNowNs() - runtime_switch_since_ns
+                                >= kTeardownAbandonNs);
+    if (proof != submission::RecordedWork::kComplete && !replay_given_up) {
+      if (decline != nullptr) *decline = NrDeclineReason::kRuntimeSwitchPending;
+      static uint64_t logged_switch_pending = 0;
+      if (++logged_switch_pending <= kRuntimeSwitchDeclineLogCap) {
+        Log(reshade::log::level::warning,
+            std::string("NR's runtime waits to re-initialize for ") + target
+                + (proof == submission::RecordedWork::kReplayable
+                       ? ": a recording carrying NR work completed but was"
+                         " never Reset, so the game can execute it again"
+                         " (given up 2 s after the first attempt)"
+                   : queues_finished
+                       ? ": a recording carrying NR work is not proven"
+                         " complete (unsubmitted, or its queue untracked)"
+                       : ": a tracked queue had not finished its submitted"
+                         " work after 1 s")
+                + "; nothing is released, the evaluate passes through without"
+                  " NR (runtime_switch_pending) and the next one retries"
+                + (logged_switch_pending == kRuntimeSwitchDeclineLogCap
+                       ? "; further occurrences are not logged"
+                       : ""));
+      }
+      device->Release();
+      return false;
+    }
+    if (replay_given_up) {
+      teardown_replayable_releases.fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t changes =
         nr_runtime_device_changes.fetch_add(1, std::memory_order_relaxed) + 1;
     if (changes <= kNrRuntimeDeviceChangeLogCap) {
-      ID3D12Device* native_face = device;
-      const bool proxy_face =
-          renodx::utils::directx::NativeFromReShadeProxy(&native_face);
-      std::ostringstream message;
-      message << "NR's direct runtime re-initializes for "
-              << (!renodx::utils::directx::SameNativeObject(direct_device, device)
-                      ? "a different D3D12 device"
-                  : proxy_face
-                      ? "ReShade's proxy of the same D3D12 device (the"
-                        " evaluate's command list changed world, and NGX"
-                        " records in the world of its list)"
-                      : "the native face of the same D3D12 device (the"
-                        " evaluate's command list changed world, and NGX"
-                        " records in the world of its list)")
-              << "; change " << changes
-              << (proven ? "; NR's recorded work had completed"
-                  : queues_finished
-                      ? "; a recording carrying NR work was NOT proven"
-                        " complete (unsubmitted, or its queue untracked)"
-                      : "; a tracked queue had not finished its submitted"
-                        " work after 1 s")
-              << (changes == kNrRuntimeDeviceChangeLogCap
-                      ? ", further changes are not logged"
-                      : "");
-      Log(reshade::log::level::warning, message.str());
+      Log(reshade::log::level::warning,
+          std::string("NR's direct runtime re-initializes for ") + target
+              + (same_device
+                     ? " (the evaluate's command list changed world, and NGX"
+                       " records in the world of its list)"
+                     : "")
+              + "; change " + std::to_string(changes)
+              + (replay_given_up
+                     ? "; NR's recorded work had completed, and a recording"
+                       " carrying it that was never Reset is given up after"
+                       " 2 s of waiting (counted as"
+                       " teardown[replayable_release=])"
+                     : "; NR's recorded work had completed")
+              + (changes == kNrRuntimeDeviceChangeLogCap
+                     ? ", further changes are not logged"
+                     : ""));
     }
     ReleaseFeatureStates();
     RetireAllWorksets();
     ReleaseCodecPipeline();
+    // Releases retirements without their own proofs: reached only on the
+    // proof above, or on a replayable one given up as the swapchain
+    // teardown gives it up.
     FlushRetiredResources();
     // Guard re-entrancy like create/evaluate/release do: this runs under
     // runtime_mutex, and if the signed runtime called back into a detoured
@@ -3549,6 +4805,10 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list) {
     parameter_runtime_via_core = false;
     ngx_core_module = nullptr;
   }
+  // A new runtime starts a new face count and a new switch.
+  runtime_face_candidate = nullptr;
+  runtime_face_run = 0;
+  runtime_switch_target = nullptr;
 
   const auto data_path = AddonDirectory();
   NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
@@ -3573,9 +4833,7 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list) {
     std::ostringstream message;
     message << "direct Init failed with 0x" << std::hex
             << static_cast<uint32_t>(result)
-            << "; NR is unavailable in this session. Update your NVIDIA driver, or"
-               " replace nvngx_dlssnr.dll with the reference build (sha256 in the"
-               " addon README) and restart";
+            << "; NR is unavailable in this session: " << NrStartAdvice();
     Log(reshade::log::level::error, message.str());
     direct_runtime_failed = true;
     device->Release();
@@ -3587,10 +4845,61 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list) {
   last_nr_device_native = direct_device_native;
   direct_runtime_failed = false;
   Log(reshade::log::level::info, "signed DLSSNR 310.8.0 D3D12 runtime initialized");
+  lastgasp::MarkOnce("nr:runtime-loaded");
+  // ENV-04's pair: the declared minimum is not a hard floor for this
+  // runtime, and a session that starts below it says so once, at info.
+  if (direct_runtime_requirements.DriverBelowMinimum()) {
+    char text[200] = {};
+    snprintf(text, sizeof(text),
+             "NR runtime started on NVIDIA driver %u.%02u, below the %u.%02u it"
+             " declares (the declared minimum is not a hard floor for this"
+             " runtime)",
+             direct_runtime_requirements.driver_x100 / 100,
+             direct_runtime_requirements.driver_x100 % 100,
+             direct_runtime_requirements.minimum_driver_x100 / 100,
+             direct_runtime_requirements.minimum_driver_x100 % 100);
+    Log(reshade::log::level::info, text);
+  }
   return true;
 }
 
+// The exposure scalars and create flags of an evaluate's parameter block,
+// with no resource read: shared by DeriveFeatureState and the Vulkan path
+// (whose resources are NVSDK_NGX_Resource_VK, not ID3D12Resource).
+inline void ReadExposureScalars(const NVSDK_NGX_Parameter* parameters, FeatureState* state) {
+  state->has_pre_exposure = GetFloatIfPresent(
+      parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, state->pre_exposure);
+  state->exposure.has_pre_exposure = state->has_pre_exposure;
+  state->exposure.pre_exposure = state->pre_exposure;
+  state->exposure.has_scale = GetFloatIfPresent(
+      parameters, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, state->exposure.scale);
+  int32_t flags = 0;
+  if (NVSDK_NGX_SUCCEED(const_cast<NVSDK_NGX_Parameter*>(parameters)->Get(
+          NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &flags))) {
+    state->create_flags = static_cast<uint32_t>(flags);
+  }
+  state->exposure.auto_exposure =
+      (state->create_flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0;
+}
+
 inline FeatureState DeriveFeatureState(const NVSDK_NGX_Parameter* parameters) {
+  // Feeder ABI 1 explicitly distinguishes a companion's control window
+  // (HostMode=1) from the game presentation (HostMode=0). Its game image is
+  // evaluated on a separate queue; capturing the helper's Present cannot
+  // capture that image. Trust the complete published tuple only. Unknown
+  // producers/versions retain final-frame captures; the user can override.
+  // Contract: jlrouzies-fr/DLSS5-Feeder, 0a9ed23c, src/feed_dfc.h.
+  if (!screenshot::separate_presentation.load(std::memory_order_relaxed)
+      && screenshot::HasSeparatePresentationContract(
+          GetUInt(parameters, "DFC.Feeder.ContractVersion"),
+          GetUInt(parameters, "DFC.Feeder.ProviderId"),
+          GetUInt(parameters, "DFC.Feeder.HostMode"),
+          GetUInt(parameters, "DFC.Feeder.EvaluateCadence"))) {
+    screenshot::separate_presentation.store(true, std::memory_order_release);
+    Log(reshade::log::level::info,
+        "separate helper presentation confirmed by Feeder ABI 1; Auto captures "
+        "evaluated model buffers, not the helper window (NRScreenshotSource overrides)");
+  }
   FeatureState state;
   state.input_width = GetUInt(
       parameters,
@@ -3607,10 +4916,27 @@ inline FeatureState DeriveFeatureState(const NVSDK_NGX_Parameter* parameters) {
   state.create_input_height = state.input_height;
   state.output_width = GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth);
   state.output_height = GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight);
-  state.motion_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
-  state.motion_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
-  state.depth_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
-  state.depth_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+  state.declared_output_width = state.output_width;
+  state.declared_output_height = state.output_height;
+  state.output_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+  state.output_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+  int32_t output_subrects = 0;
+  state.has_output_subrects_switch = parameters != nullptr
+      && NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetI(
+          const_cast<NVSDK_NGX_Parameter*>(parameters),
+          NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, &output_subrects));
+  state.output_subrects_enabled = output_subrects != 0;
+  // Both axes are read even when X is absent (bitwise |, no short circuit).
+  state.has_motion_base =
+      GetUIntIfPresent(
+          parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &state.motion_x)
+      | GetUIntIfPresent(
+          parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, &state.motion_y);
+  state.has_depth_base =
+      GetUIntIfPresent(
+          parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &state.depth_x)
+      | GetUIntIfPresent(
+          parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, &state.depth_y);
   // Motion scales are read presence-aware with NO derive-time default: on a
   // per-evaluate parameter block without Width/Height the dims are still zero
   // here (they are filled from the create contract by the caller afterwards),
@@ -3642,21 +4968,7 @@ inline FeatureState DeriveFeatureState(const NVSDK_NGX_Parameter* parameters) {
     state.exposure.texture_width = static_cast<uint32_t>(desc.Width);
     state.exposure.texture_height = desc.Height;
   }
-  state.has_pre_exposure = GetFloatIfPresent(
-      parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, state.pre_exposure);
-  state.exposure.has_pre_exposure = state.has_pre_exposure;
-  state.exposure.pre_exposure = state.pre_exposure;
-  state.exposure.has_scale = GetFloatIfPresent(
-      parameters, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, state.exposure.scale);
-
-  int32_t flags = 0;
-  if (NVSDK_NGX_SUCCEED(parameters->Get(
-          NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-          &flags))) {
-    state.create_flags = static_cast<uint32_t>(flags);
-  }
-  state.exposure.auto_exposure =
-      (state.create_flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0;
+  ReadExposureScalars(parameters, &state);
   if (ID3D12Resource* output = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
       output != nullptr) {
     const auto desc = output->GetDesc();
@@ -3711,14 +5023,6 @@ inline bool CreateRootSignature(
   return true;
 }
 
-// The codec root signature's constant block, in dwords (see the root
-// parameter below and V6CodecConstants).
-inline constexpr uint32_t kCodecRootConstants = 28;
-// Dword index of Foveation in every codec cbuffer view.
-// First dword of the foveated grid in every codec view: packed X, packed Y,
-// G(1) X, G(1) Y (foveation.hlsli).
-inline constexpr uint32_t kCodecFoveationDword = 24;
-
 inline bool EnsureCodecRootSignature(ID3D12Device* device) {
   if (codec_pipeline.root_signature != nullptr) return true;
   NoteFirstDirectxInitialize();
@@ -3751,10 +5055,12 @@ inline bool EnsureCodecRootSignature(ID3D12Device* device) {
   root_parameters[1].DescriptorTable.NumDescriptorRanges = 1;
   root_parameters[1].DescriptorTable.pDescriptorRanges = &ranges[1];
   root_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  // 28 dwords: the v6/legacy maps (24) plus Foveation at dword 24, rounded to
-  // the 16-byte register the HLSL views declare (an undersized root constant
-  // block trips the debug layer against a declared cbuffer).
-  root_parameters[2].Constants.Num32BitValues = kCodecRootConstants;
+  // 28 dwords (112 B): the v6 cbuffer's 25 dwords round up to a 16-byte
+  // multiple as a declared cbuffer (fxc pads 100 -> 112 B), and the debug
+  // layer checks a shader's declared cbuffer size against exactly this.  The
+  // legacy shaders declare 80 B and never read past dword 19; dwords 24..27
+  // are the v6-only style highlight guard plus alignment pad.
+  root_parameters[2].Constants.Num32BitValues = 28;
   root_parameters[2].Constants.ShaderRegister = 0;
 
   D3D12_ROOT_SIGNATURE_DESC root_desc{};
@@ -4164,6 +5470,33 @@ inline uint8_t InferHdrMode(DXGI_FORMAT format) {
   }
 }
 
+// The codec HDR mode of the surface NR encodes (the after path's Output,
+// pre-SR's Color): the format's inference, promoted to linear by the game's
+// IsHDR create flag, and demoted to SDR for an R10G10B10A2 surface without
+// it (Control's SDR, not PQ).  A FLOAT surface without the flag stays
+// scene-linear.  DLSS reads such a buffer as display-referred (guide 3.1.2),
+// so NR may then see it encoded twice - but no title in the field logs is
+// known to send one, and the flags are best effort (the parameter block, or
+// the create this addon saw), so the default waits for a field log.  The
+// one-shot line below is what such a log would show, and NRSourceEncoding=1
+// (display-referred SDR, decoded to light since rc11) is the override.
+inline uint8_t FrameHdrMode(DXGI_FORMAT format, uint32_t create_flags) {
+  if ((create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
+    return std::max<uint8_t>(InferHdrMode(format), 1u);
+  }
+  if (format == DXGI_FORMAT_R10G10B10A2_UNORM) return 0;
+  const uint8_t hdr_mode = InferHdrMode(format);
+  static std::atomic<bool> logged_float_without_hdr{false};
+  if (hdr_mode == 1 && source_encoding.load() == 0u
+      && !logged_float_without_hdr.exchange(true)) {
+    Log(reshade::log::level::info,
+        "float DLSS surface (format " + std::to_string(static_cast<uint32_t>(format))
+            + ") without the IsHDR create flag: DLSS reads it as display-referred,"
+              " NR as scene-linear; NRSourceEncoding=1 declares it display-referred SDR");
+  }
+  return hdr_mode;
+}
+
 // Resolves the v6 codec's source-content interpretation for an HDR workset.
 // The output format is EVIDENCE, not proof: games write PQ into FP16, scene
 // linear into R10G10B10A2, and display-referred SDR into float buffers, and
@@ -4185,7 +5518,8 @@ inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode) {
     encoding_choice = 2u;
   }
   switch (encoding_choice) {
-    case 1u:  // SDR: display-referred values in a float buffer, relative
+    case 1u:  // SDR: display-referred sRGB-encoded values in a float buffer,
+              // relative; v6_linearize decodes them (V6EncodingConstant)
       units.encoding = codec::Encoding::Sdr;
       break;
     case 2u:  // scene-linear, relative until a unit is declared
@@ -4206,6 +5540,30 @@ inline codec::SourceUnits InterpretSourceUnits(uint8_t hdr_mode) {
     units.unit_nits = linear_unit_nits.load();
   }
   return units;
+}
+
+// The v6 shaders' Encoding constant for a workset's source encoding: 1 =
+// scene-linear (no transfer), 2 = PQ, 3 = sRGB.  v6_linearize decodes the
+// game's values into the linear work surface with it and v6_commit encodes
+// the result back, so every stage between them - meter, encode, resolve,
+// pedestal - sees linear light whatever the source carried.  Through rc10
+// Sdr fell through to 1: NRSourceEncoding=1 fed sRGB code values to the
+// codec as if they were light, and the encode's own sRGB step encoded them
+// a second time.
+inline uint32_t V6EncodingConstant(const codec::SourceUnits& units) {
+  switch (units.encoding) {
+    // 4: PQ with BT.2020 primaries (the Present hook point's HDR10
+    // swapchain), converted to BT.709 around the v6 chain.
+    case codec::Encoding::Pq: return units.bt2020 ? 4u : 2u;
+    case codec::Encoding::Sdr: return 3u;
+    default: return 1u;
+  }
+}
+
+// The v6 dark gate for a workset's units: 1 nit in source units when the
+// units are calibrated, else 0.005 of the relative scale.
+inline float V6DarkGate(const codec::SourceUnits& units) {
+  return units.absolute && units.unit_nits > 0.f ? 1.f / units.unit_nits : 0.005f;
 }
 
 // What the game sent over one telemetry window (PLAN_FEED_V2.md section 7),
@@ -4293,11 +5651,14 @@ inline FinalResources* EnsureWorkset(
     // while the rest of the contract holds: a workset keeps what it has and
     // only grows, so a slider crossing its identity value costs one rebuild,
     // not one per crossing.  None wanted keeps them too (rc5): through rc4
-    // that freed them, so every Shape result toggle rebuilt the workset -
+    // that freed them, so every toggle of the look stage rebuilt the workset -
     // 13 rebuilds in one 20-second A/B in Alan Wake 2.  They go with the
     // workset.
     uint32_t look_surfaces,
-    bool create_pre_sr_color = false) {
+    bool create_pre_sr_color = false,
+    // The Present hook point's units (PresentTarget): the swapchain's colour
+    // space decides them, not the NRSourceEncoding family.
+    const codec::SourceUnits* units_override = nullptr) {
   if (device == nullptr || key == nullptr || input_width == 0 || input_height == 0
       || output_width == 0 || output_height == 0) {
     // Bounded by the caller's periodic failure retry, not per-frame.
@@ -4310,12 +5671,14 @@ inline FinalResources* EnsureWorkset(
     return nullptr;
   }
   const WorksetKey workset_key{owner, key};
+  NormStream* norm_stream = nullptr;
   if (const auto stream = features.find(owner); stream != features.end()) {
     if (stream->second.last_workset_key != nullptr
         && stream->second.last_workset_key != key) {
       ++game_window.alternations;
     }
     stream->second.last_workset_key = key;
+    norm_stream = &stream->second.norm;
   }
   // The resolved source-units contract (NRSourceEncoding / NRLinearUnitNits
   // folded into the format inference) participates in the reuse check: a
@@ -4323,14 +5686,8 @@ inline FinalResources* EnsureWorkset(
   // decision reads that snapshot, so an override change against the same
   // handle/resource/geometry would otherwise keep silently testing the old
   // color contract.
-  const codec::SourceUnits current_units = InterpretSourceUnits(hdr_mode);
-  // Stable governor (mode 2): a rebuild of the SAME stream - stack depth,
-  // working resolution, output format - keeps its committed divisor instead
-  // of re-priming, so a settings change cannot step the normalization.  The
-  // texel is carried only between relative worksets of one encoding (the
-  // value is in those units); index into retired_final_resources, see the
-  // swap after the last fallible allocation below.
-  size_t carried_commit = SIZE_MAX;
+  const codec::SourceUnits current_units =
+      units_override != nullptr ? *units_override : InterpretSourceUnits(hdr_mode);
   uint32_t look_alloc = look_surfaces;
   const auto contract_matches = [&](const FinalResources& resources) {
     return resources.original != nullptr
@@ -4345,6 +5702,7 @@ inline FinalResources* EnsureWorkset(
         && resources.units.encoding == current_units.encoding
         && resources.units.absolute == current_units.absolute
         && resources.units.unit_nits == current_units.unit_nits
+        && resources.units.bt2020 == current_units.bt2020
         && resources.block_mean != nullptr
         && (hdr_mode == 0
             || (resources.work0 != nullptr && resources.norm_scale != nullptr
@@ -4358,16 +5716,11 @@ inline FinalResources* EnsureWorkset(
       MarkWorksetUsed(&resources);
       return &resources;
     }
-    const bool carry = norm_governor.load(std::memory_order_relaxed) >= 2u
-        && hdr_mode != 0 && resources.hdr_mode != 0
-        && !resources.units.absolute && !current_units.absolute
-        && resources.units.encoding == current_units.encoding
-        && resources.norm_commit != nullptr && resources.norm_commit_primed;
-    const size_t retired_before = retired_final_resources.size();
+    // A rebuild of the same stream - stack depth, working resolution, output
+    // format - keeps its committed divisor: the stream's texel (NormStream)
+    // outlives the workset, so a settings change cannot step or re-prime
+    // the normalization.
     RetireWorkset(workset_key);
-    if (carry && retired_final_resources.size() == retired_before + 1) {
-      carried_commit = retired_before;
-    }
   }
   // Enforce the pool budget by evicting the least recently used workset. CPU
   // present age is not proof that the GPU finished a command list, so every
@@ -4383,38 +5736,54 @@ inline FinalResources* EnsureWorkset(
   // the `workset_churn` lane asserts is non-zero.
   while (worksets.size() >= max_worksets.load()) {
     auto lru = worksets.begin();
+    auto recyclable = worksets.end();
     for (auto it = worksets.begin(); it != worksets.end(); ++it) {
       if (it->second.last_used_generation < lru->second.last_used_generation) {
         lru = it;
       }
+      if (it->first.handle == owner
+          && it->second.last_used_generation < present_generation
+          && contract_matches(it->second)
+          && (look_surfaces & ~it->second.look_surfaces) == 0u
+          && queue_tracking_active.load(std::memory_order_relaxed)
+          && WorksetRecordingsComplete(it->second)
+          && (recyclable == worksets.end()
+              || it->second.last_used_generation
+                  < recyclable->second.last_used_generation)) {
+        recyclable = it;
+      }
     }
     // Recycle before evicting (PLAN_REHAB_V7 section 8 item 14).  Every
-    // surface in a workset is the addon's own - `original` is a scratch copy,
-    // and the one view of a game resource (the pre-SR source) is rewritten by
-    // SetSourceView on change - so a workset of the same feature and
-    // contract that no recording can still reach takes the new output as it
-    // is.  Memory stays at the NRMaxWorksets budget.  Not this present's: the
-    // AdmitOutputPass rule lets one feature process two outputs per present,
-    // and those must never share scratch.  When the tracker cannot prove the
-    // workset idle, the eviction below runs exactly as before.
-    if (lru->first.handle == owner
-        && lru->second.last_used_generation < present_generation
-        && contract_matches(lru->second)
-        && (look_surfaces & ~lru->second.look_surfaces) == 0u
-        && queue_tracking_active.load(std::memory_order_relaxed)
-        && WorksetRecordingsComplete(lru->second)) {
-      auto node = worksets.extract(lru);
+    // surface in a workset is the addon's own - `original` is a scratch copy
+    // - except the pre-SR source, which is released below, so a workset of
+    // the same feature and contract that no recording can still reach takes
+    // the new output as it is.  Memory stays at the NRMaxWorksets budget.
+    // Not this present's: the AdmitOutputPass rule lets one feature process
+    // two outputs per present, and those must never share scratch.  When the
+    // tracker cannot prove the workset idle, the eviction below runs exactly
+    // as before.
+    if (recyclable != worksets.end()) {
+      auto node = worksets.extract(recyclable);
       node.key() = workset_key;
       FinalResources& recycled = worksets.insert(std::move(node)).position->second;
-      // LIFE-01: the recycled workset belongs to a new output. The tracker
-      // above proved all its recordings complete, so drop the previous
-      // pre-SR colour and its cached binding before an address is reused.
+      // The pre-SR source is the one game resource a workset holds, and its
+      // views are keyed on the pointer: SetSourceView skips a slot whose
+      // recorded pointer matches.  Carried across the re-key (rc10), the
+      // workset held the OLD color and viewed the new one unheld; a game
+      // that frees that color and allocates the next target at its address
+      // (pooled render targets, transient heaps) then matched the pointer,
+      // skipped the rewrite, and NR read the released memory (LIFE-01:
+      // black frames on the hostile host, a page fault and TDR once the
+      // memory is gone).  WorksetRecordingsComplete just proved that no
+      // recording reaches it, so it is released here with every view of
+      // it; ProcessInlinePreSR takes and views the new color together.
       if (recycled.pre_sr_source != nullptr) {
-        for (auto& bound : recycled.bound_sources) {
+        for (ID3D12Resource*& bound : recycled.bound_sources) {
           if (bound == recycled.pre_sr_source) bound = nullptr;
         }
         ReleaseCom(recycled.pre_sr_source);
       }
+      ++worksets_recycled;
       MarkWorksetUsed(&recycled);
       if (!logged_workset_recycle) {
         logged_workset_recycle = true;
@@ -4427,38 +5796,18 @@ inline FinalResources* EnsureWorkset(
     }
     RetireWorksetResources(std::move(lru->second));
     worksets.erase(lru);
+    // A game whose renderer cycles the upscaled target through more distinct
+    // resources than the budget evicts the workset it is about to need
+    // again, and a workset is ~13 committed textures at output resolution
+    // plus a descriptor heap - so it is rebuilt every frame.  Measured on the
+    // T2 `output_churn` lane, a ring of six against the default four: 239
+    // worksets built over 240 frames, 3737 us of NR CPU per evaluate against
+    // 358 us, 39.7 fps against 86.4.  The health ledger's workset_thrash row
+    // says so (TIME-05): evictions per NR frame over a window, where the
+    // one-shot line this replaces compared a session total with presents -
+    // silent for an hour-clean session that starts thrashing, and loud for a
+    // title that runs several evaluates per present.
     ++worksets_evicted;
-    // Say so, once, when the pool is thrashing.  A game whose renderer cycles
-    // the upscaled target through more distinct resources than the budget
-    // evicts the workset it is about to need again, and a workset is ~13
-    // committed textures at output resolution plus a descriptor heap - so it
-    // is rebuilt every frame.  Measured on the T2 `output_churn` lane, a ring
-    // of six against the default four: 239 worksets built over 240 frames,
-    // 3737 us of NR CPU per evaluate against 358 us, 39.7 fps against 86.4.
-    //
-    // This is the whole reason the line exists.  Without it that session is a
-    // bug report that says "it is slow", which is not actionable; with it the
-    // log names the cause and the one setting that answers it.  Since 7.0.0
-    // the recycle above answers the common case; this fires only when the
-    // tracker cannot prove the least-recently-used workset idle.
-    //
-    // Threshold: evicting on more than half of all presents.  A game that
-    // legitimately runs several NGX passes per frame evicts on SOME presents;
-    // only a working set larger than the budget evicts on nearly all of them.
-    if (!logged_workset_thrash && worksets_evicted > 30
-        && worksets_evicted > present_generation / 2) {
-      logged_workset_thrash = true;
-      std::ostringstream thrash;
-      thrash << "NR workset pool is thrashing: " << worksets_evicted
-             << " evictions over " << present_generation
-             << " presents, budget " << max_worksets.load()
-             << ".  This game cycles its upscaled output through more targets"
-                " than the pool holds, so NR rebuilds its working surfaces"
-                " every frame - expect roughly half the frame rate NR would"
-                " otherwise cost.  Raising NRMaxWorksets (1-8) to at least the"
-                " number of targets the game rotates through removes it.";
-      Log(reshade::log::level::warning, thrash.str());
-    }
   }
   // The signed NR runtime consumes FP16/FP32-like color.  Keep that working
   // surface independent from the game's swap/output format; this allows
@@ -4499,12 +5848,14 @@ inline FinalResources* EnsureWorkset(
   // input contract is rejected by shipped runtimes); the decode stage upscales.
   const uint32_t neural_width = input_width;
   const uint32_t neural_height = input_height;
+  // HDR: `original` doubles as `decoded` (the FinalResources note), so it
+  // takes decoded's UAV flag.
   if (!CreateScratchTexture(
           device,
           output_width,
           output_height,
           concrete_format,
-          D3D12_RESOURCE_FLAG_NONE,
+          hdr_mode != 0 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,
            D3D12_RESOURCE_STATE_COPY_DEST,
            &resources.original,
            L"DLSS5 Generic original DLSS output")
@@ -4536,15 +5887,16 @@ inline FinalResources* EnsureWorkset(
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
           &resources.nr_output,
           L"DLSS5 Generic raw neural output")
-      || !CreateScratchTexture(
-          device,
-          output_width,
-          output_height,
-          concrete_format,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-          &resources.decoded,
-          L"DLSS5 Generic decoded DLSS output")
+      || (hdr_mode == 0
+          && !CreateScratchTexture(
+              device,
+              output_width,
+              output_height,
+              concrete_format,
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+              D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              &resources.decoded,
+              L"DLSS5 Generic decoded DLSS output"))
       || (hdr_mode == 0 && requested_stack > 1
           && !CreateScratchTexture(
               device,
@@ -4571,10 +5923,22 @@ inline FinalResources* EnsureWorkset(
   // norm_scale is the single divisor texel produced from work0 and consumed
   // in the same command list before NR evaluates.
   if (hdr_mode != 0) {
+    resources.decoded = resources.original;
+    resources.decoded->AddRef();
     const DXGI_FORMAT work_format =
         concrete_format == DXGI_FORMAT_R32G32B32A32_FLOAT
             ? DXGI_FORMAT_R32G32B32A32_FLOAT
             : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // The committed divisor is the stream's (NormStream): bound when it
+    // exists on this device in these relative units, else created and
+    // adopted by the stream once nothing below can fail.
+    const bool shared_commit = norm_stream != nullptr
+        && norm_stream->commit != nullptr && norm_stream->device == device
+        && !current_units.absolute && norm_stream->encoding == current_units.encoding;
+    if (shared_commit) {
+      norm_stream->commit->AddRef();
+      resources.norm_commit = norm_stream->commit;
+    }
     if (!CreateScratchTexture(
             device, output_width, output_height, work_format,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -4596,16 +5960,17 @@ inline FinalResources* EnsureWorkset(
                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                &resources.norm_scale, L"DLSS5 Generic v6 frame scale")
-        || !CreateScratchTexture(
-               device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
-               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-               D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-               &resources.norm_commit,
-               L"DLSS5 Generic v6 committed frame scale")) {
+        || (!shared_commit
+            && !CreateScratchTexture(
+                   device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                   &resources.norm_commit,
+                   L"DLSS5 Generic v6 committed frame scale"))) {
       ReleaseFinalResources(resources);
       return nullptr;
     }
-    resources.units = InterpretSourceUnits(hdr_mode);
+    resources.units = current_units;
   }
   // The NR look stage's surfaces.  A failure here turns the look off for the
   // session and keeps the workset: NR itself does not depend on them.
@@ -4633,12 +5998,12 @@ inline FinalResources* EnsureWorkset(
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &resources.look_band_b,
                       L"DLSS5 Generic look band B")
                   || !CreateScratchTexture(
-                      device, band_width, band_height, DXGI_FORMAT_R32_FLOAT,
+                      device, band_width, band_height, DXGI_FORMAT_R32G32_FLOAT,
                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &resources.look_band_max_a,
                       L"DLSS5 Generic look band peak A")
                   || !CreateScratchTexture(
-                      device, band_width, band_height, DXGI_FORMAT_R32_FLOAT,
+                      device, band_width, band_height, DXGI_FORMAT_R32G32_FLOAT,
                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &resources.look_band_max_b,
                       L"DLSS5 Generic look band peak B")))
@@ -4696,17 +6061,18 @@ inline FinalResources* EnsureWorkset(
     return nullptr;
   }
   resources.descriptors->SetName(L"renodx-dlss5.workset.descriptors");
-  if (carried_commit != SIZE_MAX && resources.norm_commit != nullptr) {
-    // Nothing below can fail, so the carry is safe to commit: SWAP with the
-    // retired set rather than share.  The retired set then releases the fresh
-    // (never-used) texel through its own fence-backed retirement, while the
-    // carried one - possibly still referenced by the old set's in-flight
-    // lists - stays owned here; its tracked uses cover both sets' recordings.
-    FinalResources& retired = retired_final_resources[carried_commit].resources;
-    std::swap(resources.norm_commit, retired.norm_commit);
-    resources.norm_commit_primed = true;
-    resources.norm_commit_epoch = retired.norm_commit_epoch;
-    resources.norm_last_ns = retired.norm_last_ns;
+  if (norm_stream != nullptr && resources.norm_commit != nullptr
+      && resources.norm_commit != norm_stream->commit && !resources.units.absolute) {
+    // Nothing below can fail: the stream adopts the fresh texel (its first
+    // workset, another device, other units) and primes on its first frame.
+    // Worksets still bound to the old one keep it alive by their own
+    // references until they retire.
+    ReleaseCom(norm_stream->commit);
+    resources.norm_commit->AddRef();
+    *norm_stream = NormStream{
+        .commit = resources.norm_commit,
+        .device = device,
+        .encoding = resources.units.encoding};
   }
   resources.descriptor_size = device->GetDescriptorHandleIncrementSize(
       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -4915,8 +6281,8 @@ inline FinalResources* EnsureWorkset(
         {resources.look_output, kWorkingFormat},
         {resources.look_band_a, DXGI_FORMAT_R32G32B32A32_FLOAT},
         {resources.look_band_b, DXGI_FORMAT_R32G32B32A32_FLOAT},
-        {resources.look_band_max_a, DXGI_FORMAT_R32_FLOAT},
-        {resources.look_band_max_b, DXGI_FORMAT_R32_FLOAT},
+        {resources.look_band_max_a, DXGI_FORMAT_R32G32_FLOAT},
+        {resources.look_band_max_b, DXGI_FORMAT_R32G32_FLOAT},
         {resources.look_up_proxy, kWorkingFormat},
         {resources.look_up_neural, kWorkingFormat},
         {resources.look_trace_histogram, DXGI_FORMAT_R32_TYPELESS},
@@ -4942,7 +6308,8 @@ inline FinalResources* EnsureWorkset(
   resources.id = next_workset_id++;
   for (ID3D12Resource* surface :
        {resources.original, resources.proxy, resources.nr_output,
-        resources.decoded, resources.decoded_alt, resources.pre_sr_color,
+        resources.decoded != resources.original ? resources.decoded : nullptr,
+        resources.decoded_alt, resources.pre_sr_color,
         resources.block_mean, resources.work0, resources.work_a,
         resources.work_b, resources.norm_scale, resources.norm_commit,
         resources.look_output, resources.look_band_a, resources.look_band_b,
@@ -4992,6 +6359,9 @@ inline FinalResources* EnsureWorkset(
         " (rotating buffers or a second DLSS stream); each keeps its own"
         " scratch surfaces, scale and temporal state");
   }
+  uint64_t live_now = 0;
+  for (const auto& [_, pooled] : worksets) live_now += pooled.allocated_bytes;
+  live_bytes_max = (std::max)(live_bytes_max, live_now);
   Log(reshade::log::level::info, message.str());
   if (look_alloc != 0) {
     std::ostringstream look_message;
@@ -5005,32 +6375,13 @@ inline FinalResources* EnsureWorkset(
   return &worksets.find(workset_key)->second;
 }
 
-inline bool EnsureNrFeature(
-    ID3D12GraphicsCommandList* command_list,
-    FeatureState& state,
-    uint32_t slot_index,
-    const FinalResources& resources,
-    uint32_t input_width,
-    uint32_t input_height,
-    uint32_t output_width,
-    uint32_t output_height) {
-  NrFeatureSlot& slot = state.slots[slot_index];
-  if (slot.handle != nullptr) return true;
-  if (command_list == nullptr || slot.failed) return false;
-  if (!EnsureDirectRuntime(command_list)) return false;
-
-  if (slot.parameters == nullptr) {
-    const NVSDK_NGX_Result allocate_result =
-        core_allocate_parameters(&slot.parameters);
-    last_result = static_cast<uint32_t>(allocate_result);
-    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
-      slot.failed = true;
-      slot.failed_ns = SteadyNowNs();
-      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
-      return false;
-    }
-  }
-  NVSDK_NGX_Parameter* parameters = slot.parameters;
+// Feature 18's create block: the contract the probe validated, shared by
+// the D3D12 after path (EnsureNrFeature) and the Vulkan one
+// (vulkan_path.hpp).  `create_flags` are the game DLSS feature's.
+inline void SetNrCreateParameters(NVSDK_NGX_Parameter* parameters, uint32_t input_width,
+                                  uint32_t input_height, uint32_t output_width,
+                                  uint32_t output_height, uint32_t create_flags,
+                                  bool hdr) {
   // Keep the standard NGX dimensions coherent with the private DLSSNR
   // dimensions.  The probe uses render Width/Height for input and OutWidth /
   // OutHeight for native output, while DLSSNR.Width/Height identify the
@@ -5076,9 +6427,8 @@ inline bool EnsureNrFeature(
   // runtime names (DLSSNR.Width, ScalingRatio, MVecScale - the last one
   // measured live, F8) can be read.  A future runtime that names "Exposure" makes this a live contract
   // again, and feed v2 would then have to stop sending AutoExposure (F7).
-  const bool forced_contract = resources.hdr_mode != 0;
-  uint32_t nr_create_flags = state.create_flags;
-  if (forced_contract) {
+  uint32_t nr_create_flags = create_flags;
+  if (hdr) {
     nr_create_flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR
                     | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
   }
@@ -5086,7 +6436,7 @@ inline bool EnsureNrFeature(
       parameters,
       NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
       static_cast<int32_t>(nr_create_flags));
-  if (forced_contract) {
+  if (hdr) {
     NVSDK_NGX_Parameter_SetF(
         parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
     NVSDK_NGX_Parameter_SetF(
@@ -5094,12 +6444,51 @@ inline bool EnsureNrFeature(
   }
   NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_CreationNodeMask, 1);
   NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
+}
+
+inline bool EnsureNrFeature(
+    ID3D12GraphicsCommandList* command_list,
+    FeatureState& state,
+    uint32_t slot_index,
+    const FinalResources& resources,
+    uint32_t input_width,
+    uint32_t input_height,
+    uint32_t output_width,
+    uint32_t output_height) {
+  NrFeatureSlot& slot = state.slots[slot_index];
+  if (slot.handle != nullptr) return true;
+  if (command_list == nullptr || slot.failed) return false;
+  if (!EnsureDirectRuntime(command_list)) return false;
+
+  if (slot.parameters == nullptr) {
+    const NVSDK_NGX_Result allocate_result =
+        core_allocate_parameters(&slot.parameters);
+    last_result = static_cast<uint32_t>(allocate_result);
+    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
+      slot.failed = true;
+      slot.failed_ns = SteadyNowNs();
+      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
+      return false;
+    }
+  }
+  NVSDK_NGX_Parameter* parameters = slot.parameters;
+  SetNrCreateParameters(parameters, input_width, input_height, output_width,
+                        output_height, state.create_flags, resources.hdr_mode != 0);
+  // v8.5.0-rc8: the create's shape before it runs.  Endfield rc4/rc5 died in
+  // a bridge create that never returned (a C++ throw 2.5 s in, no outcome
+  // line); the crash line says inside=nr-create, and this line says which.
+  char starting[160];
+  snprintf(starting, sizeof(starting),
+           "feature 18 create starting: NR input %ux%u -> output %ux%u, flags 0x%x, %s%s",
+           input_width, input_height, output_width, output_height,
+           static_cast<unsigned>(state.create_flags), resources.hdr_mode != 0 ? "HDR" : "SDR",
+           slot_index != 0 ? " (stack pass)" : "");
+  Log(reshade::log::level::info, starting);
 
   NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   {
     DirectCallScope ngx_direct_call;
-    std::optional<lastgasp::InsideCall> crash_call;
-    if (lastgasp::dumps_on.load(std::memory_order_relaxed)) crash_call.emplace("nr-create");
+    const lastgasp::InsideCall inside("nr-create");
     try {
       if (parameter_runtime_via_core.load() && core_create_feature != nullptr) {
         result = core_create_feature(
@@ -5139,6 +6528,11 @@ inline bool EnsureNrFeature(
     message << "feature 18 create failed with 0x" << std::hex
             << static_cast<uint32_t>(result)
             << (slot_index != 0 ? " (stack pass)" : "");
+    // The first failure carries the advice; a retry loop would repeat it.
+    if (!logged_nr_create_advice) {
+      logged_nr_create_advice = true;
+      message << "; " << NrStartAdvice();
+    }
     Log(reshade::log::level::error, message.str());
     return false;
   }
@@ -5179,20 +6573,9 @@ inline bool EnsureNrFeature(
   return true;
 }
 
-// Runtime 310.8 treats a negative Skin value as "follow Structure". With
-// Character mask enabled it reads Skin separately, but Structure above 1
-// suppresses that control. Keep the legacy values when this selectable mode
-// is off or the mask is absent; otherwise send stock Skin as 1 and cap the
-// Structure value sent to the model. The player's stored values are unchanged.
-struct SkinSteering {
-  float structure;
-  float skin;
-};
-inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask) {
-  if (!auto_mask || !skin_independent.load()) return {structure, skin};
-  return {(std::min)(structure, 1.f), skin < 0.f ? 1.f : skin};
-}
-
+inline void SetModelParameters(NrFeatureSlot& slot, uint32_t slot_index,
+                               uint64_t chain_reset_epoch, uint32_t create_flags,
+                               int32_t frame_reset, bool frame_ui_correction);
 inline void SetEvaluationParameters(
     FeatureState& state,
     NrFeatureSlot& slot,
@@ -5224,8 +6607,9 @@ inline void SetEvaluationParameters(
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectHeight", frame.input_height);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseX", frame.motion_x);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseY", frame.motion_y);
-  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectWidth", frame.input_width);
-  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectHeight", frame.input_height);
+  // The grid the vectors are rendered at (ResolveMotionWindow, rc11).
+  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectWidth", frame.motion_width);
+  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectHeight", frame.motion_height);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.OutputSubrectBaseX", 0);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.OutputSubrectBaseY", 0);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.OutputSubrectWidth", output_width);
@@ -5260,22 +6644,6 @@ inline void SetEvaluationParameters(
       parameters,
       "DLSSNR.MVecScaleY",
       frame.motion_scale_y * motion_scale_y_multiplier.load());
-  if (resources.foveation.active() && resources.fov_guides_valid) {
-    // Foveated grid (RecordFoveatedGuides): the guides are already on the
-    // warped working grid, 1:1 with Color, and the vectors are in its pixels.
-    parameters->Set("DLSSNR.MVec", resources.fov_motion);
-    parameters->Set("DLSSNR.Depth", resources.fov_depth);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectBaseX", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectBaseY", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectWidth", input_width);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectHeight", input_height);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseX", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseY", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectWidth", input_width);
-    NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectHeight", input_height);
-    NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.MVecScaleX", 1.f);
-    NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.MVecScaleY", 1.f);
-  }
   // Jitter is forwarded only when the game actually supplied one this frame:
   // presence, not value - an absent jitter stays unset rather than pinned to
   // zero (Streamline carries it per frame via Constants; native NGX titles
@@ -5288,8 +6656,20 @@ inline void SetEvaluationParameters(
     NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.JitterOffsetX", frame.jitter_x);
     NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.JitterOffsetY", frame.jitter_y);
   }
+  SetModelParameters(slot, slot_index, chain_reset_epoch, frame.create_flags,
+                     frame.frame_reset, frame.ui_correction);
+}
+
+// The depth convention, the reset and the model steering of one evaluate:
+// the half of the evaluate block that names no resource, shared by the
+// D3D12 after path (SetEvaluationParameters) and the Vulkan one
+// (vulkan_path.hpp), so both send the Look section the same way.
+inline void SetModelParameters(NrFeatureSlot& slot, uint32_t slot_index,
+                               uint64_t chain_reset_epoch, uint32_t create_flags,
+                               int32_t frame_reset, bool frame_ui_correction) {
+  NVSDK_NGX_Parameter* parameters = slot.parameters;
   bool depth_inverted =
-      (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+      (create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
   if (depth_mode.load() == 1) depth_inverted = false;
   if (depth_mode.load() == 2) depth_inverted = true;
   NVSDK_NGX_Parameter_SetI(
@@ -5311,7 +6691,7 @@ inline void SetEvaluationParameters(
       chained_temporal_history.load(),
       slot_index,
       slot.pending_reset,
-      frame.frame_reset,
+      frame_reset,
       slot.acknowledged_reset_epoch,
       chain_reset_epoch);
   slot.pending_reset = false;
@@ -5332,7 +6712,7 @@ inline void SetEvaluationParameters(
       PassModel(slot_index, skin_structure_strength, pass_skin_structure);
   const bool model_auto_mask = PassModel(slot_index, use_auto_mask, pass_auto_mask);
   const bool model_ui_correction =
-      PassModel(slot_index, ui_correction, pass_ui_correction);
+      frame_ui_correction || PassModel(slot_index, ui_correction, pass_ui_correction);
   const SkinSteering sent = SentSkinSteering(model_structure, model_skin, model_auto_mask);
   // There is no global tone key: runtime 310.8 names none (string probe), its
   // output was bit-identical at the old slider's 0, 1 and 2, and the owner
@@ -5349,7 +6729,9 @@ inline void SetEvaluationParameters(
   // for (a pass whose "Same as pass 1" is off sends its own).  At most one
   // line a second per slot: a dragged slider changes it every frame (186
   // lines in one 3-minute AW2 session).  The settled value still logs, on
-  // the first evaluate after the second is up.
+  // the first evaluate after the second is up.  structure= and skin= are the
+  // player's values; sent_structure= and sent_skin= what the runtime got
+  // (they differ only under Skin independent of Structure).
   const float model[9] = {
       static_cast<float>(model_style), model_local_tone, model_structure,
       model_skin, model_auto_mask ? 1.f : 0.f, model_ui_correction ? 1.f : 0.f,
@@ -5368,6 +6750,19 @@ inline void SetEvaluationParameters(
             << " skin_independent=" << (skin_independent.load() ? 1 : 0)
             << " sent_structure=" << sent.structure << " sent_skin=" << sent.skin;
     Log(reshade::log::level::info, message.str());
+    // One-shot attribution (v8.0.1, the CONTROL Resonant field report): a
+    // style-linked bright-region darkening reads as "part of the screen gets
+    // no neural rendering".  Name the mechanism and the knobs once, in the
+    // log a report would carry.
+    if (model_style != 0 && !style_tone_advisory_logged) {
+      style_tone_advisory_logged = true;
+      Log(reshade::log::level::info,
+          "NR style note: Natural and Cinematic ask the model for a filmic"
+          " tone look that can darken bright highlights (measured ~0.44 st"
+          " on a near-white field area and read as 'no neural rendering"
+          " there'); the Style Highlight Guard setting bounds it and Neural"
+          " transfer = Consistent reshapes brightness edits on the shoulder");
+    }
   }
   NVSDK_NGX_Parameter_SetI(parameters, "DLSS.Indicator.Invert.X.Axis", 0);
   NVSDK_NGX_Parameter_SetI(parameters, "DLSS.Indicator.Invert.Y.Axis", 0);
@@ -5401,17 +6796,22 @@ inline void UavBarrier(
 // CopyResource requires identical resource descriptions, so a game output with
 // a mip chain cannot be copied whole.  NR only consumes and replaces mip 0:
 // this copies exactly that subresource between a single-mip scratch surface
-// and the game's output.
+// and the game's output.  `source_box` and the destination offset carry the
+// DLSS output rect when it is smaller than the game's resource (rc11).
 inline void CopyMip0(
     ID3D12GraphicsCommandList* command_list,
     ID3D12Resource* destination,
-    ID3D12Resource* source) {
+    ID3D12Resource* source,
+    const D3D12_BOX* source_box = nullptr,
+    uint32_t destination_x = 0,
+    uint32_t destination_y = 0) {
   D3D12_TEXTURE_COPY_LOCATION locations[2]{};
   locations[0].pResource = destination;
   locations[0].Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   locations[1].pResource = source;
   locations[1].Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  command_list->CopyTextureRegion(&locations[0], 0, 0, 0, &locations[1], nullptr);
+  command_list->CopyTextureRegion(
+      &locations[0], destination_x, destination_y, 0, &locations[1], source_box);
 }
 
 // Select the normalization contract for this frame.  Absolute sources use a
@@ -5426,7 +6826,10 @@ inline void CopyMip0(
 // sources keep the divisor family: their nits are real and Classic/Anchored
 // already honor them (generic-mod heuristic: per format, with manual
 // override).
-inline bool FrameDisplayCodec(const FinalResources& resources) {
+// Resources: any workset with hdr_mode and units (D3D12 FinalResources,
+// the Vulkan workset).
+template <typename Resources>
+inline bool FrameDisplayCodec(const Resources& resources) {
   if (resources.hdr_mode == 0) return false;
   const uint32_t mode = codec_mode.load();
   if (mode == 3u) return true;
@@ -5450,20 +6853,28 @@ inline bool FrameDisplayCodec(const FinalResources& resources) {
 // relative Display frames, and 1 keeps it everywhere.  A calibrated absolute
 // source forced onto the Display codec keeps it, as does every divisor-family
 // frame.
-inline bool FramePedestalRemoval(const FinalResources& resources) {
+template <typename Resources>
+inline bool FramePedestalRemoval(const Resources& resources) {
   if (!FrameDisplayCodec(resources)) return true;
-  if (display_pedestal.load(std::memory_order_relaxed) != 0u) return true;
+  if (display_pedestal.load(std::memory_order_relaxed) == 1u) return true;
   return resources.units.absolute && resources.units.unit_nits > 0.f;
 }
 
 // Whether any pass of the chain changes the image (the zero-strength bypass,
-// handoff rule 3).  Where the frame skips the pedestal removal, transfer
-// strength scales nothing, so only color strength counts.
-inline bool ChainActive(const FinalResources& resources, uint32_t stack) {
-  const bool transfer_acts = FramePedestalRemoval(resources);
+// handoff rule 3).  A Display frame blends by color strength, and transfer
+// strength scales only its pedestal removal, so it counts only where the
+// frame removes the pedestal.  A classic frame is the reverse: transfer
+// strength blends UpgradeToneMap's result in, and color strength only picks
+// between its luminance and its colour, so at transfer 0 the pass returns
+// the original whatever color strength is - it used to count as active and
+// the verdict said ENGAGED over an unchanged image.
+template <typename Resources>
+inline bool ChainActive(const Resources& resources, uint32_t stack) {
+  const bool display = FrameDisplayCodec(resources);
+  const bool pedestal = FramePedestalRemoval(resources);
   for (uint32_t pass = 0; pass < stack; ++pass) {
-    if ((transfer_acts && PassTransferStrength(pass) > 0.f)
-        || PassColorStrength(pass) > 0.f) {
+    const bool transfer = PassTransferStrength(pass) > 0.f;
+    if (display ? (pedestal && transfer) || PassColorStrength(pass) > 0.f : transfer) {
       return true;
     }
   }
@@ -5506,28 +6917,35 @@ inline const char* FeedText(FeedSource feed) {
 // fraction 0.70); DLSS alone 16 %.  v1 never brightens a frame, so on an
 // in-range pre-exposed frame it IS the fixed scale; it differs only where
 // the fixed scale fails.  NRFeedMode=2 still forces v2 (the texture when
-// readable, else fixed 1) and 1 forces v1.  Logs once per stream per
-// decision.
-inline FeedSource FrameFeed(
+// readable, else fixed 1) and 1 forces v1.  Auto's texture feed is
+// range-guarded on the GPU (PrepareFrameScale, "guard=range" in the log
+// line), and a display-referred SDR declaration (NRSourceEncoding=1) keeps v1:
+// an exposure texel scales scene light, not display code values.  Logs once
+// per stream per decision.
+// API-agnostic (the Vulkan path calls it too): `feed_ready` = the stream has
+// a scale texel and both feed programs exist; `exposure_format` is the
+// texture's native format number, for the log line only.
+inline FeedSource SelectFeed(
     FeatureState* feature,
     const FeatureState& current,
-    const FinalResources& res,
-    ID3D12Resource* exposure) {
+    uint8_t hdr_mode,
+    const codec::SourceUnits& units,
+    bool feed_ready,
+    bool has_exposure,
+    bool readable,
+    uint32_t exposure_format) {
   if (current.has_pre_exposure && current.pre_exposure != 1.f
       && current.pre_exposure > 0.f && std::isfinite(current.pre_exposure)) {
     feature->pre_exposure_seen = true;
   }
   const uint32_t mode = feed_mode.load(std::memory_order_relaxed);
-  const bool readable = exposure != nullptr
-      && ExposureViewFormat(exposure->GetDesc()) != DXGI_FORMAT_UNKNOWN;
   const bool auto_flag =
       ((feature->create_flags | current.create_flags)
        & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure)
       != 0;
   FeedSource feed = FeedSource::kV1;
-  if (res.hdr_mode == 0 || res.units.absolute || res.norm_scale == nullptr
-      || codec_pipeline.exposure_scale == nullptr
-      || codec_pipeline.commit_exposure == nullptr || mode == 1u) {
+  if (hdr_mode == 0 || units.absolute || !feed_ready
+      || units.encoding == codec::Encoding::Sdr || mode == 1u) {
     feed = FeedSource::kV1;
   } else if (mode == 2u) {
     feed = readable ? FeedSource::kTexture : FeedSource::kFixed;
@@ -5539,21 +6957,34 @@ inline FeedSource FrameFeed(
     std::ostringstream message;
     message << "NR feed: " << FeedText(feed) << " (NRFeedMode=" << mode
             << "; exposure texture="
-            << (exposure == nullptr ? "none"
-                : readable          ? "readable"
-                                    : "unreadable")
-            << " fmt=" << (exposure != nullptr
-                               ? static_cast<uint32_t>(exposure->GetDesc().Format)
-                               : 0u)
+            << (!has_exposure ? "none"
+                : readable    ? "readable"
+                              : "unreadable")
+            << " fmt=" << exposure_format
             << " auto_exposure=" << (auto_flag ? 1 : 0)
             << " pre_exposure=" << current.pre_exposure
             << (feature->pre_exposure_seen ? " (seen !=1)" : "")
             << " exposure_scale=" << current.exposure.scale
-            << " hdr=" << static_cast<uint32_t>(res.hdr_mode)
-            << " units=" << (res.units.absolute ? "absolute" : "relative") << ')';
+            << " hdr=" << static_cast<uint32_t>(hdr_mode)
+            << " units=" << (units.absolute ? "absolute" : "relative")
+            << (feed == FeedSource::kTexture && mode == 0u ? " guard=range" : "") << ')';
     Log(reshade::log::level::info, message.str());
   }
   return feed;
+}
+
+inline FeedSource FrameFeed(
+    FeatureState* feature,
+    const FeatureState& current,
+    const FinalResources& res,
+    ID3D12Resource* exposure) {
+  return SelectFeed(
+      feature, current, res.hdr_mode, res.units,
+      res.norm_scale != nullptr && codec_pipeline.exposure_scale != nullptr
+          && codec_pipeline.commit_exposure != nullptr,
+      exposure != nullptr,
+      exposure != nullptr && ExposureViewFormat(exposure->GetDesc()) != DXGI_FORMAT_UNKNOWN,
+      exposure != nullptr ? static_cast<uint32_t>(exposure->GetDesc().Format) : 0u);
 }
 
 // v6 uses one of two normalization contracts:
@@ -5562,7 +6993,8 @@ inline FeedSource FrameFeed(
 //   * calibrated absolute HDR: a deterministic fixed divisor from the declared
 //     unit contract.  No scene history, CPU readback, or temporal adaptation
 //     participates in this decision.
-inline float FrameCodecDivisor(const FinalResources& resources) {
+template <typename Resources>
+inline float FrameCodecDivisor(const Resources& resources) {
   if (resources.hdr_mode == 0) return 1.f;
   if (!resources.units.absolute || !(resources.units.unit_nits > 0.f)) return 0.f;
 
@@ -5674,6 +7106,7 @@ inline void LogFrameContract(
           << " in=" << current.input_width << 'x' << current.input_height
           << " out=" << current.output_width << 'x' << current.output_height
           << " hdr=" << static_cast<uint32_t>(res.hdr_mode)
+          << " flags=0x" << std::hex << current.create_flags << std::dec
           << " encoding="
           << (res.units.encoding == codec::Encoding::Pq ? "pq"
               : res.units.encoding == codec::Encoding::Linear ? "linear" : "sdr")
@@ -5684,11 +7117,14 @@ inline void LogFrameContract(
           << " transfer="
           << (transfer_mode.load(std::memory_order_relaxed) == 1u
                   ? "consistent" : "ratio")
+          << " guard="
+          << style_highlight_guard.load(std::memory_order_relaxed)
           << " governor="
           << (!governed ? "n/a"
               : norm_governor.load(std::memory_order_relaxed) == 0u ? "off"
               : norm_governor.load(std::memory_order_relaxed) == 1u ? "slew"
-                                                                    : "stable")
+              : norm_cut_aware.load(std::memory_order_relaxed) ? "stable+cuts"
+                                                               : "stable")
           << " slew="
           << (!governed
                   || norm_governor.load(std::memory_order_relaxed) != 1u
@@ -5776,13 +7212,12 @@ inline void BindCodec(
     float color_strength;
     uint32_t hdr;
     float diffuse_white_nits;
-    // Padded to dword 24: SetComputeRoot32BitConstants copies the full
-    // count, so the host struct must be at least that large.  The legacy
-    // shaders never read dwords 15..23, so they stay zero here apart from
-    // the codec-mode flag below (the v6 map is V6CodecConstants).
+    // Padded past the root signature's old 24 dwords (v8.0.1 grew it to 28
+    // for the v6 style highlight guard): this legacy bind still copies 24,
+    // which the 28-dword parameter accepts, and the host struct stays large
+    // enough.  The legacy shaders never read beyond dword 19, so the
+    // extension dwords stay zero here (the v6 map is V6CodecConstants).
     float padding[9];
-    uint32_t foveation[2];      // dwords 24..25, foveation.hlsli
-    float foveation_gmax[2];    // dwords 26..27
   } constants{
       width,
       height,
@@ -5800,17 +7235,8 @@ inline void BindCodec(
       static_cast<uint32_t>(resources.hdr_mode),
       diffuse_white,
       {codec_mode.load() != 0 ? 1.f : 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-       0.f},
-      {resources.foveation.x.packed, resources.foveation.y.packed},
-      {resources.foveation.x.gmax, resources.foveation.y.gmax}};
-  static_assert(
-      sizeof(constants) == kCodecRootConstants * sizeof(uint32_t),
-      "the legacy view fills the codec root signature's constant block");
-  static_assert(
-      offsetof(Constants, foveation)
-          == kCodecFoveationDword * sizeof(uint32_t),
-      "the foveated grid starts at dword 24 in every codec view");
-  command_list->SetComputeRoot32BitConstants(2, kCodecRootConstants, &constants, 0);
+       0.f}};
+  command_list->SetComputeRoot32BitConstants(2, 24, &constants, 0);
 }
 
 // The v6 codec constant buffer, mirroring `cbuffer CodecConstants` in
@@ -5843,17 +7269,59 @@ struct V6CodecConstants {
   float release_stops;
   uint32_t governor_mode;
   uint32_t transfer_mode;
-  // Foveated working grid (foveation.hlsli): packed X/Y (0 = uniform axis)
-  // and the host-computed G(1) per axis.
-  uint32_t foveation[2];
-  float foveation_gmax[2];
+  // dword 24 (see the v6 cbuffer): 0 = the previous math bit for bit.
+  float highlight_guard_stops;
+  // dword 25: the restore gate (2 smooth, 0/1 retain the hard threshold).
+  uint32_t dark_gate_mode;
+  // dwords 26..27: alignment pad to the root signature's 28 dwords, zero.
+  uint32_t padding[2];
 };
 static_assert(
-    sizeof(V6CodecConstants) == kCodecRootConstants * sizeof(uint32_t),
-    "the codec root signature declares exactly 28 32-bit constants");
-static_assert(
-    offsetof(V6CodecConstants, foveation) == kCodecFoveationDword * sizeof(uint32_t),
-    "the foveated grid starts at dword 24 in every codec view");
+    sizeof(V6CodecConstants) == 28 * sizeof(uint32_t),
+    "the codec root signature declares 28 32-bit constants (26 used + pad)");
+static_assert(offsetof(V6CodecConstants, dark_gate_mode) == 25 * sizeof(uint32_t));
+
+// The v6 cbuffer for one dispatch; the governor dwords stay 0 (only the
+// autoscale dispatch writes them, PlanFrameScale).  API-agnostic: the D3D12
+// root constants and the Vulkan push constants are this same struct.
+template <typename Resources>
+inline V6CodecConstants MakeV6Constants(
+    const Resources& resources, uint32_t width, uint32_t height, uint32_t source_width,
+    uint32_t source_height, uint32_t source_base_x, uint32_t source_base_y,
+    uint32_t proxy_width, uint32_t proxy_height, uint32_t neural_width,
+    uint32_t neural_height, float divisor, float pedestal_cap, float transfer_strength,
+    float color_strength, uint32_t encoding, float dark_gate, float chroma_clamp_stops) {
+  return V6CodecConstants{
+      width,
+      height,
+      source_width,
+      source_height,
+      source_base_x,
+      source_base_y,
+      proxy_width,
+      proxy_height,
+      neural_width,
+      neural_height,
+      divisor,
+      pedestal_cap,
+      transfer_strength,
+      color_strength,
+      encoding,
+      dark_gate,
+      FrameDisplayCodec(resources)                               ? 1u
+      : neural_floor_guard.load(std::memory_order_relaxed) ? 2u
+                                                           : 0u,
+      // PedestalGate: the commit's dark-pedestal removal on this frame.
+      FramePedestalRemoval(resources) ? 1.f : 0.f,
+      0.f,
+      0.f,
+      chroma_clamp_stops,
+      0.f,
+      0u,
+      transfer_mode.load(std::memory_order_relaxed),
+      style_highlight_guard.load(std::memory_order_relaxed),
+      display_pedestal.load(std::memory_order_relaxed)};
+}
 
 // v6-family bind: same root signature and table layout as BindCodec, but the
 // constants follow the v6 cbuffer view (Divisor / PedestalCap / Encoding /
@@ -5896,114 +7364,190 @@ inline void BindCodecV6(
   command_list->SetComputeRootDescriptorTable(
       1,
       DescriptorHeapSlot(heap_start, uav_index, resources.descriptor_size));
-  V6CodecConstants constants{
-      width,
-      height,
-      source_width,
-      source_height,
-      source_base_x,
-      source_base_y,
-      proxy_width,
-      proxy_height,
-      neural_width,
-      neural_height,
-      divisor,
-      pedestal_cap,
-      transfer_strength,
-      color_strength,
-      encoding,
-      dark_gate,
-      FrameDisplayCodec(resources)                               ? 1u
-      : neural_floor_guard.load(std::memory_order_relaxed) ? 2u
-                                                           : 0u,
-      // PedestalGate: the commit's dark-pedestal removal on this frame.
-      FramePedestalRemoval(resources) ? 1.f : 0.f,
-      0.f,
-      0.f,
-      chroma_clamp_stops,
-      0.f,
-      0u,
-      transfer_mode.load(std::memory_order_relaxed),
-      {resources.foveation.x.packed, resources.foveation.y.packed},
-      {resources.foveation.x.gmax, resources.foveation.y.gmax}};
-  command_list->SetComputeRoot32BitConstants(2, kCodecRootConstants, &constants, 0);
+  const V6CodecConstants constants = MakeV6Constants(
+      resources, width, height, source_width, source_height, source_base_x, source_base_y,
+      proxy_width, proxy_height, neural_width, neural_height, divisor, pedestal_cap,
+      transfer_strength, color_strength, encoding, dark_gate, chroma_clamp_stops);
+  command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
 }
 
+// A write-once view ring (feed v2's exposure sets, the look's motion views):
+// the slot whose view holds `resource`, else an empty slot, else - with exact
+// proofs only (the queue hooks live) - a slot whose resource the submission
+// tracker proves no recorded list can still execute or replay.  That entry's
+// reference is dropped here (counted in `recycled`) and the slot comes back
+// empty for the caller to rewrite.  N when every entry may still be read:
+// counted in `full`, and the first such frame logs `consequence`.
+// A view is never rewritten while a list that bound it may run: every bind
+// tracks the resource it views (the callers TrackUse it), and a list that
+// bound the slot for an older resource was proven complete when that one
+// was recycled.  Without exact proofs nothing is rewritten: a descriptor is
+// read when the list executes, so a rewrite under a pending list would feed
+// it another frame's resource.
+template <size_t N>
+inline uint32_t RingSlot(
+    ID3D12Resource* (&views)[N], const ID3D12Resource* resource,
+    std::atomic_uint64_t* recycled, std::atomic_uint64_t* full, const char* consequence) {
+  uint32_t ring = 0;
+  while (ring < N && views[ring] != nullptr && views[ring] != resource) ++ring;
+  const bool proofs = queue_tracking_active.load();
+  if (ring == N && proofs) {
+    ring = 0;
+    while (ring < N && !submission::ResourceReleasable(views[ring])) ++ring;
+    if (ring < N) {
+      ReleaseCom(views[ring]);
+      recycled->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (ring == N && full->fetch_add(1, std::memory_order_relaxed) == 0) {
+    Log(reshade::log::level::warning,
+        std::string("a view ring is full and no entry is provably idle")
+            + (proofs ? "" : " (the queue hooks are not live, so none can be)") + ": "
+            + consequence + " on such frames (counted as ring_full)");
+  }
+  return ring;
+}
+
+// The CPU half of PrepareFrameScale, API-agnostic (the Vulkan path records
+// the same dispatches from it): the snap decision and its counters, the
+// governor dwords of the autoscale dispatch, and whether Auto range-guards
+// the texture feed.  `snaps` is the workset's snap counter.
+struct FrameScalePlan {
+  uint32_t snap_reasons = 0;
+  bool guarded = false;
+  // slew_stops..governor_mode of V6CodecConstants, the autoscale dispatch's.
+  uint32_t governor[5] = {};
+  // v6_exposure_scale's SnapNow: its snap leaves out cut-aware's Reset
+  // re-prime, which is v1's (v2 has no rate limit to re-prime).
+  bool v2_snap = false;
+};
+inline FrameScalePlan PlanFrameScale(
+    NormStream* stream, uint64_t* snaps, const EvaluationContract& frame) {
+  FrameScalePlan plan;
+  // Snap conditions are all CPU-knowable; the shader additionally snaps on an
+  // uninitialized (zero) texel, which covers a workset whose commit resource
+  // was recreated without this bookkeeping noticing.  The shader's mode 3 is
+  // Stable with NRNormCutAware on.
+  const uint32_t configured_mode = norm_governor.load(std::memory_order_relaxed);
+  const uint32_t governor_mode =
+      configured_mode == 2u && norm_cut_aware.load(std::memory_order_relaxed)
+          ? 3u : configured_mode;
+  const bool stable = governor_mode >= 2u;
+  const bool cut_aware = governor_mode >= 3u;
+  const uint64_t epoch = history_reset_epoch.load(std::memory_order_relaxed);
+  const int64_t now_ns = SteadyNowNs();
+  bool reset_snap = !stable && frame.frame_reset != 0;
+  if (cut_aware && frame.frame_reset != 0) {
+    reset_snap = stream->last_reset_ns == 0
+        || now_ns - stream->last_reset_ns >= defaults::kNormResetQuietNs;
+    stream->last_reset_ns = now_ns;
+    static std::atomic_bool logged_burst = false;
+    if (!reset_snap && !logged_burst.exchange(true)) {
+      Log(reshade::log::level::info,
+          "NR governor: this game sends DLSS Reset on frames under 0.25 s"
+          " apart; cut-aware Stable re-primes on the first Reset of such a"
+          " run only (NRNormCutAware)");
+    }
+  }
+  plan.snap_reasons =
+      (!stream->primed ? norm_trace::kSnapPrime : 0u)
+      | (!stable && stream->primed && stream->epoch != epoch
+             ? norm_trace::kSnapEpoch
+             : 0u)
+      | (reset_snap ? norm_trace::kSnapReset : 0u)
+      | (stream->primed && stream->feed != frame.feed
+             ? norm_trace::kSnapFeed
+             : 0u);
+  const bool snap = plan.snap_reasons != 0u;
+  stream->primed = true;
+  stream->epoch = epoch;
+  stream->feed = frame.feed;
+  // Stable mode's per-frame limits come from wall-clock rates, so the
+  // settling speed no longer depends on the NR frame rate (frame generation
+  // halves it).  The step is clamped: a stall or loading screen must not
+  // turn into one unbounded jump, and a first frame gets a nominal 60 Hz.
+  // The clock is the stream's, so N rotating worksets do not each credit N
+  // frames of time.  Cut-aware has no 1/240 s floor: a second evaluate in
+  // one frame gets dt 0 and moves nothing, and above 240 evaluates a second
+  // the floor credited more time than passed.
+  const float frame_seconds = stream->last_ns != 0
+      ? std::clamp((now_ns - stream->last_ns) / 1e9f,
+                   cut_aware ? 0.f : 1.f / 240.f, 0.1f)
+      : 1.f / 60.f;
+  stream->last_ns = now_ns;
+  if (snap) {
+    norm_snap_count.fetch_add(1, std::memory_order_relaxed);
+    ++*snaps;
+    if ((plan.snap_reasons & norm_trace::kSnapPrime) != 0u) {
+      norm_snap_prime.fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((plan.snap_reasons & norm_trace::kSnapEpoch) != 0u) {
+      norm_snap_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((plan.snap_reasons & norm_trace::kSnapReset) != 0u) {
+      norm_snap_reset.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  // Auto's texture feed is range-guarded (v6_exposure_scale's header); the
+  // mode is the same atomic SelectFeed read for this evaluate.
+  plan.guarded = frame.feed == FeedSource::kTexture
+      && feed_mode.load(std::memory_order_relaxed) == 0u;
+  // Off (mode 0) sends a zero limit, which the shader reads as "adopt the
+  // candidate" - the v6.1.0 path, bit for bit.
+  const float attack_step = stable
+      ? norm_attack_stops.load(std::memory_order_relaxed) * frame_seconds
+      : norm_slew_stops.load(std::memory_order_relaxed);
+  const float release_step = stable
+      ? norm_release_stops.load(std::memory_order_relaxed) * frame_seconds
+      : 0.f;
+  plan.governor[0] = std::bit_cast<uint32_t>(governor_mode == 0u ? 0.f : attack_step);
+  plan.governor[1] = std::bit_cast<uint32_t>(snap ? 1.f : 0.f);
+  plan.governor[3] = std::bit_cast<uint32_t>(release_step);
+  plan.governor[4] = governor_mode;
+  plan.v2_snap =
+      (plan.snap_reasons & ~(cut_aware ? norm_trace::kSnapReset : 0u)) != 0u;
+  return plan;
+}
 // Derive the relative-HDR normalization from the SAME frame that is about to
 // enter NR.  This is deliberately a GPU-only producer/consumer chain:
 // work0 -> 64x36 reduction -> 1x1 candidate -> governor -> encode.  There is
 // no cadence, readback, confidence gate, or CPU-held value to go stale.
 //
 // The one piece of cross-frame state is the committed divisor in
-// res.norm_commit, which the dispatch reads and rewrites in place (see the
-// governor note in v6_autoscale.cs_5_1.hlsl).  Estimation stays stateless
-// and per-frame so it can never freeze; only the commitment is
-// rate-limited, so it can never step.  `game_reset` is the game's own NGX
-// Reset flag.  Under Slew (mode 1) a cut or any reset-epoch advance
-// invalidates the carried value and snaps.  Stable (mode 2) snaps only a
-// workset's first frame: the epoch also advances on every overlay edit and
-// feature recreate, none of which changes the source's radiometry, and a
-// cut is followed by the game's own exposure rather than a step here - the
-// fast attack limit covers the one direction that clips.
+// res.norm_commit, the stream's texel (NormStream), which the dispatch reads
+// and rewrites in place (see the governor note in v6_autoscale.cs_5_1.hlsl).
+// Estimation stays stateless and per-frame so it can never freeze; only the
+// commitment is rate-limited, so it can never step.  `frame_reset` is the
+// game's own NGX Reset flag.  Under Slew (mode 1) a cut or any reset-epoch
+// advance invalidates the carried value and snaps.  Stable (mode 2) snaps
+// only a stream's first frame: the epoch also advances on every overlay edit
+// and feature recreate, none of which changes the source's radiometry.
+// Cut-aware Stable (NRNormCutAware, the shader's mode 3) also re-primes on
+// the game's Reset, holds through frames the meter cannot read, and takes
+// the real dt (see defaults::kNormCutAware).
 //
 // Feed v2 (frame.feed != kV1, see FrameFeed) replaces the whole chain above
 // with v6_exposure_scale: the texel is the game's own exposure (or a fixed
 // 1), read on the GPU from the exposure texture inside the evaluate window,
 // with no estimator and no rate limit; the only carried value is the scale
-// it holds through an unreadable frame.  Either feed snaps when the workset
-// last ran under the other one.
+// it holds through an unreadable frame.  Under Auto the texture feed runs
+// after the v1 chain and range-guards its reading against this frame, with
+// v1's divisor as the fallback (see `guarded` below).  Either feed snaps
+// when the stream last ran under the other one.
 // Returns the snap reasons (norm_trace::kSnap* bits, 0 = slewed frame).
 inline uint32_t PrepareFrameScale(
     ID3D12GraphicsCommandList* command_list,
     ID3D12Device* device,
     FinalResources& res,
+    NormStream* stream,
     const EvaluationContract& frame) {
   if (res.units.absolute || res.norm_scale == nullptr
       || res.norm_commit == nullptr) {
     return 0u;
   }
 
-  // Snap conditions are all CPU-knowable; the shader additionally snaps on an
-  // uninitialized (zero) texel, which covers a workset whose commit resource
-  // was recreated without this bookkeeping noticing.
-  const uint32_t governor_mode = norm_governor.load(std::memory_order_relaxed);
-  const bool stable = governor_mode >= 2u;
-  const uint64_t epoch = history_reset_epoch.load(std::memory_order_relaxed);
-  const uint32_t snap_reasons =
-      (!res.norm_commit_primed ? norm_trace::kSnapPrime : 0u)
-      | (!stable && res.norm_commit_primed && res.norm_commit_epoch != epoch
-             ? norm_trace::kSnapEpoch
-             : 0u)
-      | (!stable && frame.frame_reset != 0 ? norm_trace::kSnapReset : 0u)
-      | (res.norm_commit_primed && res.norm_feed != frame.feed
-             ? norm_trace::kSnapFeed
-             : 0u);
-  const bool snap = snap_reasons != 0u;
-  res.norm_commit_primed = true;
-  res.norm_commit_epoch = epoch;
-  res.norm_feed = frame.feed;
-  // Stable mode's per-frame limits come from wall-clock rates, so the
-  // settling speed no longer depends on the NR frame rate (frame generation
-  // halves it).  The step is clamped: a stall or loading screen must not
-  // turn into one unbounded jump, and a first frame gets a nominal 60 Hz.
-  const int64_t now_ns = SteadyNowNs();
-  const float frame_seconds = res.norm_last_ns != 0
-      ? std::clamp((now_ns - res.norm_last_ns) / 1e9f, 1.f / 240.f, 0.1f)
-      : 1.f / 60.f;
-  res.norm_last_ns = now_ns;
-  if (snap) {
-    norm_snap_count.fetch_add(1, std::memory_order_relaxed);
-    ++res.snaps;
-    if ((snap_reasons & norm_trace::kSnapPrime) != 0u) {
-      norm_snap_prime.fetch_add(1, std::memory_order_relaxed);
-    }
-    if ((snap_reasons & norm_trace::kSnapEpoch) != 0u) {
-      norm_snap_epoch.fetch_add(1, std::memory_order_relaxed);
-    }
-    if ((snap_reasons & norm_trace::kSnapReset) != 0u) {
-      norm_snap_reset.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
+  const FrameScalePlan plan = PlanFrameScale(stream, &res.snaps, frame);
 
   Transition(
       command_list, res.norm_scale, res.norm_scale_state,
@@ -6015,36 +7559,54 @@ inline uint32_t PrepareFrameScale(
   // is the only synchronization it ever needs.
   UavBarrier(command_list, res.norm_commit);
 
+  // Auto's texture feed is range-guarded (v6_exposure_scale's header): the
+  // shader checks what the game's reading does to this frame and falls back
+  // to v1's divisor when it lands the frame black or clipped.  So v1's meter
+  // and governor run first on every guarded frame, keeping their commit warm
+  // for a fallback that must not snap.  Forced NRFeedMode=2 stays the
+  // unguarded v2 of rc3-rc10.  The mode is the same atomic FrameFeed read for
+  // this evaluate: a toggle between the reads changes one frame's guard.
+  const bool guarded = plan.guarded;
+  if (frame.feed == FeedSource::kV1 || guarded) {
+    BindCodecV6(
+        command_list, res, codec_pipeline.autoscale,
+        kDescriptorMeterSet, kDescriptorNormScaleUav,
+        1, 1, res.width, res.height,
+        0, 0, 1, 1, 1, 1,
+        0.f, 0.f, 0.f, 0.f, 1u, 0.f, 0.f);
+    // Governor fields, overwriting exactly their dwords (slew_stops through
+    // governor_mode) of what BindCodecV6 just wrote.  Off (mode 0) sends a
+    // zero limit, which the shader reads as "adopt the candidate" - the
+    // v6.1.0 path, bit for bit; chroma_clamp_stops sits inside the range and
+    // stays 0 like BindCodecV6 left it for this dispatch.
+    static_assert(
+        offsetof(V6CodecConstants, governor_mode)
+            == offsetof(V6CodecConstants, slew_stops) + 4 * sizeof(uint32_t),
+        "the governor dword run is slew_stops..governor_mode");
+    command_list->SetComputeRoot32BitConstants(
+        2, 5, plan.governor,
+        offsetof(V6CodecConstants, slew_stops) / sizeof(uint32_t));
+    command_list->Dispatch(1, 1, 1);
+    if (guarded) {
+      UavBarrier(command_list, res.norm_scale);
+      UavBarrier(command_list, res.norm_commit);
+    }
+  }
   if (frame.feed != FeedSource::kV1) {
     FeedSource source = frame.feed;
-    uint32_t table = kDescriptorMeterSet;  // valid, and unread without a texture
+    // Valid, and unread without a texture; its t1 is work0, what the guard
+    // measures on a held frame.
+    uint32_t table = kDescriptorMeterSet;
     if (source == FeedSource::kTexture) {
-      // One set per distinct exposure texture, never rewritten while a
-      // recorded list may read it (the motion ring's discipline).  A full
-      // ring recycles an entry the submission tracker proves no list can
-      // still execute or replay (every bind of a set tracks its texture),
-      // so a game that recreates its exposure texture on loads keeps the
-      // feed instead of holding one scale for the workset's life.  With no
-      // provable entry, or no exact proofs at all (queue hooks not live),
-      // the frame keeps the committed scale (counted).
-      uint32_t ring = 0;
-      while (ring < kExposureRingSize && res.exposure_views[ring] != nullptr
-             && res.exposure_views[ring] != frame.exposure) {
-        ++ring;
-      }
-      if (ring == kExposureRingSize && queue_tracking_active.load()) {
-        ring = 0;
-        while (ring < kExposureRingSize
-               && !submission::ResourceReleasable(res.exposure_views[ring])) {
-          ++ring;
-        }
-        if (ring < kExposureRingSize) {
-          ReleaseCom(res.exposure_views[ring]);
-          feed_exposure_ring_recycled.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
+      // One set per distinct exposure texture (RingSlot), so a game that
+      // recreates its exposure texture on loads keeps the feed instead of
+      // holding one scale for the workset's life.  With no provable entry,
+      // or no exact proofs at all (queue hooks not live), the frame keeps
+      // the committed scale (counted).
+      const uint32_t ring = RingSlot(
+          res.exposure_views, frame.exposure, &feed_exposure_ring_recycled,
+          &feed_exposure_ring_full, "feed v2 holds the last committed scale");
       if (ring == kExposureRingSize) {
-        feed_exposure_ring_full.fetch_add(1, std::memory_order_relaxed);
         source = FeedSource::kHold;
       } else {
         const uint32_t set = kDescriptorExposureRing + ring * kCodecSrvSetStride;
@@ -6056,10 +7618,15 @@ inline uint32_t PrepareFrameScale(
           srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
           srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
           srv.Texture2D.MipLevels = 1;
+          // t1 is work0 (the workset's own, alive as long as this ring
+          // entry): the frame the range guard measures.
+          D3D12_SHADER_RESOURCE_VIEW_DESC frame_srv = srv;
+          frame_srv.Format = res.work0->GetDesc().Format;
           for (uint32_t slot = 0; slot < kCodecSrvSetStride; ++slot) {
-            res.bound_sources[set + slot] = frame.exposure;
+            ID3D12Resource* const viewed = slot == 1 ? res.work0 : frame.exposure;
+            res.bound_sources[set + slot] = viewed;
             device->CreateShaderResourceView(
-                frame.exposure, &srv,
+                viewed, slot == 1 ? &frame_srv : &srv,
                 DescriptorHeapSlot(
                     res.descriptors->GetCPUDescriptorHandleForHeapStart(),
                     set + slot, res.descriptor_size));
@@ -6077,53 +7644,35 @@ inline uint32_t PrepareFrameScale(
         1, 1, 1, 1,
         0, 0, 1, 1, 1, 1,
         0.f, 0.f, 0.f, 0.f, 1u, 0.f, 0.f);
-    // v6_exposure_scale's own cbuffer view: dwords 0..3.
-    const uint32_t feed_constants[4] = {
+    // v6_exposure_scale's own cbuffer view: dwords 0..6.  Its snap leaves
+    // out cut-aware's Reset re-prime, which is v1's (v2 has no rate limit
+    // to re-prime; its held value and guard state stay as before rc11).
+    const uint32_t feed_constants[7] = {
         static_cast<uint32_t>(source),
         std::bit_cast<uint32_t>(frame.pre_exposure),
         std::bit_cast<uint32_t>(frame.exposure_scale),
-        std::bit_cast<uint32_t>(snap ? 1.f : 0.f)};
-    command_list->SetComputeRoot32BitConstants(2, 4, feed_constants, 0);
-  } else {
-    BindCodecV6(
-        command_list, res, codec_pipeline.autoscale,
-        kDescriptorMeterSet, kDescriptorNormScaleUav,
-        1, 1, res.width, res.height,
-        0, 0, 1, 1, 1, 1,
-        0.f, 0.f, 0.f, 0.f, 1u, 0.f, 0.f);
-    // Governor fields, overwriting exactly their dwords (slew_stops through
-    // governor_mode) of what BindCodecV6 just wrote.  Off (mode 0) sends a
-    // zero limit, which the shader reads as "adopt the candidate" - the
-    // v6.1.0 path, bit for bit; chroma_clamp_stops sits inside the range and
-    // stays 0 like BindCodecV6 left it for this dispatch.
-    const float attack_step = stable
-        ? norm_attack_stops.load(std::memory_order_relaxed) * frame_seconds
-        : norm_slew_stops.load(std::memory_order_relaxed);
-    const float release_step = stable
-        ? norm_release_stops.load(std::memory_order_relaxed) * frame_seconds
-        : 0.f;
-    const uint32_t governor[5] = {
-        std::bit_cast<uint32_t>(governor_mode == 0u ? 0.f : attack_step),
-        std::bit_cast<uint32_t>(snap ? 1.f : 0.f),
-        std::bit_cast<uint32_t>(0.f),
-        std::bit_cast<uint32_t>(release_step),
-        governor_mode};
-    static_assert(
-        offsetof(V6CodecConstants, governor_mode)
-            == offsetof(V6CodecConstants, slew_stops) + 4 * sizeof(uint32_t),
-        "the governor dword run is slew_stops..governor_mode");
-    command_list->SetComputeRoot32BitConstants(
-        2, 5, governor,
-        offsetof(V6CodecConstants, slew_stops) / sizeof(uint32_t));
+        std::bit_cast<uint32_t>(plan.v2_snap ? 1.f : 0.f),
+        guarded ? 1u : 0u,
+        res.width,
+        res.height};
+    command_list->SetComputeRoot32BitConstants(2, 7, feed_constants, 0);
+    command_list->Dispatch(1, 1, 1);
   }
-  command_list->Dispatch(1, 1, 1);
   UavBarrier(command_list, res.norm_scale);
   UavBarrier(command_list, res.norm_commit);
   Transition(
       command_list, res.norm_scale, res.norm_scale_state,
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   res.norm_scale_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  return snap_reasons;
+  // The guard decides on the GPU; the always-on probe reads its decision
+  // back so a session that fell back to v1 says so (telemetry feed[guard_*],
+  // "NR feed guard:" lines) without NRNormTrace.
+  if (guarded) {
+    norm_trace::guard_probe::Record(
+        command_list, device, res.norm_scale, res.norm_scale_state, res.id,
+        present_generation);
+  }
+  return plan.snap_reasons;
 }
 
 // Proper-mode post-decode conditioning: estimate the NR model's dark
@@ -6220,6 +7769,15 @@ inline void RunBlackLevelRestore(
       diffuse_white,
       pass_transfer,
       pass_color);
+  // legacy_apply's dark gate, Padding.x (dword 16), in the surface's encoded
+  // luminance.  Auto: 0.061, the sRGB encoding of linear 0.005 - the v6
+  // commit's relative dark gate.  Every block (rc10): 2, above any UNORM
+  // luminance, so no block is gated. Padding.y selects Smooth (2), which
+  // tapers the Auto restore between half the threshold and the threshold.
+  const uint32_t sdr_restore_mode = sdr_black_restore.load(std::memory_order_relaxed);
+  const float sdr_restore_constants[] = {
+      sdr_restore_mode == 1u ? 2.f : 0.061f, static_cast<float>(sdr_restore_mode)};
+  command_list->SetComputeRoot32BitConstants(2, 2, sdr_restore_constants, 16);
   command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
   UavBarrier(command_list, write_surface);
 }
@@ -6235,6 +7793,11 @@ inline void RunBlackLevelRestore(
 // rebinding targets identical content and becomes a no-op; what this must
 // never do is move later in a recording, where it would alias the slot for
 // every earlier dispatch once the GPU executes the finished list.
+// The pointer compare is sound only while the recorded resource is alive:
+// every game resource recorded here must be held by the workset (the rings'
+// entries, pre_sr_source), and whoever releases one clears its slots here
+// too (EnsureWorkset's recycle), or a successor at the same address skips
+// the rewrite.
 inline void SetSourceView(
     ID3D12Device* device,
     FinalResources& resources,
@@ -6260,285 +7823,24 @@ inline void SetSourceView(
           resources.descriptor_size));
 }
 
-// ---------------------------------------------------------------------------
-// Foveated NR guides (foveation.hpp, shaders/fov_guides.cs_5_1.hlsl).
-//
-// DLSSNR maps the depth/MVec subrects it is given uniformly onto its own grid.
-// On a warped working grid that would misplace the guides by hundreds of
-// pixels toward the sides, so a foveated frame hands NR its own depth and
-// motion, resampled onto the warped grid (MVecScale 1, subrects = the working
-// surface).  One dispatch per evaluate, shared by every stack pass.
-
-// SRV format for a game depth buffer (depth formats are typeless or
-// depth-only; the view must name the readable channel).
-inline DXGI_FORMAT FovDepthViewFormat(DXGI_FORMAT format) {
-  switch (format) {
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT:
-      return DXGI_FORMAT_R32_FLOAT;
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-      return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-      return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_D16_UNORM:
-      return DXGI_FORMAT_R16_UNORM;
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_R16_UNORM:
-      return format;
-    default:
-      return DXGI_FORMAT_UNKNOWN;
-  }
-}
-
-// SRV format for game motion vectors, or UNKNOWN when a float view cannot
-// read them (integer encodings: the guide pass then stands down).
-inline DXGI_FORMAT FovMotionViewFormat(DXGI_FORMAT format) {
-  const DXGI_FORMAT concrete = ConcreteResourceFormat(format);
-  switch (concrete) {
-    case DXGI_FORMAT_R16G16_FLOAT:
-    case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-    case DXGI_FORMAT_R16G16_SNORM:
-    case DXGI_FORMAT_R16G16_UNORM:
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-      return concrete;
-    default:
-      return DXGI_FORMAT_UNKNOWN;
-  }
-}
-
-// The ring slot whose SRV set views (depth, motion), writing it on first use.
-// Write-once like the motion ring: a set is never rewritten while a recorded
-// list may read it.  -1 when the ring is full or a format is unreadable.
-inline int FovGuideRingSlot(
-    ID3D12Device* device, FinalResources& res, ID3D12Resource* depth,
-    ID3D12Resource* motion) {
-  for (uint32_t ring = 0; ring < kFovGuideRingSize; ++ring) {
-    if (res.fov_depth_views[ring] == depth && res.fov_motion_views[ring] == motion) {
-      return static_cast<int>(ring);
-    }
-    if (res.fov_depth_views[ring] != nullptr || res.fov_motion_views[ring] != nullptr) {
-      continue;
-    }
-    const DXGI_FORMAT depth_format = FovDepthViewFormat(depth->GetDesc().Format);
-    const DXGI_FORMAT motion_format = FovMotionViewFormat(motion->GetDesc().Format);
-    if (depth_format == DXGI_FORMAT_UNKNOWN || motion_format == DXGI_FORMAT_UNKNOWN) {
-      static std::atomic<bool> logged_format{false};
-      if (!logged_format.exchange(true)) {
-        std::ostringstream message;
-        message << "foveated NR: guide formats not readable (depth "
-                << static_cast<uint32_t>(depth->GetDesc().Format) << ", motion "
-                << static_cast<uint32_t>(motion->GetDesc().Format)
-                << "); running with the game's guides";
-        Log(reshade::log::level::warning, message.str());
-      }
-      return -1;
-    }
-    const D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu =
-        res.descriptors->GetCPUDescriptorHandleForHeapStart();
-    const uint32_t base = kDescriptorFovGuideRing + ring * kCodecSrvSetStride;
-    for (uint32_t entry = 0; entry < kCodecSrvSetStride; ++entry) {
-      const bool is_depth = (entry & 1u) == 0u;
-      D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-      srv.Format = is_depth ? depth_format : motion_format;
-      srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-      srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      srv.Texture2D.MipLevels = 1;
-      ID3D12Resource* source = is_depth ? depth : motion;
-      device->CreateShaderResourceView(
-          source, &srv, DescriptorHeapSlot(heap_cpu, base + entry, res.descriptor_size));
-      res.bound_sources[base + entry] = source;
-    }
-    depth->AddRef();
-    motion->AddRef();
-    res.fov_depth_views[ring] = depth;
-    res.fov_motion_views[ring] = motion;
-    return static_cast<int>(ring);
-  }
-  static std::atomic<bool> logged_full{false};
-  if (!logged_full.exchange(true)) {
-    Log(reshade::log::level::warning,
-        "foveated NR: the game cycles more depth/motion pairs than the guide ring"
-        " holds; those frames run with the game's guides");
-  }
-  return -1;
-}
-
-// The guide pair at the workset's working size, allocated once per workset
-// with its two UAV descriptors (fresh slots, never referenced before).
-inline bool EnsureFovGuideSurfaces(ID3D12Device* device, FinalResources& res) {
-  if (res.fov_motion != nullptr && res.fov_depth != nullptr) return true;
-  if (res.fov_guides_failed) return false;
-  if (!CreateScratchTexture(
-          device, res.input_width, res.input_height, DXGI_FORMAT_R16G16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &res.fov_motion,
-          L"DLSS5 Generic foveated motion")
-      || !CreateScratchTexture(
-          device, res.input_width, res.input_height, DXGI_FORMAT_R32_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &res.fov_depth,
-          L"DLSS5 Generic foveated depth")) {
-    ReleaseCom(res.fov_motion);
-    ReleaseCom(res.fov_depth);
-    res.fov_guides_failed = true;
-    return false;
-  }
-  res.fov_guides_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  const D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu =
-      res.descriptors->GetCPUDescriptorHandleForHeapStart();
-  D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-  uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  uav.Format = DXGI_FORMAT_R16G16_FLOAT;
-  device->CreateUnorderedAccessView(
-      res.fov_motion, nullptr, &uav,
-      DescriptorHeapSlot(heap_cpu, kDescriptorFovGuideUav, res.descriptor_size));
-  uav.Format = DXGI_FORMAT_R32_FLOAT;
-  device->CreateUnorderedAccessView(
-      res.fov_depth, nullptr, &uav,
-      DescriptorHeapSlot(heap_cpu, kDescriptorFovGuideUav + 1, res.descriptor_size));
-  return true;
-}
-
-// fov_guides' cbuffer view, dword for dword.
-struct FovGuideConstants {
-  uint32_t size[2];
-  uint32_t motion_grid[2];
-  uint32_t motion_base[2];
-  uint32_t depth_grid[2];
-  uint32_t depth_base[2];
-  float motion_scale[2];
-  uint32_t flags;
-  uint32_t reserved[11];
-  uint32_t foveation[2];
-  float foveation_gmax[2];
-};
-static_assert(sizeof(FovGuideConstants) == kCodecRootConstants * sizeof(uint32_t),
-              "fov_guides fills the codec root signature's constant block");
-static_assert(offsetof(FovGuideConstants, foveation)
-                  == kCodecFoveationDword * sizeof(uint32_t),
-              "the foveated grid starts at dword 24 in every codec view");
-
-// Records the guide resample for this evaluate.  Leaves the pair in
-// NON_PIXEL_SHADER_RESOURCE for NR.  False = hand NR the game's guides (the
-// frame still runs, warped colour against unwarped guides, logged once).
-inline bool RecordFoveatedGuides(
-    ID3D12GraphicsCommandList* command_list, ID3D12Device* device, FinalResources& res,
-    const EvaluationContract& frame) {
-  if (!res.foveation.active() || frame.depth == nullptr || frame.motion == nullptr) {
-    return false;
-  }
-  // A failed PSO stays failed for the session instead of retrying (and
-  // logging) every frame.
-  static std::atomic<bool> pso_failed{false};
-  bool ok = !pso_failed.load() && EnsureCodecRootSignature(device);
-  if (ok && codec_pipeline.fov_guides == nullptr) {
-    ok = CreateCodecPipelineState(
-        device, __fov_guides, &codec_pipeline.fov_guides,
-        L"DLSS5 Generic foveated guides", "foveated guides");
-    if (!ok) pso_failed = true;
-  }
-  ok = ok && EnsureFovGuideSurfaces(device, res);
-  const int ring = ok ? FovGuideRingSlot(device, res, frame.depth, frame.motion) : -1;
-  if (!ok || ring < 0) {
-    static std::atomic<bool> logged{false};
-    if (!ok && !logged.exchange(true)) {
-      Log(reshade::log::level::warning,
-          "foveated NR: guide pass unavailable; running with the game's guides");
-    }
-    return false;
-  }
-
-  const bool low_res =
-      (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-  FovGuideConstants constants{};
-  constants.size[0] = res.input_width;
-  constants.size[1] = res.input_height;
-  constants.motion_grid[0] = std::max(low_res ? frame.input_width : frame.output_width, 1u);
-  constants.motion_grid[1] = std::max(low_res ? frame.input_height : frame.output_height, 1u);
-  constants.motion_base[0] = frame.motion_x;
-  constants.motion_base[1] = frame.motion_y;
-  constants.depth_grid[0] = std::max(frame.input_width, 1u);
-  constants.depth_grid[1] = std::max(frame.input_height, 1u);
-  constants.depth_base[0] = frame.depth_x;
-  constants.depth_base[1] = frame.depth_y;
-  // Exactly the scale the uniform path sends NR as DLSSNR.MVecScaleX/Y.
-  constants.motion_scale[0] = frame.motion_scale_x * motion_scale_x_multiplier.load();
-  constants.motion_scale[1] = frame.motion_scale_y * motion_scale_y_multiplier.load();
-  constants.flags = 3u;  // depth and motion bound
-  constants.foveation[0] = res.foveation.x.packed;
-  constants.foveation[1] = res.foveation.y.packed;
-  constants.foveation_gmax[0] = res.foveation.x.gmax;
-  constants.foveation_gmax[1] = res.foveation.y.gmax;
-
-  submission::TrackUse(command_list, frame.depth);
-  submission::TrackUse(command_list, frame.motion);
-  submission::TrackUse(command_list, res.fov_motion);
-  submission::TrackUse(command_list, res.fov_depth);
-  Transition(command_list, res.fov_motion, res.fov_guides_state,
-             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  Transition(command_list, res.fov_depth, res.fov_guides_state,
-             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  res.fov_guides_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
-  ID3D12DescriptorHeap* heaps[] = {res.descriptors};
-  command_list->SetDescriptorHeaps(1, heaps);
-  command_list->SetComputeRootSignature(codec_pipeline.root_signature);
-  command_list->SetPipelineState(codec_pipeline.fov_guides);
-  const D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu =
-      res.descriptors->GetGPUDescriptorHandleForHeapStart();
-  command_list->SetComputeRootDescriptorTable(
-      0, DescriptorHeapSlot(
-             heap_gpu, kDescriptorFovGuideRing + static_cast<uint32_t>(ring) * kCodecSrvSetStride,
-             res.descriptor_size));
-  command_list->SetComputeRootDescriptorTable(
-      1, DescriptorHeapSlot(heap_gpu, kDescriptorFovGuideUav, res.descriptor_size));
-  command_list->SetComputeRoot32BitConstants(2, kCodecRootConstants, &constants, 0);
-  command_list->Dispatch((res.input_width + 15) / 16, (res.input_height + 15) / 16, 1);
-  UavBarrier(command_list, res.fov_motion);
-  UavBarrier(command_list, res.fov_depth);
-  Transition(command_list, res.fov_motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  Transition(command_list, res.fov_depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  res.fov_guides_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-
-  static std::atomic<bool> logged_active{false};
-  if (!logged_active.exchange(true)) {
-    const foveation::Grid& g = res.foveation;
-    std::ostringstream message;
-    message << "foveated NR active: working " << res.input_width << 'x' << res.input_height
-            << " for output " << res.width << 'x' << res.height << " (centre "
-            << g.x.center_px << 'x' << g.y.center_px << ", fall-off on screen "
-            << g.x.falloff_px << '/' << g.y.falloff_px << " px, edge density "
-            << g.x.edge_reached << '/' << g.y.edge_reached << ", "
-            << static_cast<int>(std::lround(g.PixelFactor() * 100.0)) << "% of the NR pixels)";
-    Log(reshade::log::level::info, message.str());
-  }
-  return true;
-}
-
 // The look surfaces a chain needs (kLookSurface* bits): the output with Shape
-// result on or under the transport (the compose writes G_low beside N'), the
-// bands for Tone, Detail, Halo or Stabilize, the transport pair for
-// Edge-aware upsampling below the output resolution, the block statistics
-// for NREditTrace.  0 when none of them runs.  The programs are created
-// here, before the workset is sized; if they cannot be, the look and the
-// trace are off for the session (NR runs on without them).
+// result on, under Detail stability, or under the transport (the compose
+// writes G_low beside N'), the bands for Tone, Detail, Halo or the player's
+// Stabilize, the transport pair for Edge-aware upsampling below the output
+// resolution, the block statistics for NREditTrace.  0 when none of them
+// runs.  The programs are created here, before the workset is sized; if
+// they cannot be, the look and the trace are off for the session (NR runs
+// on without them).
 inline uint32_t LookSurfacesWanted(
     ID3D12Device* device, const look::Settings& settings, uint32_t nr_width,
     uint32_t nr_height, uint32_t full_width, uint32_t full_height) {
   // Settings are neutral with the look off (LookSettingsSnapshot), so the
-  // bands follow from them alone.
+  // bands follow from them alone; a Stabilize with the look off is Detail
+  // stability's.
   const bool transport =
       look::TransportWanted(settings, nr_width, nr_height, full_width, full_height);
   const uint32_t wanted =
-      (look_mode.load() || transport ? kLookSurfaceOutput : 0u)
+      (look_mode.load() || transport || settings.stabilize != 0u ? kLookSurfaceOutput : 0u)
       | (look::BandsWanted(settings) ? kLookSurfaceBands : 0u)
       | (transport ? kLookSurfaceTransport : 0u)
       | (edit_trace_enabled.load() ? kLookSurfaceTrace : 0u);
@@ -6575,11 +7877,74 @@ struct LookRoute {
   bool shaped = false;
 };
 
+// The look history's per-frame decision, shared by D3D12's RunLookStage and
+// the Vulkan path: whether this frame's compose may read the history, and
+// its dt.  The history restarts exactly when the model's own does
+// (DLSSNR.Reset: startup, a cut, a settings change, the game's Reset), when
+// it holds the other filter's values (bands vs the whole edit), and after a
+// stall.  Detail stability blends per frame, so a slow frame is just a frame
+// to it: without the stall rule it keeps working under 4 fps, where the CPU
+// record clock would restart it every frame (TIME-15).
+template <typename History>
+inline void PlanLookHistory(
+    const History& history, bool model_reset, bool whole_edit, int64_t now_ns,
+    look::Frame* look_frame) {
+  const float gap = history.last_ns != 0 ? (now_ns - history.last_ns) / 1e9f : 0.f;
+  const bool restart = !history.valid || model_reset || history.whole_edit != whole_edit
+      || (!whole_edit && gap > look::kHistoryMaxGapSeconds);
+  if (restart && history.valid) {
+    look_history_restarts.fetch_add(1, std::memory_order_relaxed);
+  }
+  look_frame->history_valid = !restart;
+  look_frame->frame_seconds = history.last_ns != 0
+      ? std::clamp(gap, 1.f / 240.f, look::kHistoryMaxGapSeconds)
+      : 1.f / 60.f;
+}
+
+// Health ledger (look_motion_lost), counted after every branch that could
+// keep the motion binding from happening, the same way on both APIs.
+inline void CountLookStabilize(const look::Settings& settings, bool motion) {
+  if (settings.stabilize == 0) return;
+  look_stabilized_passes.fetch_add(1, std::memory_order_relaxed);
+  if (settings.stabilize == 2u) {
+    look_motion_wanted_passes.fetch_add(1, std::memory_order_relaxed);
+    if (!motion) look_motion_missing_passes.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+// After a pass's compose: the history ping-pong and the stage's counters and
+// first-use log lines (both APIs).
+template <typename History>
+inline void FinishLookPass(
+    History* history, bool temporal, bool whole_edit, int64_t now_ns,
+    const look::Constants& constants, uint32_t workset, uint32_t pass, uint32_t width,
+    uint32_t height) {
+  if (temporal) {
+    history->written ^= 1u;
+    history->valid = true;
+    history->whole_edit = whole_edit;
+    history->last_ns = now_ns;
+    if (whole_edit && look_stability_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
+      Log(reshade::log::level::info,
+          std::string("Detail stability engaged: NR's edit is filtered over frames")
+              + ((constants.flags & look::kFlagMotion) != 0 ? " along the game's motion vectors"
+                                                           : " without motion vectors")
+              + (detail_stability.load() == 2u ? " (Always)" : " (Auto)"));
+    }
+  }
+  if (look_shaped_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
+    std::ostringstream message;
+    message << "NR look stage shaped its first pass: ws" << workset << " pass " << (pass + 1)
+            << ' ' << width << 'x' << height << " flags=0x" << std::hex << constants.flags;
+    Log(reshade::log::level::info, message.str());
+  }
+}
+
 // The NR look stage for one pass, recorded after the model's output is in a
 // shader-resource state and before the pass's resolve (look_stage.hpp):
 //   - NREditTrace first, on the codec set, so it measures the RAW edit
 //     whether or not the look then reshapes it (observe-only);
-//   - Shape result: the bands, the temporal filter on the slot's history,
+//   - Adjust NR's look: the bands, the temporal filter on the slot's history,
 //     and every gain into look_output (N'); the resolve then reads the look
 //     set;
 //   - Edge-aware upsampling below the output resolution: P and N' at the
@@ -6612,13 +7977,8 @@ inline LookRoute RunLookStage(
           || history.height != res.input_height)) {
     // Stabilize went off (or the look did), or the NR resolution changed:
     // the pair retires like a handle, behind this slot's tracked uses.
-    retired_nr_features.push_back({
-        .generation = present_generation,
-        .lease = AcquireGpuLease(),
-        .tracker_proof = slot.tracked_since_create
-            && queue_tracking_active.load(std::memory_order_relaxed),
-        .look_history = {history.buffers[0], history.buffers[1]},
-    });
+    retired_nr_features.push_back(NrRetirement(slot));
+    nr_retirement_pending.store(true, std::memory_order_relaxed);
     history = {};
   }
   if (live == 0 || codec_pipeline.look.compose == nullptr) return unchanged;
@@ -6644,8 +8004,6 @@ inline LookRoute RunLookStage(
       .full_height = res.height,
       .reference_linear = res.hdr_mode != 0,
       .transport = transport,
-      .foveation = {res.foveation.x.packed, res.foveation.y.packed},
-      .foveation_gmax = {res.foveation.x.gmax, res.foveation.y.gmax},
   };
 
   if ((live & kLookSurfaceTrace) != 0) {
@@ -6685,35 +8043,24 @@ inline LookRoute RunLookStage(
       temporal = false;
     }
   }
+  const bool whole_edit = settings.stabilize_alpha > 0.f;
   if (temporal) {
-    const float gap = history.last_ns != 0 ? (now_ns - history.last_ns) / 1e9f : 0.f;
-    // The history restarts exactly when the model's own does (DLSSNR.Reset:
-    // startup, a cut, a settings change, the game's Reset), and after a stall.
-    const bool restart =
-        !history.valid || slot.model_reset || gap > look::kHistoryMaxGapSeconds;
-    if (restart && history.valid) {
-      look_history_restarts.fetch_add(1, std::memory_order_relaxed);
-    }
-    look_frame.history_valid = !restart;
-    look_frame.frame_seconds = history.last_ns != 0
-        ? std::clamp(gap, 1.f / 240.f, look::kHistoryMaxGapSeconds)
-        : 1.f / 60.f;
+    PlanLookHistory(history, slot.model_reset, whole_edit, now_ns, &look_frame);
     bindings.history_in = history.buffers[history.written]->GetGPUVirtualAddress();
     bindings.history_out = history.buffers[history.written ^ 1u]->GetGPUVirtualAddress();
     submission::TrackUse(command_list, history.buffers[0]);
     submission::TrackUse(command_list, history.buffers[1]);
     if (settings.stabilize == 2u && frame.motion != nullptr) {
-      // A write-once view per distinct motion-vector resource: a view is
-      // never rewritten while a recorded list may read it.  A game cycling
-      // more resources than the ring holds runs static on the rest (counted).
-      uint32_t ring = 0;
-      while (ring < kMotionRingSize && res.motion_views[ring] != nullptr
-             && res.motion_views[ring] != frame.motion) {
-        ++ring;
-      }
-      if (ring == kMotionRingSize) {
-        look_motion_ring_full.fetch_add(1, std::memory_order_relaxed);
-      } else {
+      // A write-once view per distinct motion-vector resource (RingSlot).
+      // UE5 cycles more than four: until rc11 the ring never recycled (its
+      // entries were tracked on every evaluate), so Silent Hill 2 ran the
+      // Motion stabilizer without motion on 80 % of frames (ring_full=2040
+      // of shaped=2533).  A frame with no provably idle entry runs static
+      // (counted).
+      const uint32_t ring = RingSlot(
+          res.motion_views, frame.motion, &look_motion_ring_recycled,
+          &look_motion_ring_full, "the look's Stabilize runs without motion");
+      if (ring < kMotionRingSize) {
         if (res.motion_views[ring] == nullptr) {
           frame.motion->AddRef();
           res.motion_views[ring] = frame.motion;
@@ -6722,13 +8069,11 @@ inline LookRoute RunLookStage(
         submission::TrackUse(command_list, frame.motion);
         // DLSS motion vectors (Programming Guide 3.6): MV * MVecScale is the
         // displacement to the previous position in pixels of the grid the
-        // vectors are rendered at - the render resolution with MVLowRes,
-        // the output resolution without it.  The history lives on the NR
-        // grid, so the scale carries that ratio and the user multiplier.
-        const bool low_res =
-            (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-        const uint32_t grid_width = low_res ? frame.input_width : frame.output_width;
-        const uint32_t grid_height = low_res ? frame.input_height : frame.output_height;
+        // vectors are rendered at - the window NR reads them in too
+        // (ResolveMotionWindow).  The history lives on the NR grid, so the
+        // scale carries that ratio and the user multiplier.
+        const uint32_t grid_width = frame.motion_width;
+        const uint32_t grid_height = frame.motion_height;
         look_frame.motion = grid_width != 0 && grid_height != 0;
         look_frame.motion_scale[0] = chain.motion_scale[0]
             * motion_scale_x_multiplier.load()
@@ -6747,6 +8092,10 @@ inline LookRoute RunLookStage(
     // Orders this frame's history read after the previous frame's write.
     look::UavBarrierAll(command_list);
   }
+  // After every branch above, so whatever kept the motion binding from
+  // happening - the ring, a failed history allocation, a zero grid - is
+  // counted the same way.
+  CountLookStabilize(settings, look_frame.motion);
 
   // The filter flag follows `temporal`, not the setting (v7.0.0-rc9).  After
   // a failed history allocation above, both history bindings are still the
@@ -6764,18 +8113,8 @@ inline LookRoute RunLookStage(
       command_list, res.look_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   res.look_output_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  if (temporal) {
-    history.written ^= 1u;
-    history.valid = true;
-    history.last_ns = now_ns;
-  }
-  if (look_shaped_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
-    std::ostringstream message;
-    message << "NR look stage shaped its first pass: ws" << res.id << " pass " << (pass + 1)
-            << ' ' << res.input_width << 'x' << res.input_height << " flags=0x" << std::hex
-            << constants.flags;
-    Log(reshade::log::level::info, message.str());
-  }
+  FinishLookPass(&history, temporal, whole_edit, now_ns, constants, res.id, pass,
+                 res.input_width, res.input_height);
   if (!transport) {
     gpu_timers::Mark(command_list, gpu_timers::PassLookEnd(pass));
     return {kDescriptorLookSet + codec_set, res.input_width, res.input_height,
@@ -6809,13 +8148,274 @@ inline bool SubrectFits(
       && static_cast<uint64_t>(base_y) + height <= resource.Height;
 }
 
-// Finds the DLSS contract state for `handle`, registering it lazily from the
-// evaluate contract when the create was never intercepted (titles that create
-// DLSS before the hooks install, e.g. Control).  `context` distinguishes the
-// insertion points in the one-shot log.  Callers that cross an
-// EnsureDirectRuntime device-change teardown MUST re-invoke this afterwards:
-// a device change releases every feature state (the map is cleared), so any
-// FeatureState& bound before the call would dangle.
+// The grid the game's motion vectors are rendered at (DLSS Programming Guide
+// 3.6.2): the render subrect with MVLowRes, otherwise the DLSS output
+// (display) resolution - "if display resolution motion vectors are sent,
+// they must be dilated".  NR reads MV x MVecScale in pixels of the MVec
+// subrect it is given and maps that onto its own grid (PLAN_FEED_V2.md F8),
+// so that subrect must be this grid.  Through rc10 it was the render subrect
+// whatever the flag said: Silent Hill 2 binds 3440x1440 display vectors with
+// a 2295x961 render subrect, and NR read the top-left two thirds of them as
+// a whole frame, every vector 1.5x too short in NR's own pixels.
+// A flag the resources contradict - MVLowRes unset, but a vector texture that
+// cannot hold the display window at its base - keeps the render window, the
+// pre-rc11 reading, and is counted (guide[mv_contradiction]) and logged by
+// the guide contract line.  So is a display window of unknown size.
+struct MotionWindow {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool display = false;
+  bool contradicted = false;
+  // Observe-only overrun readout (v8 hardening): the chosen window at its
+  // base extends past the motion resource.  Counted (guide[mv_window_outside])
+  // and named on the guide contract line; nothing is clamped, because NR keys
+  // off the actual resources and clamping is a behavior change no reproduced
+  // field failure justifies (compatibility policy).
+  bool outside = false;
+};
+
+inline MotionWindow ResolveMotionWindow(
+    uint32_t create_flags,
+    uint32_t base_x,
+    uint32_t base_y,
+    uint32_t render_width,
+    uint32_t render_height,
+    uint32_t display_width,
+    uint32_t display_height,
+    const D3D12_RESOURCE_DESC& motion_desc) {
+  MotionWindow window;
+  if ((create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0) {
+    window = {render_width, render_height, false, false};
+  } else if (!SubrectFits(base_x, base_y, display_width, display_height, motion_desc)) {
+    guide_mv_contradiction_frames.fetch_add(1, std::memory_order_relaxed);
+    window = {render_width, render_height, false, true};
+  } else {
+    guide_mv_display_frames.fetch_add(1, std::memory_order_relaxed);
+    window = {display_width, display_height, true, false};
+  }
+  window.outside =
+      !SubrectFits(base_x, base_y, window.width, window.height, motion_desc);
+  if (window.outside) {
+    guide_mv_window_outside_frames.fetch_add(1, std::memory_order_relaxed);
+  }
+  return window;
+}
+
+// DLSS's MV scale contract (Programming Guide 3.6.3): 1.0 means the vectors
+// need no scaling, and the value "should never be 0.0f" - the NGX helper
+// writes 1 for an unset (0) scale.  DLSS itself reads an ABSENT key as 1:
+// measured in the e2e host (RENODX_E2E_NO_MV_SCALE), the NR-off output is
+// bit-identical with and without MV_Scale_X/Y.  Through rc10 an absent scale
+// became the render width, 853x every vector at 1280x720 Quality.  A present
+// value NR cannot use (0, NaN, Inf) also reads as 1, counted separately;
+// a negative one is a valid flipped axis and passes.
+enum class MotionScaleSource : uint8_t { kGame, kAbsent, kInvalid };
+
+inline MotionScaleSource ResolveMotionScale(FeatureState* current) {
+  MotionScaleSource source = MotionScaleSource::kGame;
+  const auto resolve = [&source](bool present, float* scale) {
+    if (!present) {
+      *scale = 1.f;
+      source = MotionScaleSource::kAbsent;
+    } else if (*scale == 0.f || !std::isfinite(*scale)) {
+      *scale = 1.f;
+      if (source == MotionScaleSource::kGame) source = MotionScaleSource::kInvalid;
+    }
+  };
+  resolve(current->has_motion_scale_x, &current->motion_scale_x);
+  resolve(current->has_motion_scale_y, &current->motion_scale_y);
+  if (source == MotionScaleSource::kAbsent) {
+    guide_mv_scale_absent_frames.fetch_add(1, std::memory_order_relaxed);
+  } else if (source == MotionScaleSource::kInvalid) {
+    guide_mv_scale_invalid_frames.fetch_add(1, std::memory_order_relaxed);
+  }
+  return source;
+}
+
+// The DLSS output rectangle inside the game's output resource (after path).
+struct OutputRect {
+  uint32_t x = 0;
+  uint32_t y = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool subrects_enabled = false;
+  bool clamped = false;
+  // A nonzero Output_Subrect_Base sent without DLSS.Enable.Output.Subrects:
+  // DLSS ignores it (guide: the base is honoured only with that create
+  // switch), and so does NR.
+  bool base_ignored = false;
+  // The evaluate block declared a different output size than the create
+  // contract; the create contract won (rc2).
+  bool declared_ignored = false;
+};
+
+// The guide contract of one stream as NR reads it (rc11): the game's create
+// flags decoded, the vector window and where it came from, the MV scale and
+// its source, the depth base, the output rect and the exposure texture.
+// Logged once per stream and again whenever one of those decisions changes;
+// every evaluate counts its degraded decisions into guide[...].
+inline void ReportGuideContract(
+    FeatureState* feature,
+    const char* path,
+    const EvaluationContract& frame,
+    const MotionWindow& window,
+    MotionScaleSource scale_source,
+    const D3D12_RESOURCE_DESC& motion_desc,
+    const OutputRect* output_rect,
+    uint32_t output_resource_width,
+    uint32_t output_resource_height) {
+  const uint32_t flags = frame.create_flags;
+  const bool jittered = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+  if (jittered) guide_mv_jittered_frames.fetch_add(1, std::memory_order_relaxed);
+  // Observe-only overrun readout (v8 hardening): the depth window is the
+  // guide dims at the declared base, against the depth resource.  Counted
+  // and named on the line below; nothing is clamped - see MotionWindow::outside
+  // for why this stays a readout.
+  bool depth_outside = false;
+  if (frame.depth != nullptr) {
+    const D3D12_RESOURCE_DESC depth_desc = frame.depth->GetDesc();
+    depth_outside = !SubrectFits(frame.depth_x, frame.depth_y, frame.input_width,
+                                 frame.input_height, depth_desc);
+    if (depth_outside) {
+      guide_depth_window_outside_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  bool exposure_readable = true;
+  D3D12_RESOURCE_DESC exposure_desc = {};
+  if (frame.exposure != nullptr) {
+    exposure_desc = frame.exposure->GetDesc();
+    exposure_readable = ExposureViewFormat(exposure_desc) != DXGI_FORMAT_UNKNOWN;
+    if (!exposure_readable) {
+      guide_exposure_unreadable_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (output_rect != nullptr) {
+    if (output_rect->width != output_resource_width
+        || output_rect->height != output_resource_height) {
+      guide_out_rect_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (output_rect->clamped) {
+      guide_out_rect_clamped_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (output_rect->declared_ignored) {
+      guide_out_declared_disagree.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  std::ostringstream message;
+  message << "NR guide contract: path=" << path << " flags=0x" << std::hex << flags
+          << std::dec << " (IsHDR="
+          << ((flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0 ? 1 : 0)
+          << " MVLowRes=" << ((flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0 ? 1 : 0)
+          << " MVJittered=" << (jittered ? 1 : 0) << " DepthInverted="
+          << ((flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0 ? 1 : 0)
+          << " AutoExposure="
+          << ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0 ? 1 : 0)
+          << ") mvec="
+          << (window.display        ? "display"
+              : window.contradicted ? "render(contradiction)"
+                                    : "render")
+          << " base=" << frame.motion_x << ',' << frame.motion_y << " window="
+          << window.width << 'x' << window.height << " of " << motion_desc.Width << 'x'
+          << motion_desc.Height
+          << (window.outside ? " (outside resource)" : "")
+          << " scale=" << frame.motion_scale_x << ','
+          << frame.motion_scale_y << " ("
+          << (scale_source == MotionScaleSource::kGame     ? "game"
+              : scale_source == MotionScaleSource::kAbsent ? "absent->1"
+                                                           : "invalid->1")
+          << ") depth_base=" << frame.depth_x << ',' << frame.depth_y
+          << (depth_outside ? " (outside resource)" : "") << " out=";
+  if (output_rect != nullptr) {
+    message << output_rect->x << ',' << output_rect->y << ' ' << output_rect->width << 'x'
+            << output_rect->height << " of " << output_resource_width << 'x'
+            << output_resource_height << " subrects="
+            << (output_rect->subrects_enabled ? 1 : 0)
+            << (output_rect->clamped ? " (clamped)" : "")
+            << (output_rect->declared_ignored
+                    ? " (declared out ignored: create wins)" : "")
+            << (output_rect->base_ignored ? " (base ignored: subrects off)" : "");
+  } else {
+    message << "n/a";
+  }
+  message << " exposure=";
+  if (frame.exposure == nullptr) {
+    message << "none";
+  } else {
+    message << "fmt" << static_cast<uint32_t>(exposure_desc.Format) << ' '
+            << exposure_desc.Width << 'x' << exposure_desc.Height << 'x'
+            << exposure_desc.DepthOrArraySize
+            << (exposure_readable ? " readable" : " unreadable");
+  }
+  if (message.str() != feature->logged_guide_contract) {
+    feature->logged_guide_contract = message.str();
+    Log(window.contradicted || scale_source == MotionScaleSource::kInvalid
+                || (output_rect != nullptr
+                    && (output_rect->clamped || output_rect->declared_ignored))
+                || !exposure_readable
+            ? reshade::log::level::warning
+            : reshade::log::level::info,
+        feature->logged_guide_contract);
+  }
+}
+
+// NGX DLSS create flags as `0x<hex> [<names>]`.
+inline std::string CreateFlagsText(uint32_t flags) {
+  static constexpr std::pair<uint32_t, const char*> kNames[] = {
+      {NVSDK_NGX_DLSS_Feature_Flags_IsHDR, "IsHDR"},
+      {NVSDK_NGX_DLSS_Feature_Flags_MVLowRes, "MVLowRes"},
+      {NVSDK_NGX_DLSS_Feature_Flags_MVJittered, "MVJittered"},
+      {NVSDK_NGX_DLSS_Feature_Flags_DepthInverted, "DepthInverted"},
+      {1u << 5, "DoSharpening"},
+      {NVSDK_NGX_DLSS_Feature_Flags_AutoExposure, "AutoExposure"},
+      {NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling, "AlphaUpscaling"},
+  };
+  std::ostringstream text;
+  text << "0x" << std::hex << flags << std::dec << " [";
+  uint32_t named = 0;
+  for (const auto& [bit, name] : kNames) {
+    if ((flags & bit) == 0) continue;
+    text << (named != 0 ? " " : "") << name;
+    named |= bit;
+  }
+  for (uint32_t bit = 0; bit < 32; ++bit) {
+    if ((flags & ~named & (1u << bit)) == 0) continue;
+    text << (named != 0 ? " " : "") << "bit" << bit;
+    named |= 1u << bit;
+  }
+  text << (named == 0 ? "none]" : "]");
+  return text.str();
+}
+
+// The one line per game DLSS feature saying what it was created with, the
+// line DATA-02/DATA-07 triage reads too: source=create is the intercepted
+// create block, source=evaluate the first evaluate block of a feature whose
+// create the hooks never saw.  At most 32 a session, so a title that
+// recreates DLSS on every settings change states its first contracts
+// instead of flooding the log.
+inline void LogCreateContract(
+    const NVSDK_NGX_Handle* handle, const FeatureState& state, const char* source) {
+  static std::atomic<uint32_t> logged_contracts{0};
+  if (logged_contracts.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+  std::ostringstream message;
+  message << "NGX create contract: handle=0x" << std::hex
+          << reinterpret_cast<uintptr_t>(handle) << std::dec
+          << " feature=" << static_cast<int>(state.source_feature) << " ("
+          << SourceFeatureName(state.source_feature) << ") source=" << source
+          << " flags=" << CreateFlagsText(state.create_flags)
+          << " render=" << state.create_input_width << 'x'
+          << state.create_input_height << " out=" << state.output_width << 'x'
+          << state.output_height;
+  Log(reshade::log::level::info, message.str());
+}
+
+// Finds the DLSS contract state for `handle`.  A handle whose create was
+// intercepted re-arms from that create's contract (create_contracts,
+// LIFE-02); one whose create never was (titles that create DLSS before the
+// hooks install, e.g. Control) registers lazily from the evaluate contract.
+// `context` distinguishes the insertion points in the one-shot log.  Callers
+// that cross an EnsureDirectRuntime device-change teardown MUST re-invoke
+// this afterwards: a device change releases every feature state (the map is
+// cleared), so any FeatureState& bound before the call would dangle.
 inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState>::iterator
 FindOrRegisterFeature(
     const NVSDK_NGX_Handle* handle,
@@ -6824,6 +8424,15 @@ FindOrRegisterFeature(
   if (auto entry = features.find(handle); entry != features.end()) return entry;
   if (const auto contract = create_contracts.find(handle);
       contract != create_contracts.end()) {
+    static std::atomic<bool> logged_contract_rearm{false};
+    if (!logged_contract_rearm.exchange(true)) {
+      Log(
+          reshade::log::level::info,
+          std::string(context) + "NR: re-registering DLSS feature handle "
+              + std::to_string(reinterpret_cast<uintptr_t>(handle))
+              + " after a teardown from its create contract (flags="
+              + CreateFlagsText(contract->second.create_flags) + ")");
+    }
     return features.emplace(handle, contract->second).first;
   }
   // Two very different reasons for a handle to be missing, and only one of
@@ -6860,7 +8469,57 @@ FindOrRegisterFeature(
   }
   FeatureState state = DeriveFeatureState(game_parameters);
   state.source_feature = kFeatureDlss;
+  LogCreateContract(handle, state, "evaluate");
   return features.emplace(handle, state).first;
+}
+
+// Which create flags a stream runs on (DATA-12).  NGX parameter blocks are
+// key/value maps engines reuse: a block shared by two DLSS features (a scene
+// capture or second view beside the main one; SR and RR created from one
+// block) still holds the LAST create's DLSS.Feature.Create.Flags when the
+// first feature is evaluated.  Until rc11 any value on an evaluate block
+// replaced the feature's own, and with it IsHDR (the transfer),
+// DepthInverted (NR's depth guide), MVLowRes (the Look's motion grid) and
+// AutoExposure (the feed).  The rule: create-time flags win.  A feature
+// whose create was intercepted keeps them, and an evaluate value that
+// differs is counted (create_flags_disagree) and logged once per feature.
+// Fallback: with no create record (created before the hooks) the evaluate
+// block is the only source, and its value is adopted as before.  `current`,
+// this evaluate's derived state, is aligned with the result, so the feed,
+// the exposure contract and the frame-contract line read the flags NR uses.
+// Caller holds runtime_mutex.
+inline void ResolveCreateFlags(
+    const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* game_parameters,
+    FeatureState* feature,
+    FeatureState* current) {
+  int32_t evaluation_flags = 0;
+  if (NVSDK_NGX_SUCCEED(game_parameters->Get(
+          NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &evaluation_flags))
+      && static_cast<uint32_t>(evaluation_flags) != feature->create_flags) {
+    const auto contract = create_contracts.find(handle);
+    if (contract == create_contracts.end()) {
+      feature->create_flags = static_cast<uint32_t>(evaluation_flags);
+    } else {
+      create_flags_disagree.fetch_add(1, std::memory_order_relaxed);
+      if (!contract->second.logged_flags_disagree) {
+        contract->second.logged_flags_disagree = true;
+        std::ostringstream message;
+        message << "NGX create flags disagree: handle=0x" << std::hex
+                << reinterpret_cast<uintptr_t>(handle) << std::dec
+                << " create=" << CreateFlagsText(feature->create_flags)
+                << " evaluate="
+                << CreateFlagsText(static_cast<uint32_t>(evaluation_flags))
+                << " kept=create (counted as create_flags_disagree): the"
+                   " evaluate block carries another feature's create flags"
+                   " (a parameter block shared between features)";
+        Log(reshade::log::level::info, message.str());
+      }
+    }
+  }
+  current->create_flags = feature->create_flags;
+  current->exposure.auto_exposure =
+      (feature->create_flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0;
 }
 
 // NR working resolution from the resolution controls: follow the game's
@@ -6873,11 +8532,7 @@ inline void ComputeNrWorkingResolution(
     uint32_t guide_width,
     uint32_t guide_height,
     uint32_t& nr_width,
-    uint32_t& nr_height,
-    // Foveated grid (foveation.hpp), null = uniform.  The uniform result
-    // above sets the CENTRE density; each warped extent is that times the
-    // axis's mean density, so the centre keeps it exactly.
-    const foveation::Grid* grid = nullptr) {
+    uint32_t& nr_height) {
   if (nr_follow_input_res.load() && guide_width != 0 && guide_height != 0) {
     nr_width = std::min(guide_width, reference_width);
     nr_height = std::min(guide_height, reference_height);
@@ -6887,10 +8542,6 @@ inline void ComputeNrWorkingResolution(
         std::lround(static_cast<double>(reference_width) * scale)));
     nr_height = std::max(1u, static_cast<uint32_t>(
         std::lround(static_cast<double>(reference_height) * scale)));
-  }
-  if (grid != nullptr && grid->active()) {
-    nr_width = std::min(foveation::WarpedExtent(nr_width, grid->x), reference_width);
-    nr_height = std::min(foveation::WarpedExtent(nr_height, grid->y), reference_height);
   }
 }
 
@@ -6992,8 +8643,13 @@ inline void LogNrWorkingResolutionReduced(
           + "); the decode stage upscales, and NR reads the game's motion"
             " vectors at their own scale (through rc3 they were shortened by"
             " the working-res fraction - the likely cause of the pan flicker"
-            " reported below ~85%). Edge-aware upsampling (Look) keeps edges"
-            " sharper at this resolution");
+            " reported below ~85%). Upsampling "
+          + (look_upsample.load() == look::kUpsampleClassic
+                 ? std::string("Classic: nearest NR pixel (Auto or Edge-aware keeps edges"
+                               " sharper at this resolution)")
+                 : look_upsample.load() == look::kUpsampleAreaInput
+                     ? std::string("edge-aware with area-averaged SDR input")
+                     : std::string("edge-aware with v7 point-sampled SDR input")));
 }
 
 // Runs NR immediately after a successful game DLSS evaluation. This insertion
@@ -7019,39 +8675,188 @@ inline bool IsSupportedInjectionCommandList(
   return false;
 }
 
+// Keep diagnostic formatting off the evaluate's persistent stack frame.
+// MSVC reserved two stream slots plus string temporaries in ProcessInline
+// even on ordinary frames; that storage stayed beneath the signed NR call
+// on 64-KB game workers. These cold boundaries preserve the existing log
+// gates and messages without adding allocation to the normal frame path.
+__declspec(noinline) inline void LogNonDlssEvaluation(
+    const NVSDK_NGX_Parameter* game_parameters) {
+  const bool has_color =
+      GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color) != nullptr;
+  const bool has_output =
+      GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output) != nullptr;
+  const bool has_motion =
+      GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors) != nullptr;
+  const bool has_depth =
+      GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth) != nullptr;
+  Log(reshade::log::level::info,
+      "NR declined an evaluate: parameter block has color=" + std::to_string(has_color)
+          + " output=" + std::to_string(has_output)
+          + " motion=" + std::to_string(has_motion)
+          + " depth=" + std::to_string(has_depth)
+          + "; the guides are supplied outside the NGX block (Streamline tags)."
+            " To fix: set EnableHooks=1 in the [RenoDX.DLSS5] section of"
+            " ReShade.ini and restart the game");
+}
+
+__declspec(noinline) inline void LogNrOutputGeometry(
+    const D3D12_RESOURCE_DESC& output_desc, bool unsupported) {
+  if (unsupported) {
+    Log(reshade::log::level::warning,
+        "NR declined an evaluate: output geometry is unsupported (dim="
+            + std::to_string(static_cast<unsigned>(output_desc.Dimension))
+            + " array=" + std::to_string(output_desc.DepthOrArraySize)
+            + " samples=" + std::to_string(output_desc.SampleDesc.Count)
+            + "); requires a single-sample 2D texture");
+  } else {
+    Log(reshade::log::level::info,
+        "DLSS output has " + std::to_string(output_desc.MipLevels)
+            + " mip levels; NR consumes and replaces mip 0 only");
+  }
+}
+
+__declspec(noinline) inline void LogOutputSizeDisagreement(
+    const NVSDK_NGX_Handle* handle, uint32_t evaluate_width,
+    uint32_t evaluate_height, const OutputRect& output_rect) {
+  std::ostringstream message;
+  message << "NGX output size disagree: handle=0x" << std::hex
+          << reinterpret_cast<uintptr_t>(handle) << std::dec
+          << " evaluate=" << evaluate_width << "x" << evaluate_height
+          << " create=" << output_rect.width << "x" << output_rect.height
+          << " kept=create (counted as guide[out_declared_disagree]):"
+             " the SDK's evaluate helper never writes OutWidth, so the"
+             " evaluate block carries a stale or shared-block size; NR"
+             " runs at the create contract's output";
+  Log(reshade::log::level::warning, message.str());
+}
+
+__declspec(noinline) inline void LogGuideRegionFit(
+    const FeatureState& current, const D3D12_RESOURCE_DESC& motion_desc,
+    const D3D12_RESOURCE_DESC& depth_desc, bool motion_fits, bool depth_fits) {
+  Log(reshade::log::level::info,
+      "NR contract note: subrect fit motion=" + std::to_string(motion_fits)
+          + " depth=" + std::to_string(depth_fits)
+          + " (guide " + std::to_string(current.input_width) + "x"
+          + std::to_string(current.input_height) + ", motion "
+          + std::to_string(motion_desc.Width) + "x" + std::to_string(motion_desc.Height)
+          + ", depth " + std::to_string(depth_desc.Width) + "x"
+          + std::to_string(depth_desc.Height) + ")");
+}
+
+__declspec(noinline) inline void LogCodecPipelineFailure(const char* path_name) {
+  Log(reshade::log::level::error,
+      std::string("NR ") + path_name
+          + " path failed: embedded codec pipeline creation failed");
+}
+
+__declspec(noinline) inline void LogNrStackFailure(
+    NVSDK_NGX_Result stack_failure, uint32_t failed_pass,
+    uint32_t requested_stack, bool pre_sr) {
+  std::ostringstream message;
+  if (pre_sr) message << "pre-SR ";
+  message << "feature 18 evaluate failed with 0x" << std::hex
+          << static_cast<uint32_t>(stack_failure)
+          << " (stack pass " << (failed_pass + 1) << '/' << requested_stack << ")";
+  if (pre_sr) {
+    message << "; the frame runs without NR - it retries on the next frame,"
+               " then after 1 s, doubling up to 30 s while it keeps failing";
+  } else {
+    message << "; the game DLSS output was retained (the image is unchanged)"
+            << "; NR retries on the next frame, then after 1 s, doubling up"
+               " to 30 s while it keeps failing ('Reset NR feature and clear"
+               " failure latch' in the overlay retries at once)";
+  }
+  Log(reshade::log::level::error, message.str());
+}
+
+__declspec(noinline) inline void LogNrEvaluationSuccess(
+    const char* path_name, uint64_t count, const FinalResources& res,
+    const EvaluationContract& frame, uint32_t requested_stack, bool pre_sr) {
+  std::ostringstream message;
+  message << path_name << " feature 18 evaluation succeeded (count=" << count
+          << ", NR input " << res.input_width << 'x' << res.input_height
+          << " (guides " << frame.input_width << 'x' << frame.input_height
+          << "), output " << res.width << 'x' << res.height
+          << ", " << requested_stack << " stack pass(es) ["
+          << (pre_sr ? "pre-SR" : "native") << "])";
+  Log(reshade::log::level::info, message.str());
+}
+
+__declspec(noinline) inline void SetPresentCaptureMeta(
+    const char* path_name, const FinalResources& res, const PresentTarget& present,
+    uint32_t look_wanted, uint32_t requested_stack, float frame_divisor,
+    float v6_pedestal_cap, float v6_dark_gate) {
+  std::ostringstream meta;
+  meta << "path=" << path_name
+       << "\ncomparison=final-present-same-frame"
+       << "\nselected_hook=" << hook_point.load(std::memory_order_relaxed)
+       << "\npresent_generation=" << present_generation
+       << "\nwidth=" << res.width << "\nheight=" << res.height
+       << "\nsource_format=" << static_cast<uint32_t>(res.resource_format)
+       << "\npng=" << (res.hdr_mode != 0 ? "rgb16-pq-bt2020" : "rgb8-srgb")
+       << "\ncicp=" << (res.hdr_mode != 0 ? "9,16,0,1" : "1,13,0,1")
+       << "\nreshade_effects_and_overlay=excluded"
+       << "\nencoding="
+       << (res.units.encoding == codec::Encoding::Pq ? "pq"
+           : res.units.encoding == codec::Encoding::Linear ? "linear" : "sdr")
+       << "\nunits=" << (res.units.absolute ? "absolute" : "relative")
+       << "\nunit_nits=" << res.units.unit_nits
+       << "\nhdr_mode=" << static_cast<uint32_t>(res.hdr_mode)
+       << "\ncodec_mode=" << codec_mode.load()
+       << "\npresent_ui_correction=" << (present.ui_correction ? 1 : 0)
+       << "\nlook=" << look_wanted
+       << "\ncurve=" << (FrameDisplayCodec(res) ? 1u : 0u)
+       << "\nnormalization=" << (frame_divisor > 0.f ? "fixed" : "gpu-frame")
+       << "\ndivisor=" << frame_divisor
+       << "\npedestal_cap=" << v6_pedestal_cap
+       << "\ndark_gate=" << v6_dark_gate
+       << "\nstack=" << requested_stack
+       << "\nchroma_clamp=" << chroma_clamp_stops.load(std::memory_order_relaxed)
+       << "\nstyle_guard=" << style_highlight_guard.load(std::memory_order_relaxed)
+       << "\nplanes=work0:f32-rgba,proxy[:p<pass>]:f32-rgba,"
+          "neural[:p<pass>]:f32-rgba,work_final[:p<pass>]:f32-rgba"
+          "(post-transfer,pre-pedestal)\n";
+  screenshot::SetPendingDiagnosticMeta(meta.str());
+}
+
 inline bool ProcessInline(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* game_parameters,
-    bool* command_list_touched = nullptr) {
-  if (!enabled.load() || command_list == nullptr || handle == nullptr
-      || game_parameters == nullptr
+    bool* command_list_touched = nullptr,
+    // The Present hook point's frame (present_path.hpp); null everywhere else.
+    const PresentTarget* present = nullptr) {
+  // Every caller counted its own terminal for these before calling, so a
+  // false here is one it already named - except NR switched off in between
+  // (the overlay's toggle, another thread), which this evaluate's terminal
+  // is (v8.5.0-rc4; `unaccounted` read 1 per toggle otherwise).
+  if (!enabled.load()) {
+    CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
+    return false;
+  }
+  if (command_list == nullptr || handle == nullptr || game_parameters == nullptr
       || !IsSupportedInjectionCommandList(command_list)) {
     return false;
   }
   if (command_list_touched != nullptr) *command_list_touched = false;
   InjectedCommandScope injected_command_scope;
+  // A missing MV lands in not_dlss below (ineligible), which the engagement
+  // ratio cannot see; the health ledger reads this count instead.  Not while
+  // Streamline tagged MVs this present: then the MVs NR reads are the
+  // capture's, which ProcessStreamlineInline counts (it also calls here).
+  if (GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color) != nullptr
+      && (streamline_tag_mask_this_present.load(std::memory_order_relaxed) & 2u) == 0) {
+    CountMotionPresence(
+        GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors)
+        != nullptr);
+  }
+  // The path's name in the failure and success lines, the frame contract and
+  // the capture meta (log_verdict.py reads the first two).
+  const char* const path_name = present != nullptr ? "present" : "inline";
   if (!IsDlssEvaluation(game_parameters)) {
     if (!logged_native_decline.exchange(true)) {
-      const bool has_color =
-          GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color) != nullptr;
-      const bool has_output =
-          GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output) != nullptr;
-      const bool has_motion =
-          GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors)
-          != nullptr;
-      const bool has_depth =
-          GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth) != nullptr;
-      Log(
-          reshade::log::level::info,
-          "NR declined an evaluate: parameter block has color="
-              + std::to_string(has_color)
-              + " output=" + std::to_string(has_output)
-              + " motion=" + std::to_string(has_motion)
-              + " depth=" + std::to_string(has_depth)
-              + "; the guides are supplied outside the NGX block (Streamline tags)."
-                " To fix: set EnableHooks=1 in the [RenoDX.DLSS5] section of"
-                " ReShade.ini and restart the game");
+      LogNonDlssEvaluation(game_parameters);
     }
     CountNrDecline(NrDeclineReason::kNgxNotDlssEvaluation);
     streamline_escalation_deficits.fetch_add(1, std::memory_order_relaxed);
@@ -7089,26 +8894,20 @@ inline bool ProcessInline(
       || output_desc.SampleDesc.Count != 1) {
     CountNrDecline(NrDeclineReason::kNgxOutputGeometry);
     if (!logged_ngx_output_geometry.exchange(true)) {
-      Log(reshade::log::level::warning,
-          "NR declined an evaluate: output geometry is unsupported (dim="
-              + std::to_string(static_cast<unsigned>(output_desc.Dimension))
-              + " array=" + std::to_string(output_desc.DepthOrArraySize)
-              + " samples=" + std::to_string(output_desc.SampleDesc.Count)
-              + "); requires a single-sample 2D texture");
+      LogNrOutputGeometry(output_desc, true);
     }
     last_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
     return false;
   }
   if (output_desc.MipLevels != 1 && !logged_multimip_output.exchange(true)) {
-    Log(reshade::log::level::info,
-        "DLSS output has " + std::to_string(output_desc.MipLevels)
-            + " mip levels; NR consumes and replaces mip 0 only");
+    LogNrOutputGeometry(output_desc, false);
   }
 
   // Initialize the direct runtime before the feature lookup: a device change
   // inside EnsureDirectRuntime releases every feature state, so the
   // FeatureState& bound below must not exist yet (see FindOrRegisterFeature).
-  if (!EnsureDirectRuntime(command_list)) {
+  NrDeclineReason runtime_decline = NrDeclineReason::kNrRuntimeUnavailable;
+  if (!EnsureDirectRuntime(command_list, &runtime_decline)) {
     // Named, not silent: with no nvngx_dlssnr.dll on the machine this is
     // where EVERY evaluate ends, and until v6.8.0-alpha23 it ended without
     // counting anything.  The verdict said UNAVAILABLE and was right; the
@@ -7116,13 +8915,15 @@ inline bool ProcessInline(
     // `no_nr_runtime` lane on its first run), which is T-SILENT's own
     // definition of a leak.  Only the two evaluate-path terminals count:
     // EnsureNrFeature reaches its copy of this check inside an injection
-    // that already passed one, so counting there would double-count.
-    CountNrDecline(NrDeclineReason::kNrRuntimeUnavailable);
+    // that already passed one, so counting there would double-count.  A
+    // runtime waiting to switch device or face names its own terminal.
+    CountNrDecline(runtime_decline);
     return false;
   }
 
   ID3D12Device* device = nullptr;
   if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr) {
+    CountNrDecline(NrDeclineReason::kMalformedEvaluate);
     last_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
     return false;
   }
@@ -7130,19 +8931,13 @@ inline bool ProcessInline(
   auto entry = FindOrRegisterFeature(handle, game_parameters, "");
   FeatureState& feature = entry->second;
   // HDR transfer mode must be current before the NR codec/resources are
-  // dimensioned.  Infer it from the actual DLSS output format (linear FP16/R11G11B10
-  // -> scene-linear, R10G10B10A2 -> PQ) and promote a bare SDR format to linear
-  // when the game set the NGX IsHDR create flag.
+  // dimensioned: from the actual DLSS output format and the IsHDR flag.
   const DXGI_FORMAT output_format = ConcreteResourceFormat(output_desc.Format);
-  uint8_t hdr_mode = InferHdrMode(output_format);
-  if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
-    // Game explicitly signalled HDR: promote a bare SDR format to linear-HDR.
-    if (hdr_mode == 0) hdr_mode = 1;
-  } else if (output_format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-    // No HDR flag: a 10-bit R10G10B10A2 output is SDR (e.g. Control), NOT PQ.
-    // Only treat R10G10B10A2 as PQ when the game set the HDR flag.
-    hdr_mode = 0;
-  }
+  // The swapchain's colour space decides it at the present (present_path.hpp);
+  // otherwise the game's format and IsHDR flag (FrameHdrMode).
+  const uint8_t hdr_mode = present != nullptr
+                               ? present->hdr_mode
+                               : FrameHdrMode(output_format, feature.create_flags);
   FeatureState current = DeriveFeatureState(game_parameters);
   ObserveGameFrame(current);
   // KCD2 (and most titles) send the full DLSS subrect/size contract only at
@@ -7160,25 +8955,95 @@ inline bool ProcessInline(
         ? feature.create_input_height
         : feature.input_height;
   }
-  if (current.motion_x == 0 && current.motion_y == 0) {
+  // Only an ABSENT base falls back to the stored contract; a (0,0) the game
+  // sent is its base (rc11, DATA-05: through rc10 a return to (0,0) kept the
+  // previous nonzero base for good).
+  if (!current.has_motion_base) {
     current.motion_x = feature.motion_x;
     current.motion_y = feature.motion_y;
   }
-  if (current.depth_x == 0 && current.depth_y == 0) {
+  if (!current.has_depth_base) {
     current.depth_x = feature.depth_x;
     current.depth_y = feature.depth_y;
   }
-  // Absent per-axis motion scales default to the FINAL guide dims (the
-  // create-contract fallback above has already applied), never to the zero
-  // dims a per-evaluate block can still carry at DeriveFeatureState time.
-  if (!current.has_motion_scale_x) {
-    current.motion_scale_x = static_cast<float>(current.input_width);
+  const MotionScaleSource scale_source = ResolveMotionScale(&current);
+  // The DLSS output rect (rc11, DATA-03).  DLSS writes OutWidth x OutHeight
+  // (the create contract; an evaluate block may repeat it) at
+  // Output_Subrect_Base when the feature was created with
+  // DLSS.Enable.Output.Subrects, else at (0,0) - not necessarily the whole
+  // resource.  NR reads and writes back exactly that rect; through rc10 it
+  // took the whole resource, so it enhanced whatever surrounded the DLSS
+  // image and wrote over it.  Without OutWidth the resource is the rect, the
+  // pre-rc11 contract, and a rect that does not fit is clamped and counted.
+  //
+  // Whose OutWidth counts (v8.0.0-rc2, field report KCD2): the SDK's
+  // evaluate helper never writes OutWidth/OutHeight - only the create block
+  // does - so an evaluate block declaring a DIFFERENT output size is an
+  // engine artifact, not a contract change: KCD2's evaluate carries the
+  // render size there (in=2560x1440 out=2560x1440 at Quality) while its
+  // create contract and its output resource are both 3840x2160, and v8.0.0
+  // read NR at the declared size - 1920x1080, a quarter of the window, at
+  // Performance.  The create contract wins, the same rule the create flags
+  // already follow (ResolveCreateFlags, DATA-12); without a create record
+  // (created before the hooks) the evaluate value is adopted as before.
+  // NROutputRect: 0 Auto (above), 1 Declared (the v8.0.0 reading, the
+  // evaluate block wins), 2 Resource (the whole output resource, through
+  // rc10).
+  const uint32_t resource_width = static_cast<uint32_t>(output_desc.Width);
+  const uint32_t resource_height = output_desc.Height;
+  OutputRect output_rect;
+  output_rect.subrects_enabled = current.has_output_subrects_switch
+      ? current.output_subrects_enabled
+      : feature.output_subrects_enabled;
+  if (output_rect.subrects_enabled) {
+    output_rect.x = current.output_x;
+    output_rect.y = current.output_y;
+  } else {
+    output_rect.base_ignored = current.output_x != 0 || current.output_y != 0;
   }
-  if (!current.has_motion_scale_y) {
-    current.motion_scale_y = static_cast<float>(current.input_height);
+  const uint32_t evaluate_width = current.declared_output_width;
+  const uint32_t evaluate_height = current.declared_output_height;
+  const bool has_create_contract = create_contracts.find(handle) != create_contracts.end();
+  if (nr_output_rect.load() == 2u) {
+    output_rect.width = resource_width;
+    output_rect.height = resource_height;
+  } else if (nr_output_rect.load() == 1u || !has_create_contract
+             || feature.declared_output_width == 0
+             || feature.declared_output_height == 0) {
+    // v8.0.0's reading, and Auto's only sources without a create size: the
+    // evaluate block's declaration, else the resource.
+    output_rect.width = evaluate_width != 0 ? evaluate_width : resource_width;
+    output_rect.height = evaluate_height != 0 ? evaluate_height : resource_height;
+  } else {
+    output_rect.width = feature.declared_output_width;
+    output_rect.height = feature.declared_output_height;
+    if ((evaluate_width != 0 || evaluate_height != 0)
+        && (evaluate_width != output_rect.width
+            || evaluate_height != output_rect.height)) {
+      output_rect.declared_ignored = true;  // counted in ReportGuideContract
+      static std::atomic<uint32_t> logged_output_disagree{0};
+      if (logged_output_disagree.fetch_add(1, std::memory_order_relaxed) < 4) {
+        LogOutputSizeDisagreement(handle, evaluate_width, evaluate_height, output_rect);
+      }
+    }
   }
-  const uint32_t width = static_cast<uint32_t>(output_desc.Width);
-  const uint32_t height = static_cast<uint32_t>(output_desc.Height);
+  if (output_rect.x >= resource_width || output_rect.y >= resource_height) {
+    output_rect.x = 0;
+    output_rect.y = 0;
+    output_rect.clamped = true;
+  }
+  if (output_rect.x + output_rect.width > resource_width) {
+    output_rect.width = resource_width - output_rect.x;
+    output_rect.clamped = true;
+  }
+  if (output_rect.y + output_rect.height > resource_height) {
+    output_rect.height = resource_height - output_rect.y;
+    output_rect.clamped = true;
+  }
+  const bool output_partial = output_rect.width != resource_width
+      || output_rect.height != resource_height;
+  const uint32_t width = output_rect.width;
+  const uint32_t height = output_rect.height;
   if (current.input_width == 0 || current.input_height == 0) {
     // Last-resort derive: the NGX Color (the DLSS input image) is
     // render-resolution by definition, so when neither the per-evaluate
@@ -7201,6 +9066,10 @@ inline bool ProcessInline(
     }
   }
   if (current.input_width == 0 || current.input_height == 0) {
+    // Named terminal (no_guide_dims): until the v8 hardening this returned
+    // with only a one-shot warning, so a session that ended here read as
+    // unaccounted in the verdict funnel (T-SILENT).
+    CountNrDecline(NrDeclineReason::kNoGuideDims);
     last_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
     if (!logged_no_guide_dims.exchange(true)) {
       Log(reshade::log::level::warning,
@@ -7215,24 +9084,18 @@ inline bool ProcessInline(
   // Soft contract check: a subrect that does not fit the guide is logged once but
   // no longer rejects the frame.  v2.5 engaged NR without this hard gate, and the
   // NR runtime keys off the actual resources, so a discrepancy is at worst a
-  // quality issue, not a correctness blocker.
+  // quality issue, not a correctness blocker.  The misfit is counted on every
+  // evaluate for the ledger's motion_window_misfit row.
+  const bool motion_fits = SubrectFits(
+      current.motion_x, current.motion_y, current.input_width, current.input_height,
+      motion_desc);
+  if (!motion_fits) motion_misfit_evaluates.fetch_add(1, std::memory_order_relaxed);
   if (!logged_contract_note.exchange(true)) {
-    const bool motion_fits = SubrectFits(
-        current.motion_x, current.motion_y, current.input_width, current.input_height,
-        motion_desc);
     const bool depth_fits = SubrectFits(
         current.depth_x, current.depth_y, current.input_width, current.input_height,
         depth_desc);
     if (!motion_fits || !depth_fits) {
-      Log(
-          reshade::log::level::info,
-          "NR contract note: subrect fit motion=" + std::to_string(motion_fits)
-              + " depth=" + std::to_string(depth_fits)
-              + " (guide " + std::to_string(current.input_width) + "x"
-              + std::to_string(current.input_height) + ", motion "
-              + std::to_string(motion_desc.Width) + "x" + std::to_string(motion_desc.Height)
-              + ", depth " + std::to_string(depth_desc.Width) + "x"
-              + std::to_string(depth_desc.Height) + ")");
+      LogGuideRegionFit(current, motion_desc, depth_desc, motion_fits, depth_fits);
     }
   }
 
@@ -7242,12 +9105,9 @@ inline bool ProcessInline(
   // which sidesteps the low-res Color contract the signed runtime rejects.
   uint32_t nr_input_width = width;
   uint32_t nr_input_height = height;
-  // One foveation snapshot for the whole evaluate (working size, guides,
-  // encode, NR, look, resolve).
-  const foveation::Grid frame_foveation = CurrentFoveation(width, height);
   ComputeNrWorkingResolution(
       width, height, current.input_width, current.input_height,
-      nr_input_width, nr_input_height, &frame_foveation);
+      nr_input_width, nr_input_height);
   const uint32_t requested_stack = std::clamp(stack_passes.load(), 1u, kMaxNrPasses);
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height);
@@ -7262,14 +9122,6 @@ inline bool ProcessInline(
   // working-res fraction, which shortened every vector below 100%, and the
   // field reported flicker on pans below ~85%.
   const bool dimensions_changed = dims_committed;
-  // A new warp re-registers every pixel of the working grid, so the temporal
-  // histories restart.  Deliberately a history reset, not a recreate: a
-  // slider drag changes the warp every tick, and per-tick recreation is the
-  // documented recreate-storm/VRAM-churn failure.  A changed working WIDTH
-  // still recreates, through the contract debounce above.
-  if (feature.slots[0].handle != nullptr && feature.foveation != frame_foveation) {
-    RequestHistoryReset();
-  }
   const bool configuration_changed = feature.slots[0].handle != nullptr
       && feature.slots[0].configuration_generation
           != configuration_generation.load();
@@ -7298,17 +9150,11 @@ inline bool ProcessInline(
   feature.input_height = nr_input_height;
   feature.output_width = width;
   feature.output_height = height;
-  feature.foveation = frame_foveation;
   feature.motion_x = current.motion_x;
   feature.motion_y = current.motion_y;
   feature.depth_x = current.depth_x;
   feature.depth_y = current.depth_y;
-  int32_t evaluation_flags = 0;
-  if (NVSDK_NGX_SUCCEED(game_parameters->Get(
-          NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-          &evaluation_flags))) {
-    feature.create_flags = static_cast<uint32_t>(evaluation_flags);
-  }
+  ResolveCreateFlags(handle, game_parameters, &feature, &current);
   feature.motion_scale_x = current.motion_scale_x;
   feature.motion_scale_y = current.motion_scale_y;
   feature.perf_quality = current.perf_quality;
@@ -7344,9 +9190,11 @@ inline bool ProcessInline(
   const bool codec_ok = hdr_mode != 0 ? EnsureV6CodecPipeline(device)
                                       : EnsureLegacyCodecPipeline(device);
   // The NR look stage (look_stage.hpp): this chain's look values and the
-  // surfaces they need, fixed before the workset is sized.
+  // surfaces they need, fixed before the workset is sized.  Detail
+  // stability's Auto engages on every after-path frame: this path already
+  // requires the game's motion vectors (above), which reproject the edit.
   LookChain look_chain{
-      .settings = LookSettingsSnapshot(),
+      .settings = LookSettingsSnapshot(true),
       .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (codec_ok) {
@@ -7357,7 +9205,7 @@ inline bool ProcessInline(
       ? EnsureWorkset(
               device,
               handle,
-              output,
+              present != nullptr ? present->workset_key : output,
               nr_input_width,
               nr_input_height,
               width,
@@ -7365,7 +9213,9 @@ inline bool ProcessInline(
               output_desc.Format,
               hdr_mode,
               requested_stack,
-              look_chain.wanted)
+              look_chain.wanted,
+              false,
+              present != nullptr ? &present->units : nullptr)
       : nullptr;
   // The NR features themselves are ensured per stack pass inside the chain
   // below; this gate covers the codec pipeline and the scratch surfaces only.
@@ -7374,45 +9224,31 @@ inline bool ProcessInline(
   // game's list can reference the workset's GPU objects.
   if (setup_ok) TrackWorksetRecording(command_list, *workset);
   bool capture_this_eval = false;
-  if (setup_ok && screenshot::IsArmed()) {
-    // Re-record on every DLSS-family evaluate within the capture-frame so the
-    // LAST evaluate (the visible camera compose, after any reflection/secondary
-    // denoise that feeds it) wins instead of the first one - EXCEPT that a
-    // SMALLER output never supersedes a larger pending one: a half-res
-    // secondary pass composing after the main pass must not steal the capture
-    // (the "black frame with a single object" failure).  Equal-or-larger area
-    // always supersedes.
-    uint32_t capture_x = GetUInt(
-        game_parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0);
-    uint32_t capture_y = GetUInt(
-        game_parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0);
-    uint32_t capture_w = width;
-    uint32_t capture_h = height;
-    // Engines that render DLSS into a subrect of a larger output resource
-    // (DLSSG-era pipelines) leave unrendered black margins around the actual
-    // image; crop the capture to the engine-declared output rect when it is
-    // smaller than the resource.  Absent/zero params capture the full
-    // resource exactly as before.
-    if (current.output_width != 0 && current.output_width < capture_w) {
-      capture_w = current.output_width;
+  if (setup_ok && present != nullptr && present->capture_display
+      && screenshot::WantsFinalPresent()) {
+    // F5 copies the same completed game presentation image on either side
+    // of NR. A raw DLSS/pre-SR texture cannot reproduce the game's later
+    // exposure, tone map, grading and UI; those are already in this input.
+    // A temporary Present stream may still be creating its stack. Keep F5
+    // armed through those maturation frames instead of allocating a pre-copy
+    // that has no NR counterpart, or saving only the first matured pass.
+    bool mature = true;
+    for (uint32_t pass = 0; pass < requested_stack; ++pass) {
+      if (feature.slots[pass].handle == nullptr
+          && (workset->hdr_mode == 0 || PassTransferStrength(pass) > 0.f
+              || PassColorStrength(pass) > 0.f)) mature = false;
     }
-    if (current.output_height != 0 && current.output_height < capture_h) {
-      capture_h = current.output_height;
-    }
-    const uint64_t capture_area =
-        static_cast<uint64_t>(capture_w) * capture_h;
-    if (!screenshot::HasPending()
-        || capture_area >= screenshot::PendingCaptureArea()) {
+    if (mature && !screenshot::HasPending()) {
       if (screenshot::PrepareCapture(
               device,
               workset->original,
-              capture_x,
-              capture_y,
-              capture_w,
-              capture_h,
+              0,
+              0,
+              width,
+              height,
               workset->resource_format,
               workset->hdr_mode,
-              present_generation)) {
+              present_generation, present->units.unit_nits)) {
         capture_this_eval = true;
         if (workset->hdr_mode != 0) {
           // Float evidence for the v6 chain: the untouched linearized source
@@ -7438,8 +9274,7 @@ inline bool ProcessInline(
   }
   if (!setup_ok) {
     if (!codec_ok) {
-      Log(reshade::log::level::error,
-          "NR inline path failed: embedded codec pipeline creation failed");
+      LogCodecPipelineFailure(path_name);
     }
     // EnsureWorkset's failure sites log their own reason and descriptor.
     CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
@@ -7456,30 +9291,34 @@ inline bool ProcessInline(
   // exact state before doing any private work. From this point onward an early
   // return must restore the host compute state captured around the real evaluate.
   if (command_list_touched != nullptr) *command_list_touched = true;
-  // Per-stage GPU timestamps (NRGpuTimers): begin the frame segment before
-  // the copy-in so the copies are inside the measured total.
-  const bool timers_active = gpu_timers_enabled.load(std::memory_order_relaxed);
-  if (timers_active) {
-    gpu_timers::Begin(command_list, device, "after", width, height);
-  }
+  // Per-stage GPU timestamps (NRGpuTimers, NRCostMeter): begin the frame
+  // segment before the copy-in so the copies are inside the measured total.
+  const bool timers_active = BeginChainTimers(
+      command_list, device, present != nullptr ? "present" : "after", width, height);
+  // The state the output rests in: UAV for a DLSS output (guide 3.4), PRESENT
+  // for a back buffer at the present.
+  const D3D12_RESOURCE_STATES output_rest =
+      present != nullptr ? present->output_state : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   // The game output may carry a mip chain; the addon reads/writes mip 0 only
   // (CopyMip0), so its transitions stay scoped to subresource 0 - an
   // ALL_SUBRESOURCES barrier would assert a before-state for mips the addon
   // never observed and corrupt engines that track them independently.
   Transition(
       command_list, output,
-      D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+      output_rest,
       D3D12_RESOURCE_STATE_COPY_SOURCE,
       0u);
   Transition(
       command_list, res.original,
       res.original_state,
       D3D12_RESOURCE_STATE_COPY_DEST);
-  CopyMip0(command_list, res.original, output);
+  const D3D12_BOX output_box = {output_rect.x, output_rect.y, 0,
+                                output_rect.x + width, output_rect.y + height, 1};
+  CopyMip0(command_list, res.original, output, output_partial ? &output_box : nullptr);
   Transition(
       command_list, output,
       D3D12_RESOURCE_STATE_COPY_SOURCE,
-      D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+      output_rest,
       0u);
   if (capture_this_eval) {
     // original now holds the pre-NR DLSS output; snapshot it for the pair.
@@ -7515,6 +9354,12 @@ inline bool ProcessInline(
   frame.depth_x = current.depth_x;
   frame.depth_y = current.depth_y;
   frame.create_flags = feature.create_flags;
+  // The display grid of the after path is the DLSS output rect.
+  const MotionWindow motion_window = ResolveMotionWindow(
+      frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
+      frame.input_height, width, height, motion_desc);
+  frame.motion_width = motion_window.width;
+  frame.motion_height = motion_window.height;
   frame.motion_scale_x = current.motion_scale_x;
   frame.motion_scale_y = current.motion_scale_y;
   frame.jitter_x = current.jitter_x;
@@ -7526,24 +9371,10 @@ inline bool ProcessInline(
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
   frame.feed = FrameFeed(&feature, current, res, exposure);
-
-  // Foveated working grid: from here every codec and look bind of this
-  // evaluate forwards res.foveation, and NR gets guides warped the same way.
-  // Per axis: an axis the debounce still holds at the full extent runs
-  // uniform this frame (a warp over an unshrunk axis would only cost).
-  res.foveation = frame_foveation;
-  if (res.input_width >= res.width) res.foveation.x = {};
-  if (res.input_height >= res.height) res.foveation.y = {};
-  res.fov_guides_valid = res.foveation.active()
-      && RecordFoveatedGuides(command_list, device, res, frame);
-  if (res.foveation.active() && !res.fov_guides_valid) {
-    static std::atomic<bool> logged_unwarped{false};
-    if (!logged_unwarped.exchange(true)) {
-      Log(reshade::log::level::warning,
-          "foveated NR: this frame's guides are not warped; edits toward the"
-          " sides may smear until the guide pass runs");
-    }
-  }
+  ReportGuideContract(
+      &feature, "after", frame, motion_window, scale_source, motion_desc, &output_rect,
+      resource_width, resource_height);
+  frame.ui_correction = present != nullptr && present->ui_correction;
 
   // One gain snapshot for the whole frame's encode, decode, and black
   // restore.  SDR worksets run the legacy codec family: Classic uses the
@@ -7558,51 +9389,39 @@ inline bool ProcessInline(
   // PQ bridge anchor snapshot (nits): consumed only by the hdr_mode == 2
   // legacy codec branches; see NRDiffuseWhiteNits.
   const float frame_diffuse_white = diffuse_white_nits.load();
-  // v6 constant snapshots (HDR worksets): the commit encoding (1 = linear
-  // multiply, 2 = PQ), the 1-nit dark gate expressed in source units, and
+  // v6 constant snapshots (HDR worksets): the source transfer
+  // (V6EncodingConstant), the 1-nit dark gate expressed in source units, and
   // the calibrated pedestal cap.
-  const uint32_t v6_encoding =
-      res.units.encoding == codec::Encoding::Pq ? 2u : 1u;
-  const float v6_dark_gate =
-      res.units.absolute && res.units.unit_nits > 0.f
-          ? 1.f / res.units.unit_nits
-          : 0.005f;
+  const uint32_t v6_encoding = V6EncodingConstant(res.units);
+  const float v6_dark_gate = V6DarkGate(res.units);
   const float v6_pedestal_cap = codec::BlackPedestalCap(res.units);
-  const float frame_divisor =
-      res.hdr_mode != 0 ? FrameCodecDivisor(res) : 1.f;
+  const float frame_divisor = res.hdr_mode == 0 ? 1.f
+      : present != nullptr && present->divisor > 0.f ? present->divisor
+      : FrameCodecDivisor(res);
   // Resolve-side chroma bound.  NR transfer otherwise runs at full authority.
   const float v6_chroma_clamp = chroma_clamp_stops.load(std::memory_order_relaxed);
-  LogFrameContract(game_parameters, current, res, frame_divisor, frame.feed, "inline");
+  LogFrameContract(game_parameters, current, res, frame_divisor, frame.feed, path_name);
   if (capture_this_eval) {
-    std::ostringstream meta;
-    meta << "path=inline"
-         << "\nencoding="
-         << (res.units.encoding == codec::Encoding::Pq ? "pq"
-             : res.units.encoding == codec::Encoding::Linear ? "linear" : "sdr")
-         << "\nunits=" << (res.units.absolute ? "absolute" : "relative")
-         << "\nunit_nits=" << res.units.unit_nits
-         << "\nhdr_mode=" << static_cast<uint32_t>(res.hdr_mode)
-         << "\ncodec_mode=" << codec_mode.load()
-         << "\ncurve=" << (FrameDisplayCodec(res) ? 1u : 0u)
-         << "\nnormalization=" << (frame_divisor > 0.f ? "fixed" : "gpu-frame")
-         << "\ndivisor=" << frame_divisor
-         << "\npedestal_cap=" << v6_pedestal_cap
-         << "\ndark_gate=" << v6_dark_gate
-         << "\nstack=" << requested_stack
-         << "\nchroma_clamp=" << chroma_clamp_stops.load(std::memory_order_relaxed)
-         << "\nplanes=work0:f32-rgba,proxy[:p<pass>]:f32-rgba,"
-            "neural[:p<pass>]:f32-rgba,work_final[:p<pass>]:f32-rgba"
-            "(post-transfer,pre-pedestal)\n";
-    screenshot::SetPendingDiagnosticMeta(meta.str());
+    SetPresentCaptureMeta(path_name, res, *present, look_chain.wanted,
+                          requested_stack, frame_divisor, v6_pedestal_cap, v6_dark_gate);
   }
   // Exact zero-transfer bypass (handoff rule 3): with every pass's transfer
   // and color strength at zero the chain contributes nothing, so an HDR
   // frame records nothing at all - no linearize, no autoscale, no evaluate, and
   // above all no encode-back - and the game output passes through
   // bit-identical (no PQ roundtrip, no clamping).
-  transfer_strength_inert.store(!FramePedestalRemoval(res), std::memory_order_relaxed);
+  transfer_strength_inert.store(
+      res.hdr_mode == 0 ? 2u : FramePedestalRemoval(res) ? 0u : 1u,
+      std::memory_order_relaxed);
   if (res.hdr_mode != 0 && !ChainActive(res, requested_stack)) {
     // Explicit zero strength is the only v6 image-path bypass.
+    if (capture_this_eval) {
+      Transition(command_list, res.original, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                 D3D12_RESOURCE_STATE_COPY_SOURCE);
+      screenshot::RecordPostCopy(command_list, res.original);
+      Transition(command_list, res.original, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     if (timers_active) {
       gpu_timers::MarkBypassed();
       gpu_timers::End(command_list);
@@ -7693,7 +9512,7 @@ inline bool ProcessInline(
     }
     // Derive the relative-HDR divisor from this exact linearized frame before
     // it enters the model.  The producer and consumer stay on this command list.
-    frame_snap = PrepareFrameScale(command_list, device, res, frame);
+    frame_snap = PrepareFrameScale(command_list, device, res, &feature.norm, frame);
     if (timers_active) {
       gpu_timers::Mark(command_list, gpu_timers::kSlotLinearizeEnd);
     }
@@ -7711,6 +9530,7 @@ inline bool ProcessInline(
   const uint64_t chain_reset_epoch =
       history_reset_epoch.load(std::memory_order_relaxed);
   int32_t executed = -1;
+  int32_t last_model_pass = -1;
   // v6 audit issue 23: `executed` alone cannot distinguish a frame that ran
   // the model from a rule-3 bypass frame whose passes only copied through.
   bool model_evaluated = false;
@@ -7881,6 +9701,10 @@ inline bool ProcessInline(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      if (look_chain.settings.upsample == look::kUpsampleAreaInput
+          && (look_chain.wanted & res.look_surfaces & kLookSurfaceTransport) != 0) {
+        command_list->SetComputeRoot32BitConstants(2, 1, &kAreaEncode, 16);
+      }
     }
     if (timers_active) {
       gpu_timers::Mark(
@@ -7965,6 +9789,7 @@ inline bool ProcessInline(
       failed_pass = pass;
       break;
     }
+    last_model_pass = static_cast<int32_t>(pass);
     // Decode pass: blend the neural result over this pass's reference image
     // and upscale from the NR working resolution to the output resolution.
     // v6 HDR resolves in LINEAR source units onto the work ping-pong
@@ -8086,6 +9911,12 @@ inline bool ProcessInline(
   // correct flicker-free behavior for this frame.  A failed pass also keeps
   // the write-back off - the failure path below retains the game output.
   if (executed >= 0 && !NVSDK_NGX_FAILED(stack_failure)) {
+    if (executed + 1 == static_cast<int32_t>(requested_stack) && last_model_pass >= 0) {
+      screenshot::CaptureModelPair(
+          device, command_list, res.proxy, res.proxy_state, res.nr_output,
+          res.nr_output_state, present_generation, path_name,
+          static_cast<uint32_t>(last_model_pass), requested_stack);
+    }
     if (res.hdr_mode != 0) {
       // v6 single encode-back: estimate the model's dark pedestal per block
       // against the untouched work0, then commit - bounded, dark-gated
@@ -8155,11 +9986,13 @@ inline bool ProcessInline(
         command_list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
         UavBarrier(command_list, res.block_mean);
       }
+      // `decoded` is `original` here (HDR): the linearize above read it for
+      // the last time this frame.
       Transition(
           command_list, res.decoded,
-          res.decoded_state,
+          *res.DecodedState(),
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      res.decoded_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       BindCodecV6(
           command_list,
           res,
@@ -8208,14 +10041,14 @@ inline bool ProcessInline(
       }
       Transition(
           command_list, output,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          output_rest,
           D3D12_RESOURCE_STATE_COPY_DEST,
           0u);
-      CopyMip0(command_list, output, res.decoded);
+      CopyMip0(command_list, output, res.decoded, nullptr, output_rect.x, output_rect.y);
       Transition(
           command_list, output,
           D3D12_RESOURCE_STATE_COPY_DEST,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          output_rest,
           0u);
       if (timers_active) {
         gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
@@ -8224,7 +10057,7 @@ inline bool ProcessInline(
           command_list, res.decoded,
           D3D12_RESOURCE_STATE_COPY_SOURCE,
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      res.decoded_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       // Park the read work surface back to its UAV resting state; work0
       // stays SRV until the next frame's linearize transition reclaims it.
       Transition(
@@ -8247,14 +10080,14 @@ inline bool ProcessInline(
       }
       Transition(
           command_list, output,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          output_rest,
           D3D12_RESOURCE_STATE_COPY_DEST,
           0u);
-      CopyMip0(command_list, output, final_surface);
+      CopyMip0(command_list, output, final_surface, nullptr, output_rect.x, output_rect.y);
       Transition(
           command_list, output,
           D3D12_RESOURCE_STATE_COPY_DEST,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          output_rest,
           0u);
       if (timers_active) {
         gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
@@ -8302,16 +10135,7 @@ inline bool ProcessInline(
     for (uint32_t later = failed_pass + 1; later < kMaxNrPasses; ++later) {
       feature.slots[later].pending_reset = true;
     }
-    std::ostringstream message;
-    message << "feature 18 evaluate failed with 0x" << std::hex
-            << static_cast<uint32_t>(stack_failure)
-            << " (stack pass " << (failed_pass + 1) << '/'
-            << requested_stack << ")"
-            << "; the game DLSS output was retained (the image is unchanged)"
-            << "; NR retries on the next frame, then after 1 s, doubling up"
-               " to 30 s while it keeps failing ('Reset NR feature and clear"
-               " failure latch' in the overlay retries at once)";
-    Log(reshade::log::level::error, message.str());
+    LogNrStackFailure(stack_failure, failed_pass, requested_stack, false);
     // Do not abort the capture here: a failed evaluate (e.g. an intermediate
     // reflection denoise) should let the next evaluate in the same frame
     // re-record the pair so the last one still wins. The frame's present
@@ -8336,20 +10160,27 @@ inline bool ProcessInline(
     return true;
   }
   for (auto& slot : feature.slots) slot.fail_count = 0;
-  const uint64_t count = ++successful_evaluations;
+  ++successful_evaluations;
+  d3d12_nr_success_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+  lastgasp::MarkOnce("nr:eval-engaged");
   streamline_escalation_deficits.store(0, std::memory_order_relaxed);
   last_input_width = nr_input_width;
   last_input_height = nr_input_height;
   last_output_width = width;
   last_output_height = height;
-  if (count == 1 || count == 60 || count == 600) {
-    std::ostringstream message;
-    message << "inline feature 18 evaluation succeeded (count=" << count
-            << ", NR input " << nr_input_width << 'x' << nr_input_height
-            << " (guides " << current.input_width << 'x' << current.input_height
-            << "), output " << width << 'x' << height
-            << ", " << requested_stack << " stack pass(es) [native])";
-    Log(reshade::log::level::info, message.str());
+  dlss_render_share.store(
+      static_cast<float>(static_cast<double>(current.input_width) * current.input_height
+                         / (static_cast<double>(width) * height)),
+      std::memory_order_relaxed);
+  // The line counts per path (v8.0.2), so a hook point switched mid-session
+  // still says when its first frame was recorded.  Code Vein II's log ended
+  // on the first Present evaluate after 5040 Upscaled successes had spent
+  // the shared 1/60/600, and could not say whether that evaluate returned.
+  static std::atomic_uint64_t path_successes[2];
+  const uint64_t path_count =
+      path_successes[present != nullptr ? 1 : 0].fetch_add(1, std::memory_order_relaxed) + 1;
+  if (path_count == 1 || path_count == 60 || path_count == 600) {
+    LogNrEvaluationSuccess(path_name, path_count, res, frame, requested_stack, false);
   }
   return true;
 }
@@ -8422,10 +10253,11 @@ inline bool ProcessInlinePreSR(
     return false;
   }
   InjectedCommandScope injected_command_scope;
-  if (!IsDlssEvaluation(game_parameters)) return false;
-
   auto* color = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color);
   auto* motion = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors);
+  if (color != nullptr) CountMotionPresence(motion != nullptr);
+  if (!IsDlssEvaluation(game_parameters)) return false;
+
   auto* depth = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth);
   auto* exposure =
       GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_ExposureTexture);
@@ -8528,7 +10360,8 @@ inline bool ProcessInlinePreSR(
   // Initialize the direct runtime before the feature lookup: a device change
   // inside EnsureDirectRuntime releases every feature state, so the
   // FeatureState& bound below must not exist yet (see FindOrRegisterFeature).
-  if (!EnsureDirectRuntime(command_list)) {
+  NrDeclineReason runtime_decline = NrDeclineReason::kNrRuntimeUnavailable;
+  if (!EnsureDirectRuntime(command_list, &runtime_decline)) {
     // Named, not silent: with no nvngx_dlssnr.dll on the machine this is
     // where EVERY evaluate ends, and until v6.8.0-alpha23 it ended without
     // counting anything.  The verdict said UNAVAILABLE and was right; the
@@ -8536,8 +10369,9 @@ inline bool ProcessInlinePreSR(
     // `no_nr_runtime` lane on its first run), which is T-SILENT's own
     // definition of a leak.  Only the two evaluate-path terminals count:
     // EnsureNrFeature reaches its copy of this check inside an injection
-    // that already passed one, so counting there would double-count.
-    CountNrDecline(NrDeclineReason::kNrRuntimeUnavailable);
+    // that already passed one, so counting there would double-count.  A
+    // runtime waiting to switch device or face names its own terminal.
+    CountNrDecline(runtime_decline);
     return false;
   }
   ID3D12Device* device = nullptr;
@@ -8559,23 +10393,17 @@ inline bool ProcessInlinePreSR(
         ? feature.create_input_height
         : feature.input_height;
   }
-  if (current.motion_x == 0 && current.motion_y == 0) {
+  // Absent bases fall back, sent ones hold; MV scale as DLSS reads it (both
+  // as in ProcessInline).
+  if (!current.has_motion_base) {
     current.motion_x = feature.motion_x;
     current.motion_y = feature.motion_y;
   }
-  if (current.depth_x == 0 && current.depth_y == 0) {
+  if (!current.has_depth_base) {
     current.depth_x = feature.depth_x;
     current.depth_y = feature.depth_y;
   }
-  // Same presence-aware default as the after path: only after the final guide
-  // dims are known (the synthetic pre-SR block always sets MV scales, but a
-  // native block that reached this path without them still defaults sanely).
-  if (!current.has_motion_scale_x) {
-    current.motion_scale_x = static_cast<float>(current.input_width);
-  }
-  if (!current.has_motion_scale_y) {
-    current.motion_scale_y = static_cast<float>(current.input_height);
-  }
+  const MotionScaleSource scale_source = ResolveMotionScale(&current);
   if (!SupportsCodecFormat(
           device, CodecViewFormat(ConcreteResourceFormat(color_desc.Format)))) {
     static std::atomic<bool> logged_color_format{false};
@@ -8622,23 +10450,12 @@ inline bool ProcessInlinePreSR(
     }
   }
 
-  int32_t evaluation_flags = 0;
-  if (NVSDK_NGX_SUCCEED(game_parameters->Get(
-          NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-          &evaluation_flags))) {
-    feature.create_flags = static_cast<uint32_t>(evaluation_flags);
-  }
+  ResolveCreateFlags(handle, game_parameters, &feature, &current);
   // The codec HDR mode is derived from the COLOR surface - it is what gets
   // encoded, not the (here never-written) output copy.  Computed before the
   // adapt/recreate checks so the NR feature's create flags track it.
   const DXGI_FORMAT color_format = ConcreteResourceFormat(color_desc.Format);
-  uint8_t hdr_mode = InferHdrMode(color_format);
-  if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
-    if (hdr_mode == 0) hdr_mode = 1;
-  } else if (color_format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-    // No HDR flag: a 10-bit R10G10B10A2 color is SDR (e.g. Control), not PQ.
-    hdr_mode = 0;
-  }
+  const uint8_t hdr_mode = FrameHdrMode(color_format, feature.create_flags);
   const uint32_t requested_stack = std::clamp(stack_passes.load(), 1u, kMaxNrPasses);
   // NR working resolution (v5.1): the same controls as the after path, with
   // the NGX color surface as the reference - pre-SR has no separate output
@@ -8676,7 +10493,6 @@ inline bool ProcessInlinePreSR(
   }
   feature.input_width = nr_input_width;
   feature.input_height = nr_input_height;
-  feature.foveation = {};
   feature.output_width = nr_input_width;
   feature.output_height = nr_input_height;
   feature.motion_x = current.motion_x;
@@ -8704,9 +10520,13 @@ inline bool ProcessInlinePreSR(
   const bool codec_ok = hdr_mode != 0 ? EnsureV6CodecPipeline(device)
                                       : EnsureLegacyCodecPipeline(device);
   // The NR look stage (look_stage.hpp): this chain's look values and the
-  // surfaces they need, fixed before the workset is sized.
+  // surfaces they need, fixed before the workset is sized.  Detail
+  // stability's Auto leaves pre-SR alone: DLSS accumulates NR's output
+  // here, and filtering the edit first hurts it (foliage, 3x, 1 px/frame
+  // pan: 39.8 % of pixels boil unfiltered, 45.0 % filtered, 44.4 % with
+  // DLSS alone).
   LookChain look_chain{
-      .settings = LookSettingsSnapshot(),
+      .settings = LookSettingsSnapshot(false),
       .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (codec_ok) {
@@ -8730,8 +10550,7 @@ inline bool ProcessInlinePreSR(
       : nullptr;
   if (!workset) {
     if (!codec_ok) {
-      Log(reshade::log::level::error,
-          "NR pre-SR path failed: embedded codec pipeline creation failed");
+      LogCodecPipelineFailure("pre-SR");
     }
     // EnsureWorkset's failure sites log their own reason and descriptor.
     CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
@@ -8741,9 +10560,6 @@ inline bool ProcessInlinePreSR(
     return false;
   }
   FinalResources& res = *workset;
-  // Pre-SR keeps the uniform working grid (foveation is after-upscale only).
-  res.foveation = {};
-  res.fov_guides_valid = false;
   if (res.pre_sr_source == nullptr) {
     color->AddRef();
     res.pre_sr_source = color;
@@ -8764,12 +10580,8 @@ inline bool ProcessInlinePreSR(
   // legacy codec branches; see NRDiffuseWhiteNits.
   const float frame_diffuse_white = diffuse_white_nits.load();
   // v6 constant snapshots (HDR worksets); see ProcessInline.
-  const uint32_t v6_encoding =
-      res.units.encoding == codec::Encoding::Pq ? 2u : 1u;
-  const float v6_dark_gate =
-      res.units.absolute && res.units.unit_nits > 0.f
-          ? 1.f / res.units.unit_nits
-          : 0.005f;
+  const uint32_t v6_encoding = V6EncodingConstant(res.units);
+  const float v6_dark_gate = V6DarkGate(res.units);
   const float v6_pedestal_cap = codec::BlackPedestalCap(res.units);
   const float frame_divisor =
       res.hdr_mode != 0 ? FrameCodecDivisor(res) : 1.f;
@@ -8780,7 +10592,9 @@ inline bool ProcessInlinePreSR(
   // Exact zero-transfer bypass (handoff rule 3): an HDR frame with every
   // pass at zero strength records nothing at all - the game's evaluate runs
   // on its own color, bit-identical to no-addon.
-  transfer_strength_inert.store(!FramePedestalRemoval(res), std::memory_order_relaxed);
+  transfer_strength_inert.store(
+      res.hdr_mode == 0 ? 2u : FramePedestalRemoval(res) ? 0u : 1u,
+      std::memory_order_relaxed);
   if (res.hdr_mode != 0 && !ChainActive(res, requested_stack)) {
     // Explicit zero strength is the only v6 image-path bypass; the game's
     // own evaluate runs on its own color below.
@@ -8810,6 +10624,19 @@ inline bool ProcessInlinePreSR(
   frame.depth_x = current.depth_x;
   frame.depth_y = current.depth_y;
   frame.create_flags = feature.create_flags;
+  // The display grid of the pre-SR path is the DLSS output the game's own
+  // evaluate upscales to (OutWidth, else the create contract); without one a
+  // display-resolution vector window is unknown and the render window holds.
+  const MotionWindow motion_window = ResolveMotionWindow(
+      frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
+      frame.input_height,
+      current.declared_output_width != 0 ? current.declared_output_width
+                                         : feature.declared_output_width,
+      current.declared_output_height != 0 ? current.declared_output_height
+                                          : feature.declared_output_height,
+      motion_desc);
+  frame.motion_width = motion_window.width;
+  frame.motion_height = motion_window.height;
   frame.motion_scale_x = current.motion_scale_x;
   frame.motion_scale_y = current.motion_scale_y;
   frame.jitter_x = current.jitter_x;
@@ -8821,6 +10648,8 @@ inline bool ProcessInlinePreSR(
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
   frame.feed = feed;
+  ReportGuideContract(
+      &feature, "preSR", frame, motion_window, scale_source, motion_desc, nullptr, 0, 0);
 
   // Stacking ping-pong (see ProcessInline): pass 0 runs NR on the game's
   // render-res color; pass k>=2 re-encodes the previous decoded result.
@@ -8834,19 +10663,57 @@ inline bool ProcessInlinePreSR(
       &res.work_a_state, &res.work_b_state};
   uint32_t frame_snap = 0u;
 
-  // Per-stage GPU timestamps (NRGpuTimers): the pre-SR chain records nothing
-  // before this point (no copy-in; the bypass return above never started a
-  // segment), so this is the frame-start marker for both HDR and SDR.
-  const bool timers_active = gpu_timers_enabled.load(std::memory_order_relaxed);
-  if (timers_active) {
-    gpu_timers::Begin(command_list, device, "preSR", width, height);
-  }
+  // Per-stage GPU timestamps (NRGpuTimers, NRCostMeter): the pre-SR chain
+  // records nothing before this point (no copy-in; the bypass return above
+  // never started a segment), so this is the frame-start marker for both HDR
+  // and SDR.
+  const bool timers_active = BeginChainTimers(command_list, device, "preSR", width, height);
 
   if (res.hdr_mode != 0) {
     // v6 linearize: the game's own color (SRV by the NGX contract, same
     // rebind discipline as the SDR pass-0 reference) becomes the whole-frame
     // linear working copy work0 - the metering input, the pedestal
     // reference, and pass 0's encode source.
+    //
+    // It reads only up to the end of the render subrect: the Color subrect
+    // base plus DLSS_Render_Subrect_Dimensions (else the create Width/Height).
+    // That is the frame DLSS takes, and a title that renders into a larger
+    // allocation - dynamic resolution, a target rounded up - leaves the rest
+    // of Color black or stale.  NR's edit follows the whole frame it is
+    // given: on the e2e host (RE Engine preset, 853x480 subrect, 2 passes,
+    // Cinematic) a 64-pixel black margin moved R/G/B to 0.707/0.756/0.709 of
+    // NR off where the after path gives 0.795/0.936/0.899, and an 8-pixel
+    // one darkened the output 2.8 %.  Past the subrect v6_linearize mirrors
+    // the frame (0.798/0.902/0.896 with the 64-pixel margin).  The region,
+    // the workset and the NR contract keep the allocation's size, so a
+    // subrect that moves every frame recreates nothing; a subrect under 1/8
+    // of the region (the guide rule above) is not believed and the whole
+    // region is read, as before.  The stand-in keeps the allocation's layout
+    // and DLSS reads it at the game's base, so with a non-zero base the
+    // texels before it are still read as the game left them; only the far
+    // edge is mirrored.
+    const auto read_edge = [](uint32_t base, uint32_t declared, uint32_t region) {
+      return declared != 0 && declared * 8u >= region
+                 ? static_cast<uint32_t>(
+                       std::min<uint64_t>(uint64_t{base} + declared, region))
+                 : region;
+    };
+    const uint32_t read_width = read_edge(
+        GetUInt(game_parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X),
+        current.input_width, width);
+    const uint32_t read_height = read_edge(
+        GetUInt(game_parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y),
+        current.input_height, height);
+    if (read_width != width || read_height != height) {
+      static std::atomic<bool> logged_subrect_read{false};
+      if (!logged_subrect_read.exchange(true)) {
+        Log(reshade::log::level::info,
+            "pre-SR NR reads the render subrect " + std::to_string(read_width) + "x"
+                + std::to_string(read_height) + " (base + size) of the "
+                + std::to_string(width) + "x" + std::to_string(height)
+                + " color region; past it the frame is mirrored");
+      }
+    }
     SetSourceView(device, res, color, kDescriptorLinearizeSet);
     Transition(
         command_list,
@@ -8862,8 +10729,8 @@ inline bool ProcessInlinePreSR(
         kDescriptorWork0Uav,
         width,
         height,
-        width,
-        height,
+        read_width,
+        read_height,
         0,
         0,
         width,
@@ -8887,7 +10754,7 @@ inline bool ProcessInlinePreSR(
     res.work0_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // Derive the relative-HDR divisor from this exact linearized frame before
     // it enters the model.
-    frame_snap = PrepareFrameScale(command_list, device, res, frame);
+    frame_snap = PrepareFrameScale(command_list, device, res, &feature.norm, frame);
     if (timers_active) {
       gpu_timers::Mark(command_list, gpu_timers::kSlotLinearizeEnd);
     }
@@ -8908,6 +10775,7 @@ inline bool ProcessInlinePreSR(
   // v6 audit issue 23: see ProcessInline - a rule-3 bypass frame sets
   // `executed` via copies only and must not count as a successful NR frame.
   bool model_evaluated = false;
+  int32_t last_model_pass = -1;
   // Strengths of the last EXECUTED pass, consumed by the v6 pedestal and
   // commit dispatches after the loop.
   float final_pass_transfer = 0.f;
@@ -9093,6 +10961,10 @@ inline bool ProcessInlinePreSR(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
+      if (look_chain.settings.upsample == look::kUpsampleAreaInput
+          && (look_chain.wanted & res.look_surfaces & kLookSurfaceTransport) != 0) {
+        command_list->SetComputeRoot32BitConstants(2, 1, &kAreaEncode, 16);
+      }
     }
     if (timers_active) {
       gpu_timers::Mark(
@@ -9171,6 +11043,7 @@ inline bool ProcessInlinePreSR(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     res.nr_output_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    last_model_pass = static_cast<int32_t>(pass);
     // The look stage, as on the after path.
     const LookRoute route =
         RunLookStage(command_list, device, res, feature.slots[pass], pass, look_chain, frame);
@@ -9289,14 +11162,7 @@ inline bool ProcessInlinePreSR(
     for (uint32_t later = failed_pass + 1; later < kMaxNrPasses; ++later) {
       feature.slots[later].pending_reset = true;
     }
-    std::ostringstream message;
-    message << "pre-SR feature 18 evaluate failed with 0x" << std::hex
-            << static_cast<uint32_t>(stack_failure)
-            << " (stack pass " << (failed_pass + 1) << '/' << requested_stack
-            << ")"
-            << "; the frame runs without NR - it retries on the next frame,"
-               " then after 1 s, doubling up to 30 s while it keeps failing";
-    Log(reshade::log::level::error, message.str());
+    LogNrStackFailure(stack_failure, failed_pass, requested_stack, true);
     if (timers_active) {
       gpu_timers::End(command_list);
     }
@@ -9330,6 +11196,13 @@ inline bool ProcessInlinePreSR(
     }
     device->Release();
     return false;
+  }
+
+  if (executed + 1 == static_cast<int32_t>(requested_stack) && last_model_pass >= 0) {
+    screenshot::CaptureModelPair(
+        device, command_list, res.proxy, res.proxy_state, res.nr_output,
+        res.nr_output_state, present_generation, "preSR",
+        static_cast<uint32_t>(last_model_pass), requested_stack);
   }
 
   // The stand-in copy serves the LAST EXECUTED pass: the full stack on a
@@ -9392,9 +11265,9 @@ inline bool ProcessInlinePreSR(
     Transition(
         command_list,
         res.decoded,
-        res.decoded_state,
+        *res.DecodedState(),
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    res.decoded_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     BindCodecV6(
         command_list,
         res,
@@ -9432,7 +11305,7 @@ inline bool ProcessInlinePreSR(
              static_cast<uint32_t>(frame.feed)});
     }
     final_surface = res.decoded;
-    final_state = &res.decoded_state;
+    final_state = res.DecodedState();
   } else {
     final_surface = stack_surfaces[executed & 1];
     final_state = stack_states[executed & 1];
@@ -9512,19 +11385,15 @@ inline bool ProcessInlinePreSR(
   }
   for (auto& slot : feature.slots) slot.fail_count = 0;
   const uint64_t count = ++successful_pre_sr_evaluations;
+  d3d12_nr_success_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+  lastgasp::MarkOnce("nr:eval-engaged");
   streamline_escalation_deficits.store(0, std::memory_order_relaxed);
   last_input_width = nr_input_width;
   last_input_height = nr_input_height;
   last_output_width = width;
   last_output_height = height;
   if (count == 1 || count == 60 || count == 600) {
-    std::ostringstream message;
-    message << "pre-SR feature 18 evaluation succeeded (count=" << count
-            << ", NR input " << nr_input_width << 'x' << nr_input_height
-            << " (guides " << width << 'x' << height << "), output "
-            << width << 'x' << height << ", " << requested_stack
-            << " stack pass(es) [pre-SR])";
-    Log(reshade::log::level::info, message.str());
+    LogNrEvaluationSuccess("pre-SR", count, res, frame, requested_stack, true);
   }
   if (timers_active) {
     gpu_timers::End(command_list);
@@ -9553,6 +11422,9 @@ inline bool ProcessStreamlineInline(
       || command_list == nullptr
       || !IsSupportedInjectionCommandList(command_list)) {
     return false;
+  }
+  if (capture.color.resource != nullptr) {
+    CountMotionPresence(capture.motion.resource != nullptr);
   }
   if (capture.color.resource == nullptr
       || capture.output.resource == nullptr || capture.motion.resource == nullptr
@@ -9586,9 +11458,10 @@ inline bool ProcessStreamlineInline(
     }
     return false;
   }
-  if (!EnsureDirectRuntime(command_list) || core_allocate_parameters == nullptr
-      || core_destroy_parameters == nullptr) {
-    CountNrDecline(NrDeclineReason::kStreamlineRuntimeUnavailable);
+  NrDeclineReason runtime_decline = NrDeclineReason::kStreamlineRuntimeUnavailable;
+  if (!EnsureDirectRuntime(command_list, &runtime_decline)
+      || core_allocate_parameters == nullptr || core_destroy_parameters == nullptr) {
+    CountNrDecline(runtime_decline);
     return false;
   }
 
@@ -9685,8 +11558,29 @@ inline bool ProcessStreamlineInline(
          || output_desc.Format == DXGI_FORMAT_R11G11B10_FLOAT);
   // SR must run in perceptual/exposure space for HDR: assert IsHDR + AutoExposure
   // and pin an explicit identity exposure on the game-SR evaluate as well.
+  //
+  // MVLowRes as Streamline's own DLSS sets it for the same tags (sl.dlss and
+  // sl.dlss_d, dlssEntry.cpp / dlss_dEntry.cpp at create): on, and off when
+  // the motion tag - its extent, or the whole resource when the tag has none
+  // - is wider or taller than the colour input, i.e. display-resolution
+  // (dilated) vectors.  MV_Scale above stays mvecScale x the render width in
+  // both cases, as sl.dlss sets it: that is the block the title's mvecScale
+  // was validated against.  Until rc11 the flag was never set, so every
+  // Streamline title's render-resolution vectors were declared display-sized
+  // to the NR create and the look stage.  With the flag unset for a
+  // display-resolution tag, ResolveMotionWindow takes the display window.
+  // The output extent is a subrect by Streamline's definition, so its base
+  // is honoured.
+  const D3D12_RESOURCE_DESC motion_desc = desc_for(capture.motion);
+  const bool motion_display_res =
+      (capture.motion.extent.width != 0 ? capture.motion.extent.width : motion_desc.Width)
+          > input_width
+      || (capture.motion.extent.height != 0 ? capture.motion.extent.height
+                                            : motion_desc.Height)
+          > input_height;
   const uint32_t sr_create_flags =
-      (capture.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0)
+      (motion_display_res ? 0 : NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)
+      | (capture.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0)
       | (likely_hdr ? (NVSDK_NGX_DLSS_Feature_Flags_IsHDR
                        | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure)
                     : 0);
@@ -9694,6 +11588,8 @@ inline bool ProcessStreamlineInline(
       parameters,
       NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
       static_cast<int32_t>(sr_create_flags));
+  NVSDK_NGX_Parameter_SetI(
+      parameters, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1);
   if (likely_hdr) {
     NVSDK_NGX_Parameter_SetF(
         parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
@@ -9704,9 +11600,8 @@ inline bool ProcessStreamlineInline(
   // A stable map-node address is used solely as an opaque key; it is never
   // dereferenced as an NGX handle.  Keeping the FeatureState between calls is
   // important because the NR runtime's temporal history lives in that handle.
-  const uint64_t stream_key =
-      (static_cast<uint64_t>(streamline_feature) << 32) | capture.viewport;
-  uint8_t& synthetic_handle_storage = streamline_handle_keys[stream_key];
+  uint8_t& synthetic_handle_storage = streamline_handle_keys[
+      StreamlineStreamKey(streamline_feature, capture.viewport)];
   const auto* synthetic_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(
       &synthetic_handle_storage);
   // Recorded so OutputPassAllowed can recognize this pass as the Streamline
@@ -9718,7 +11613,19 @@ inline bool ProcessStreamlineInline(
         ? kFeatureDlssd
         : kFeatureDlss;
   }
-  const bool processed = ProcessInline(
+  // The Present hook point takes the guides here as the NGX hooks do; the
+  // tags' own states are the before-states (unknown = the guide 3.4 state).
+  const bool present_takes = PresentTakesEvaluate();
+  if (present_takes) {
+    const auto tag_state = [](uint32_t state) {
+      return state == UINT_MAX ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                               : static_cast<D3D12_RESOURCE_STATES>(state);
+    };
+    CapturePresentGuides(
+        command_list, synthetic_handle, parameters, tag_state(capture.motion.state),
+        tag_state(capture.depth.state));
+  }
+  const bool processed = !present_takes && ProcessInline(
       command_list, synthetic_handle, parameters, command_list_touched);
   core_destroy_parameters(parameters);
   if (processed) {
@@ -9762,10 +11669,106 @@ inline bool KnownHandleFeature(
   return false;
 }
 
-inline bool RegisteredDlssEvaluate(const NVSDK_NGX_Handle* handle) {
+// A DLSSG.* resource of an evaluate's block (DLSS-G, nvsdk_ngx_defs_dlssg.h),
+// set as a D3D12 resource or as a void pointer.
+inline ID3D12Resource* PreFgResource(const NVSDK_NGX_Parameter* parameters, const char* key) {
+  if (ID3D12Resource* const resource = GetD3D12Resource(parameters, key)) return resource;
+  void* pointer = nullptr;
+  return parameters != nullptr && NVSDK_NGX_SUCCEED(parameters->Get(key, &pointer))
+             ? static_cast<ID3D12Resource*>(pointer)
+             : nullptr;
+}
+
+// A DLSS-G (feature 11) evaluate.  The handle decides whenever its create was
+// seen.  Games and Streamline reuse ONE parameter block for DLSS/RR and
+// DLSS-G, so after the first DLSS-G evaluate every DLSS/RR evaluate still
+// carries DLSSG.Backbuffer.  v8.1.0-v8.5.0-rc2 classified by the block first:
+// once frame generation started, every DLSS/RR evaluate counted as frame
+// generation, inline NR stopped, and NRAutoFgFallback moved Upscaled sessions
+// to the Present path (GoWR, CONTROL, Onimusha and Where Winds Meet field
+// logs: not_dlss = the FG evaluates + 2 per game frame).  The block decides
+// only for a handle whose create slipped past the hooks, and such a handle
+// that ever evaluated without a DLSSG.* block is DLSS/RR from then on (a
+// DLSS-G evaluate always carries its back buffer).
+//
+// v8.5.0-rc7 (PLAN_SETUP_MATRIX.md F1, cell E): an unseen handle whose block
+// carries the back buffer from its first evaluate is DLSS/RR when DLSS-G's
+// own create WAS seen under another handle and the block holds DLSS's four
+// inputs.  NGX gives every instance its own handle, so the hooked DLSS-G
+// instance cannot be this one.  Onimusha (rc5, 4x MFG, FG from the first
+// frame): the SR create slipped past the hooks, every SR evaluate read as
+// frame generation, and the default Upscaled hook point ran nothing
+// (not_dlss = every evaluate).  v7.0.0-rc11 took any unknown handle for DLSS.
+// A second DLSS-G instance with a block of its own lacks Color/Output and
+// stays frame generation.  Caller holds runtime_mutex.
+//
+// Both counts are lock-free mirrors for the card and the telemetry's
+// blocks[] group: a stream the block only GUESSED to be frame generation
+// keeps the card from claiming "only Frame Generation is on"
+// (UpdateDlssUserHint), because its evaluates may be the game's DLSS.
+inline std::atomic_uint64_t block_adopted_dlss_handles{0};
+inline std::atomic_uint64_t block_guessed_fg_handles{0};
+inline bool FrameGenerationEvaluate(const NVSDK_NGX_Handle* handle,
+                                    const NVSDK_NGX_Parameter* parameters) {
   NVSDK_NGX_Feature feature = kFeatureDlss;
-  if (!KnownHandleFeature(handle, &feature) || feature == kFeatureDlss
-      || feature == kFeatureDlssd) {
+  if (KnownHandleFeature(handle, &feature)) {
+    return feature == NVSDK_NGX_Feature_FrameGeneration;
+  }
+  if (PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer) == nullptr) {
+    if (handle != nullptr && parameters != nullptr) uncreated_dlss_handles.insert(handle);
+    return false;
+  }
+  if (uncreated_dlss_handles.count(handle) != 0) return false;
+  if (handle != nullptr && IsDlssEvaluation(parameters)) {
+    const auto hooked_fg = std::find_if(
+        created_feature_ids.begin(), created_feature_ids.end(), [](const auto& entry) {
+          return entry.second == NVSDK_NGX_Feature_FrameGeneration;
+        });
+    if (hooked_fg != created_feature_ids.end()) {
+      uncreated_dlss_handles.insert(handle);
+      block_classified_fg_handles.erase(handle);
+      if (block_adopted_dlss_handles.fetch_add(1, std::memory_order_relaxed) < 4) {
+        std::ostringstream line;
+        line << "an NGX handle created before the hooks (" << handle
+             << ") evaluates with a DLSS-G back buffer in the parameter block it shares"
+                " with DLSS-G, and DLSS-G's own create was seen under handle "
+             << hooked_fg->first
+             << ": this handle is DLSS/RR, and NR runs on it (blocks[adopted_dlss=])";
+        Log(reshade::log::level::info, line.str());
+      }
+      return false;
+    }
+  }
+  if (handle != nullptr && block_classified_fg_handles.insert(handle).second
+      && block_guessed_fg_handles.fetch_add(1, std::memory_order_relaxed) < 4) {
+    std::ostringstream line;
+    line << "an NGX handle created before the hooks (" << handle
+         << ") first evaluated with a DLSS-G back buffer in its parameter block, and no"
+            " DLSS-G create was seen: its evaluates count as frame generation and NR"
+            " does not run on them (games share one block across DLSS and DLSS-G, so"
+            " for a DLSS handle hooked late this is a guess)";
+    Log(reshade::log::level::info, line.str());
+  }
+  return true;
+}
+
+// present_path.hpp: NR on DLSS-G's input before its evaluate (NRPresentPreFg).
+// Returns the game's DLSSG.HUDLess when NR's stand-in replaced it in the block,
+// which RestorePresentPreFg puts back after the real evaluate.
+inline ID3D12Resource* RunPresentPreFg(ID3D12GraphicsCommandList* command_list,
+                                       const NVSDK_NGX_Parameter* parameters);
+inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters);
+inline void ObservePresentDlssEvaluate(const NVSDK_NGX_Parameter* parameters);
+inline void RestorePresentPreFg(const NVSDK_NGX_Parameter* parameters, ID3D12Resource* hudless);
+
+// `parameters` null: a Direct3D 11 block (no DLSS-G there), by handle only.
+inline bool RegisteredDlssEvaluate(const NVSDK_NGX_Handle* handle,
+                                   const NVSDK_NGX_Parameter* parameters = nullptr) {
+  NVSDK_NGX_Feature feature = kFeatureDlss;
+  if (FrameGenerationEvaluate(handle, parameters)) {
+    feature = NVSDK_NGX_Feature_FrameGeneration;
+  } else if (!KnownHandleFeature(handle, &feature) || feature == kFeatureDlss
+             || feature == kFeatureDlssd) {
     return true;
   }
   const uint32_t id_bit = static_cast<uint32_t>(feature) < 32
@@ -9889,6 +11892,7 @@ inline std::string ArgGateTelemetry() {
 // erasers: the release hooks and Shutdown); an unsynchronized insert could
 // race a concurrent evaluate's find and corrupt the map when a game creates
 // features on a worker thread.  Caller holds runtime_mutex.
+inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle);
 inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
                                          NVSDK_NGX_Feature feature,
                                          const NVSDK_NGX_Parameter* parameters) {
@@ -9896,10 +11900,42 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
     NoteForeignNr(true, "a feature-18 (DLSSNR) create that is not this"
                         " addon's succeeded");
   }
+  // A handle still on record was released where no hook saw it - an NGX
+  // copy without detours, a game Shutdown instead of ReleaseFeature, a
+  // release while the addon was shutting down - and NGX gave its address to
+  // this create.  Overwritten, the previous stream's NR slots and look
+  // history lost their only owner and held NR runtime memory for the rest of
+  // the process, and its worksets were inherited by the new stream (LIFE-03).
+  // They are retired as a seen release retires them.
+  if (created_feature_ids.count(handle) != 0 || features.count(handle) != 0) {
+    ForgetSourceHandleLocked(handle);
+    if (++features_created_over_live <= 8) {
+      std::ostringstream text;
+      text << "NGX handle 0x" << std::hex << reinterpret_cast<uintptr_t>(handle)
+           << " was created again while its previous feature was still on"
+              " record: that release never reached the addon, so the previous"
+              " stream's NR state is retired now (ngx[... over_live=N])";
+      Log(reshade::log::level::warning, text.str());
+    }
+  }
   created_feature_ids[handle] = feature;
   if (feature != kFeatureDlss && feature != kFeatureDlssd) return;
+  // The tool recreating its feature (TIME-12 b): the deferred teardown its
+  // release armed is cancelled, and NR keeps its runtime and history.
+  if (foreign_teardown_due_ns.exchange(0, std::memory_order_acq_rel) != 0
+      && foreign_teardown_cancels.fetch_add(1, std::memory_order_relaxed) + 1
+             <= kForeignTeardownLogCap) {
+    Log(reshade::log::level::info,
+        "a DLSS feature was created again before the deferred teardown of"
+        " the foreign session's last release ran; it is cancelled and NR"
+        " keeps its runtime and history (teardown[foreign_cancels=])");
+  }
   FeatureState state = DeriveFeatureState(parameters);
   state.source_feature = feature;
+  if (const auto stale = features.find(handle); stale != features.end()) {
+    ReleaseCom(stale->second.norm.commit);
+  }
+  LogCreateContract(handle, state, "create");
   create_contracts[handle] = state;
   features[handle] = state;
 }
@@ -9919,9 +11955,13 @@ inline bool ForgetSourceHandleLocked(const NVSDK_NGX_Handle* handle) {
   const auto entry = features.find(handle);
   if (entry != features.end()) {
     ReleaseAllNrSlots(entry->second, true);
+    // The worksets retired below hold their own references to the texel.
+    ReleaseCom(entry->second.norm.commit);
     features.erase(entry);
   }
   created_feature_ids.erase(handle);
+  uncreated_dlss_handles.erase(handle);
+  block_classified_fg_handles.erase(handle);
   create_contracts.erase(handle);
   for (auto it = worksets.begin(); it != worksets.end();) {
     if (it->first.handle == handle) {
@@ -9951,6 +11991,8 @@ inline std::string GameCreateFailureNote(NVSDK_NGX_Result result) {
   return note.str();
 }
 
+inline thread_local uint32_t ngx12_call_depth = 0;
+
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
     ID3D12GraphicsCommandList* command_list,
@@ -9959,10 +12001,49 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
     NVSDK_NGX_Handle** output_handle) {
   debug::TouchNgxCreate();
   ngx_entry_create[Slot].fetch_add(1, std::memory_order_relaxed);
-  auto real = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_CreateFeature)>(
-      ngx_slot_real[Slot].create);
+  // Every pass-through takes its NGX turn (ngx_serial.hpp).
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<decltype(&NVSDK_NGX_D3D12_CreateFeature)>(ngx_slot_real[Slot].create));
   CallbackScope callback_scope;
-  if (!callback_scope) return real(command_list, feature, parameters, output_handle);
+  // A plugin copy forwarding into the core copy re-enters here on this
+  // thread; the outermost entry records the create once (NgxNesting).
+  const NgxNesting nesting(&ngx12_call_depth);
+  if (!callback_scope || !nesting.outermost) {
+    const NVSDK_NGX_Result result = real(command_list, feature, parameters, output_handle);
+    // PLAN_SETUP_MATRIX.md F3, observe-only: a create that lands while a
+    // teardown holds `shutting_down` passes through unrecorded, and its
+    // handle later evaluates as one created before the hooks (Onimusha's
+    // DLSS-SR create was never seen although every copy was detoured).
+    if (!callback_scope && nesting.outermost) {
+      const uint64_t count =
+          ngx_creates_in_teardown.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (count <= 8) {
+        std::ostringstream line;
+        line << "NGX feature create during an add-on teardown: feature="
+             << static_cast<int>(feature) << " (" << SourceFeatureName(feature)
+             << "), slot=" << Slot << ", result=" << static_cast<int>(result) << ", handle="
+             << (output_handle != nullptr ? static_cast<const void*>(*output_handle) : nullptr)
+             << "; it passes through unrecorded and its evaluates are classified as a"
+                " handle created before the hooks (blocks[creates_in_teardown=])";
+        Log(reshade::log::level::warning, line.str());
+      }
+    }
+    return result;
+  }
+  // RENODX_NR_TEST_HIDE_CREATE=<feature id>: that feature's creates pass
+  // through unrecorded, as a create that slipped past the hooks
+  // (dlss5_e2e_fg_default_late_sr: Onimusha's unseen DLSS-SR create).
+  static const int test_hidden_feature = [] {
+    char buffer[16] = {};
+    size_t length = 0;
+    return getenv_s(&length, buffer, sizeof(buffer), "RENODX_NR_TEST_HIDE_CREATE") == 0
+                   && length != 0
+               ? static_cast<int>(strtol(buffer, nullptr, 10))
+               : -1;
+  }();
+  if (static_cast<int>(feature) == test_hidden_feature) {
+    return real(command_list, feature, parameters, output_handle);
+  }
   ++intercepted_creates;
   // P4 A1: the foreign-source queue-completion install (observe-only; a
   // no-op in every D3D12 session - see the definition).  It is the create
@@ -10277,6 +12358,7 @@ inline void GuardHook(Work&& work) noexcept {
     }
     work();
   } catch (...) {
+    lastgasp::Mark("hook:exception-swallowed");
     hook_exceptions.fetch_add(1, std::memory_order_relaxed);
     if (!logged_hook_exception.exchange(true)) {
       Log(reshade::log::level::error,
@@ -11499,10 +13581,11 @@ inline bool queue_hook_installed = false;
 inline uint32_t queue_hook_attempts = 0;
 inline uint64_t queue_hook_next_attempt_present = 0;
 
-// Requires queue_completion_mutex. Creates the queue's fence on first sight.
-// A known queue without a healthy fence makes new leases incomplete: retirement
-// then retains unproven resources until teardown instead of using present age.
-inline QueueCompletion* ResolveQueueCompletionLocked(ID3D12CommandQueue* queue) {
+// Requires queue_completion_mutex held exclusive. Creates the queue's fence on
+// first sight. A known queue without a healthy fence makes new leases
+// incomplete: retirement then retains unproven resources until teardown
+// instead of using present age.
+inline void ResolveQueueCompletionLocked(ID3D12CommandQueue* queue) {
   auto [entry, inserted] = queue_completions.try_emplace(queue);
   if (inserted) {
     ID3D12Device* device = nullptr;
@@ -11520,7 +13603,6 @@ inline QueueCompletion* ResolveQueueCompletionLocked(ID3D12CommandQueue* queue) 
           "unproven resources until teardown");
     }
   }
-  return entry->second.fence != nullptr ? &entry->second : nullptr;
 }
 
 inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
@@ -11582,19 +13664,42 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // Post-forward only: the fence value must be assigned after the real
     // submission is queued, and ReShade's pre-submit execute_command_list
     // event must never grow a signal.  Concurrent submits to one queue are
-    // legal D3D12; the value assignment and Signal share the tracker lock so
-    // two threads cannot queue a lower fence value after a higher one (D3D12
-    // fences must advance monotonically).  The fence is co-owned before the
-    // lock drops: a teardown on another thread releases the tracker's
-    // reference (ReleaseQueueCompletions), and CompleteSubmission below would
-    // otherwise AddRef a released fence.
+    // legal D3D12; the value assignment and Signal share the queue's
+    // signal_mutex so two threads cannot queue a lower fence value after a
+    // higher one (D3D12 fences must advance monotonically).  Submits to
+    // different queues hold the tracker map only shared and run in parallel
+    // (gpu_lease.hpp's lock order; rc11, TIME-06).  The fence is co-owned
+    // before the locks drop: a teardown on another thread releases the
+    // tracker's reference (ReleaseQueueCompletions), and CompleteSubmission
+    // below would otherwise AddRef a released fence.
     FenceRef completion_fence;
     uint64_t completion_value = 0;
     {
-      std::lock_guard<std::mutex> lock(queue_completion_mutex);
-      QueueCompletion* tracker = ResolveQueueCompletionLocked(queue);
+      std::shared_lock<std::shared_mutex> map(queue_completion_mutex,
+                                              std::defer_lock);
+      runtime_lock::LockCounted(&map, &submit_lock_blocked,
+                                &submit_lock_wait_max_ns);
+      auto entry = queue_completions.find(queue);
+      if (entry == queue_completions.end()) {
+        map.unlock();
+        {
+          std::lock_guard<std::shared_mutex> create(queue_completion_mutex);
+          ResolveQueueCompletionLocked(queue);
+        }
+        map.lock();
+        entry = queue_completions.find(queue);
+      }
+      QueueCompletion* const tracker =
+          entry != queue_completions.end() && entry->second.fence != nullptr
+              ? &entry->second
+              : nullptr;
+      std::unique_lock<std::mutex> signal;
       if (tracker != nullptr) {
         tracker->last_submit_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+        signal = std::unique_lock<std::mutex>(tracker->signal_mutex,
+                                              std::defer_lock);
+        runtime_lock::LockCounted(&signal, &submit_lock_blocked,
+                                  &submit_lock_wait_max_ns);
       }
       if (tracker != nullptr && !tracker->faulted) {
         const uint64_t value =
@@ -11661,8 +13766,8 @@ inline void ScheduleQueueHookRetry(const char* why) {
   if (announce) {
     std::ostringstream failure;
     failure << "queue completion tracker: " << why
-            << "; retirement without a GPU completion proof stays"
-               " deferred to teardown. Attempt " << queue_hook_attempts
+            << "; retirement without a GPU completion proof waits for the"
+               " install (or teardown). Attempt " << queue_hook_attempts
             << ", retrying in " << delay << " presents"
             << (delay == kNgxRetryCeilingPresents
                     ? " and hourly after that" : "");
@@ -11677,8 +13782,9 @@ inline void ScheduleQueueHookRetry(const char* why) {
 inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   if (queue == nullptr) return false;
   if (queue_hook_installed) {
-    // A device-rebuild teardown keeps the detour and disarms tracking
-    // (Shutdown); the first install call after it re-arms it here.
+    // A device-rebuild teardown keeps the detour, disarms tracking while it
+    // releases and re-arms it on its way out (Shutdown); this is the backstop
+    // for a teardown that did not get that far.
     if (!queue_tracking_active.load(std::memory_order_relaxed)
         && !shutting_down.load(std::memory_order_acquire)) {
       queue_tracking_active.store(true, std::memory_order_release);
@@ -11827,9 +13933,18 @@ inline std::atomic_bool foreign_device_hooks_logged{false};
 inline void EnsureForeignEntryInstalls(
     ID3D12GraphicsCommandList* command_list) {
   if (command_list == nullptr) return;
+  // A D3D12 NGX evaluate in a process that presents through Vulkan and never
+  // through D3D12: a DX11 bridge add-on of another project re-issuing the
+  // game's Vulkan DLSS evaluate on its own D3D12 device (BG3, dlss5-bridge).
+  const bool vulkan_foreign = vulkan_present_seen.load(std::memory_order_relaxed)
+                              && !d3d12_present_seen.load(std::memory_order_relaxed);
   // ---- A1: queue completion proofs (the foreign-session gate) ------------
+  // v8.5.0-rc4: a Vulkan-presenting process too.  Neither a D3D12 present
+  // nor this gate installed the tracker there, so every NR resource the
+  // bridge's device retired waited for teardown without a proof (BG3
+  // v8.5.0-rc1: 1187 MiB from t=90 s, queues=0).
   if (!queue_tracking_active.load(std::memory_order_relaxed)
-      && d3d11_present_seen.load(std::memory_order_relaxed)
+      && (d3d11_present_seen.load(std::memory_order_relaxed) || vulkan_foreign)
       && !d3d12_present_seen.load(std::memory_order_relaxed)) {
     foreign_ngx_entries.fetch_add(1, std::memory_order_relaxed);
     ID3D12Device* device = nullptr;
@@ -11864,7 +13979,7 @@ inline void EnsureForeignEntryInstalls(
             Log(reshade::log::level::info,
                 "foreign D3D12 NGX source: queue completion tracker"
                 " installed from a throwaway native queue on the entry's"
-                " device (D3D11-presenting process; retired NR resources"
+                " device (D3D11- or Vulkan-presenting process; retired NR resources"
                 " gain GPU completion proofs - observe-only,"
                 " PLAN_DX11_V68.md 4.5 A1)");
           }
@@ -12135,10 +14250,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     PFN_NVSDK_NGX_ProgressCallback callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate[Slot].fetch_add(1, std::memory_order_relaxed);
-  auto real = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>(
-      ngx_slot_real[Slot].evaluate);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>(ngx_slot_real[Slot].evaluate));
   CallbackScope callback_scope;
   if (!callback_scope) {
+    ResumeTeardownFromDrain(command_list);
     const NgxRuntimeCommandScope runtime_scope;
     return real(command_list, handle, parameters, callback);
   }
@@ -12162,6 +14278,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         [&] { return real(command_list, handle, parameters, callback); });
   }
   const EvaluateChainScope chain_scope;
+  const screenshot::EvaluationScope capture_scope;
   const bool nested_in_c_wrapper = inside_game_evaluate_wrapper;
   // Counted in `seen` from here until this evaluate names its terminal.
   const EvaluateInFlightScope in_flight(!nested_in_c_wrapper);
@@ -12187,7 +14304,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   // either of the two runtime_mutex scopes below.  Holding that mutex across
   // the loader lock is the deadlock in runtime_lock.hpp, and this path is how
   // the addon used to reach it.  Free once the symbols are resolved.
-  if (!nested_in_c_wrapper && !InsideDirectCall()) PrimeNgxLoaderSymbols();
+  if (!nested_in_c_wrapper && !InsideDirectCall()) {
+    ID3D12Device* prime_device = nullptr;
+    command_list->GetDevice(IID_PPV_ARGS(&prime_device));
+    PrimeNgxLoaderSymbols(prime_device);
+    ReleaseCom(prime_device);
+  }
+  // Cover pre-FG/pre-SR admission, the game's call and after-path injection
+  // with one turn, acquired before runtime_mutex. A DirectCallScope inside
+  // ProcessInline then nests instead of waiting while holding that mutex.
+  const ngx_serial::Call ngx_turn;
   if (!logged_first_evaluate.exchange(true)) {
     Log(
         reshade::log::level::info,
@@ -12207,13 +14333,26 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   // non-recursive mutex would self-deadlock (the create/release wrappers
   // have always checked before locking).
   PreSrSwap pre_sr;
+  ID3D12Resource* prefg_hudless = nullptr;
   if (!nested_in_c_wrapper && !InsideDirectCall()) {
     RuntimeLock lock(runtime_mutex);
+    // NRPresentPreFg (present_path.hpp): a DLSS-G evaluate gets NR on its
+    // input frame here, recorded into its list before DLSS-G reads it, and
+    // a HUD-less stand-in in its block for the duration of real().
+    const bool frame_generation =
+        handle != nullptr && FrameGenerationEvaluate(handle, parameters);
+    if (frame_generation) ObservePresentFrameGeneration(parameters);
+    if (enabled.load() && frame_generation && !evaluate_chain.prefg_ran
+        && !NrYieldsToForeign() && !NrWaitsForTeardown(command_list)
+        && InstallCommandListStateHooks(command_list)) {
+      evaluate_chain.prefg_ran = true;
+      prefg_hudless = RunPresentPreFg(command_list, parameters);
+    }
     if (enabled.load()
         && handle != nullptr && parameters != nullptr
         && PreSrTakes(handle) && !NrYieldsToForeign()
         && !NrWaitsForTeardown(command_list)
-        && RegisteredDlssEvaluate(handle)
+        && RegisteredDlssEvaluate(handle, parameters)
         && InstallCommandListStateHooks(command_list)) {
       // Pre-SR injects BEFORE the real evaluate's capture window opens, so
       // nothing else restores the host state its binds clobbered (the real
@@ -12251,6 +14390,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   }();
   state_envelope.StopCapture();
   RestorePreSrColor(parameters, pre_sr);
+  RestorePresentPreFg(parameters, prefg_hudless);
   // Item 19: name every terminal.  This compound early-out used to return
   // without counting anything, so an NR-off session's evaluates (7807 in
   // the MSFS2024 field log of an otherwise healthy session) and a failed
@@ -12281,10 +14421,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   // the same field log).  Counted here only, in both insertion modes: the
   // pre-SR gate above runs first and skips its pass silently, and this is
   // the site every evaluate reaches exactly once.
-  if (!RegisteredDlssEvaluate(handle)) {
+  if (!RegisteredDlssEvaluate(handle, parameters)) {
     CountNrDecline(NrDeclineReason::kNgxNotDlssEvaluation);
     return result;
   }
+  ObservePresentDlssEvaluate(parameters);
+  ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   // Both insertion modes: the pre-SR block above skipped its pass silently.
   if (NrYieldsToForeign()) {
     CountNrDecline(NrDeclineReason::kForeignNr);
@@ -12295,6 +14437,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     return result;
   }
   if (PreSrTakes(handle)) return result;
+  // The Present hook point: this evaluate lends NR its guides and NR runs
+  // at the present (present_path.hpp).  When the present path cannot serve
+  // (starved presents, an unusable swapchain) the after path below runs.
+  if (PresentTakesEvaluate()) {
+    CapturePresentGuides(
+        command_list, handle, parameters,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return result;
+  }
   // Without a complete restore target the injected binds would be the last
   // thing the game records against - the bindless-engine device-removal
   // class.  Decline the frame instead of polluting it (the game's own image
@@ -12329,10 +14481,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     PFN_NVSDK_NGX_ProgressCallback_C callback) {
   debug::TouchNgxEval();
   ngx_entry_evaluate_c[Slot].fetch_add(1, std::memory_order_relaxed);
-  auto real = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature_C)>(
-      ngx_slot_real[Slot].evaluate_c);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<decltype(&NVSDK_NGX_D3D12_EvaluateFeature_C)>(
+          ngx_slot_real[Slot].evaluate_c));
   CallbackScope callback_scope;
   if (!callback_scope) {
+    ResumeTeardownFromDrain(command_list);
     const NgxRuntimeCommandScope runtime_scope;
     return real(command_list, handle, parameters, callback);
   }
@@ -12357,6 +14511,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         [&] { return real(command_list, handle, parameters, callback); });
   }
   const EvaluateChainScope chain_scope;
+  const screenshot::EvaluationScope capture_scope;
   const EvaluateInFlightScope in_flight(true);
   ++intercepted_evaluations;
   if (InsideDirectCall()) {
@@ -12371,18 +14526,36 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   // presents starve - see NgxLifecycleTick / HookedEvaluateFeatureSlot.
   if (!InsideDirectCall()) NgxLifecycleTick();
   // Loader work before the lock, for the same reason as the D3D12 wrapper.
-  if (!InsideDirectCall()) PrimeNgxLoaderSymbols();
+  if (!InsideDirectCall()) {
+    ID3D12Device* prime_device = nullptr;
+    command_list->GetDevice(IID_PPV_ARGS(&prime_device));
+    PrimeNgxLoaderSymbols(prime_device);
+    ReleaseCom(prime_device);
+  }
+  const ngx_serial::Call ngx_turn;
   // Outermost wrapper of the C-export path: run the pre-SR pass here, before
   // the nested C++ evaluate (which the wrapper flag below makes skip it).
   // The re-entrancy check gates the LOCK - see HookedEvaluateFeatureSlot.
   PreSrSwap pre_sr;
+  ID3D12Resource* prefg_hudless = nullptr;
   if (!InsideDirectCall()) {
     RuntimeLock lock(runtime_mutex);
+    // NRPresentPreFg: NR on DLSS-G's input before DLSS-G reads it (see the
+    // C++ wrapper).
+    const bool frame_generation =
+        handle != nullptr && FrameGenerationEvaluate(handle, parameters);
+    if (frame_generation) ObservePresentFrameGeneration(parameters);
+    if (enabled.load() && frame_generation && !evaluate_chain.prefg_ran
+        && !NrYieldsToForeign() && !NrWaitsForTeardown(command_list)
+        && InstallCommandListStateHooks(command_list)) {
+      evaluate_chain.prefg_ran = true;
+      prefg_hudless = RunPresentPreFg(command_list, parameters);
+    }
     if (enabled.load()
         && handle != nullptr && parameters != nullptr
         && PreSrTakes(handle) && !NrYieldsToForeign()
         && !NrWaitsForTeardown(command_list)
-        && RegisteredDlssEvaluate(handle)
+        && RegisteredDlssEvaluate(handle, parameters)
         && InstallCommandListStateHooks(command_list)) {
       // Seed-only restore envelope around the injection, gated on a complete
       // target - see the C++ wrapper's pre-SR block (audit issue 03).
@@ -12410,13 +14583,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   inside_game_evaluate_wrapper = false;
   state_envelope.StopCapture();
   RestorePreSrColor(parameters, pre_sr);
+  RestorePresentPreFg(parameters, prefg_hudless);
   if (InsideDirectCall() || NVSDK_NGX_FAILED(result) || !enabled.load()
       || handle == nullptr || parameters == nullptr) {
     return result;
   }
 
   RuntimeLock lock(runtime_mutex);
-  if (!RegisteredDlssEvaluate(handle)) return result;
+  if (!RegisteredDlssEvaluate(handle, parameters)) return result;
+  ObservePresentDlssEvaluate(parameters);
+  ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   if (NrYieldsToForeign()) {
     CountNrDecline(NrDeclineReason::kForeignNr);
     return result;
@@ -12426,6 +14602,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     return result;
   }
   if (PreSrTakes(handle)) return result;
+  // The Present hook point: this evaluate lends NR its guides and NR runs
+  // at the present (present_path.hpp).  When the present path cannot serve
+  // (starved presents, an unusable swapchain) the after path below runs.
+  if (PresentTakesEvaluate()) {
+    CapturePresentGuides(
+        command_list, handle, parameters,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return result;
+  }
   if (!state_envelope.Admit(
           "after-upscale, C export", NrDeclineReason::kStateShadowUnavailable,
           &logged_state_shadow_skip_c)) {
@@ -12449,12 +14635,15 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
 template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* handle) {
   ngx_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
-  auto real = reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(
-      ngx_slot_real[Slot].release);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>(ngx_slot_real[Slot].release));
   bool foreign_last_feature = false;
+  // Spans real(): a plugin copy's release forwarding into the core copy is
+  // recorded once, by the outermost entry (NgxNesting).
+  const NgxNesting nesting(&ngx12_call_depth);
   {
     CallbackScope callback_scope;
-    if (callback_scope && !InsideDirectCall()) {
+    if (callback_scope && nesting.outermost && !InsideDirectCall()) {
       RuntimeLock lock(runtime_mutex);
       // P4 A2: was this the last DLSS feature bound on the NR device?  Read
       // under the lock that just erased; the teardown itself runs after
@@ -12475,17 +14664,30 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeatureSlot(NVSDK_NGX_Handle* ha
   // runtime reloads on the next evaluate.
   // Never on the native D3D11 route: NR there belongs to the game's D3D11
   // DLSS, and a tool releasing its D3D12 feature must not tear it down.
+  //
+  // Deferred (v8, TIME-12 b): tools such as the third-party bridge and
+  // OptiScaler release and recreate their feature on every resolution or
+  // quality change (field: BG3, Endfield), and a teardown per change cost a
+  // runtime reload and NR's history.  So the release only arms the
+  // teardown; the first D3D11 present kForeignTeardownDelayNs later runs it
+  // (OnPresent), a DLSS create before then cancels it
+  // (RegisterCreatedFeatureLocked), and the game's D3D11 swapchain going
+  // away runs it at once (OnDestroySwapchain).
   if (foreign_last_feature && direct_device != nullptr
       && !Dx11NativeRoute()
       && !shutting_down.load(std::memory_order_acquire)
       && d3d11_present_seen.load(std::memory_order_relaxed)
       && !d3d12_present_seen.load(std::memory_order_relaxed)) {
-    Log(reshade::log::level::info,
-        "the last DLSS feature on the NR device was released in a foreign"
-        " (D3D11-presenting) session; releasing NR state for re-arm");
-    Shutdown();
-    RuntimeLock lock(runtime_mutex);
-    screenshot::AbortPending();
+    foreign_teardown_due_ns.store(SteadyNowNs() + kForeignTeardownDelayNs,
+                                  std::memory_order_release);
+    if (foreign_teardown_arms.fetch_add(1, std::memory_order_relaxed) + 1
+        <= kForeignTeardownLogCap) {
+      Log(reshade::log::level::info,
+          "the last DLSS feature on the NR device was released in a foreign"
+          " (D3D11-presenting) session; NR state is released at the first"
+          " present 2 s from now unless the tool creates a DLSS feature"
+          " again (a resolution or quality change)");
+    }
   }
   return release_result;
 }
@@ -12518,21 +14720,194 @@ inline NgxReleaseFn const kNgxReleaseWrappers[kMaxNgxSlots] = {
     HookedReleaseFeatureSlot<6>, HookedReleaseFeatureSlot<7>,
 };
 
-inline std::vector<renodx::utils::vtable::HookItem> MakeNgxHookItems(int slot) {
-  return {
+// Tallies a detour_guard removal that left another hooker's patch in place.
+inline void NoteDetourRemoval(detour_guard::Removal removal) {
+  if (removal == detour_guard::Removal::kNeutralized
+      || removal == detour_guard::Removal::kStranded) {
+    hook_surface.foreign.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (removal == detour_guard::Removal::kStranded) {
+    hook_surface.stranded.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+// What a slot holds besides its real pointers: the detour_guard records of
+// its four detours (NgxModuleReal order) and the identity of the image they
+// patched.  An HMODULE is only a base address - a module unloaded and loaded
+// again, at that base or another, answers to a handle the slot table already
+// knows or to none - so a slot is checked against the image, not the handle.
+struct NgxSlotGuard {
+  detour_guard::Record records[4];
+  uint64_t image = 0;
+};
+using NgxSlotHooks = std::array<detour_guard::Hook, 4>;
+
+inline NgxSlotGuard ngx_slot_guard[kMaxNgxSlots];
+// Copies refused because every slot was taken, each named once.
+inline std::unordered_set<HMODULE> ngx_refused_modules;
+
+inline NgxSlotHooks MakeNgxHookItems(int slot) {
+  return {{
       {"NVSDK_NGX_D3D12_CreateFeature",
        reinterpret_cast<void**>(&ngx_slot_real[slot].create),
-       reinterpret_cast<void*>(kNgxCreateWrappers[slot])},
+       reinterpret_cast<void*>(kNgxCreateWrappers[slot]),
+       &ngx_slot_guard[slot].records[0]},
       {"NVSDK_NGX_D3D12_EvaluateFeature",
        reinterpret_cast<void**>(&ngx_slot_real[slot].evaluate),
-       reinterpret_cast<void*>(kNgxEvaluateWrappers[slot])},
+       reinterpret_cast<void*>(kNgxEvaluateWrappers[slot]),
+       &ngx_slot_guard[slot].records[1]},
       {"NVSDK_NGX_D3D12_EvaluateFeature_C",
        reinterpret_cast<void**>(&ngx_slot_real[slot].evaluate_c),
-       reinterpret_cast<void*>(kNgxEvalCWrappers[slot])},
+       reinterpret_cast<void*>(kNgxEvalCWrappers[slot]),
+       &ngx_slot_guard[slot].records[2]},
       {"NVSDK_NGX_D3D12_ReleaseFeature",
        reinterpret_cast<void**>(&ngx_slot_real[slot].release),
-       reinterpret_cast<void*>(kNgxReleaseWrappers[slot])},
-  };
+       reinterpret_cast<void*>(kNgxReleaseWrappers[slot]),
+       &ngx_slot_guard[slot].records[3]},
+  }};
+}
+
+// One NGX API family's slot table - D3D12 here, D3D11 in d3d11_bridge.hpp -
+// so the slot logic below exists once for both.  Every function taking one
+// is called with runtime_mutex held.
+struct NgxSlotFamily {
+  const char* api;  // "D3D12" / "D3D11", for the log
+  bool* used;
+  HMODULE* module;
+  std::atomic_bool* noncore;
+  NgxSlotGuard* guard;
+  std::unordered_set<HMODULE>* refused;
+  NgxSlotHooks (*hooks)(int slot);
+};
+inline const NgxSlotFamily kNgx12Slots = {
+    "D3D12",          ngx_slot_used,        ngx_slot_module, ngx_slot_noncore,
+    ngx_slot_guard,   &ngx_refused_modules, MakeNgxHookItems};
+
+// Resolves and attaches one slot's exports, returning how many are live.  A
+// resolved export Detours cannot attach (a prologue it cannot relocate is a
+// per-function property, so Create can fail while Release takes) leaves the
+// others live and is named: NR still runs through them.  Until rc11 the
+// batch was aborted, the rest committed, and the module reported hooked with
+// the failed export's real pointer holding its plain address.
+inline size_t AttachNgxSlot(const NgxSlotFamily& family, int slot,
+                            HMODULE module, const std::wstring& module_path) {
+  const NgxSlotHooks hooks = family.hooks(slot);
+  bool resolved[4] = {};
+  for (size_t i = 0; i < hooks.size(); ++i) {
+    *hooks[i].real = reinterpret_cast<void*>(GetProcAddress(module, hooks[i].name));
+    resolved[i] = *hooks[i].real != nullptr;
+    // Normal for partial modules (the driver's core has no _C evaluate); the
+    // line vtable::Hook printed before rc11, which the harness cross-checks.
+    if (!resolved[i]) {
+      Log(reshade::log::level::debug,
+          std::string("NGX ") + family.api + " module copy [" + std::to_string(slot)
+              + "]: Export not present: " + hooks[i].name);
+    }
+  }
+  size_t failed = 0;
+  const size_t attached = detour_guard::AttachAll(hooks, &failed);
+  if (attached == 0) return 0;
+  family.guard[slot].image = detour_guard::ImageIdentity(module);
+  if (failed != 0) {
+    hook_surface.partial.fetch_add(1, std::memory_order_relaxed);
+    std::string names;
+    for (size_t i = 0; i < hooks.size(); ++i) {
+      if (!resolved[i] || *hooks[i].real != nullptr) continue;
+      names += (names.empty() ? "" : ", ") + std::string(hooks[i].name);
+    }
+    Log(reshade::log::level::warning,
+        std::string("NGX ") + family.api + " module copy [" + std::to_string(slot)
+            + "] " + NarrowPath(module_path.c_str())
+            + " is only partly detoured: Detours could not attach " + names
+            + "; calls through it pass through without NR");
+  }
+  return attached;
+}
+
+// Frees one slot.  Its detours come off through detour_guard, which never
+// overwrites another hooker's patch; and when the image at the slot's base is
+// not the one they patched (unloaded, or another module mapped there since)
+// nothing is read or written there at all.
+inline void ReleaseNgxSlot(const NgxSlotFamily& family, int slot) {
+  const bool same_image = detour_guard::ImageIdentity(family.module[slot])
+                          == family.guard[slot].image;
+  for (const detour_guard::Hook& hook : family.hooks(slot)) {
+    if (same_image) {
+      NoteDetourRemoval(detour_guard::Detach(hook));
+    } else {
+      detour_guard::Forget(hook);
+    }
+  }
+  family.guard[slot].image = 0;
+  family.used[slot] = false;
+  family.module[slot] = nullptr;
+  family.noncore[slot].store(false, std::memory_order_relaxed);
+}
+
+// Releases every slot whose detours can no longer be reached, so the image
+// mapped now is hooked again on this pass.  Reachable means: the image is
+// the one they patched, and some target still starts with our jump or with
+// another hooker's jump stacked over it.  A same-base reload maps pristine
+// bytes back, an unload leaves nothing readable, and a hooker beneath us
+// that detached wrote the original code over ours.  Until rc11 a same-base
+// reload stayed unhooked for the session (its handle was "already hooked")
+// and one at a new base took a slot of the eight for good.  A few dozen
+// five-byte reads per call.
+inline void SweepNgxSlots(const NgxSlotFamily& family) {
+  for (int s = 0; s < kMaxNgxSlots; ++s) {
+    if (!family.used[s]) continue;
+    bool reachable = detour_guard::ImageIdentity(family.module[s])
+                     == family.guard[s].image;
+    if (reachable) {
+      reachable = false;
+      for (const detour_guard::Record& record : family.guard[s].records) {
+        if (record.target == nullptr) continue;
+        const detour_guard::Head head = detour_guard::Classify(record);
+        if (head == detour_guard::Head::kOurs
+            || head == detour_guard::Head::kForeign) {
+          reachable = true;
+          break;
+        }
+      }
+    }
+    if (reachable) continue;
+    hook_surface.stale.fetch_add(1, std::memory_order_relaxed);
+    Log(reshade::log::level::warning,
+        std::string("NGX ") + family.api + " module copy [" + std::to_string(s)
+            + "] is no longer the code its detours were written into (the"
+              " module was unloaded, reloaded or restored under them); the"
+              " slot is released and the copy loaded now is detoured again");
+    ReleaseNgxSlot(family, s);
+    family.refused->clear();
+  }
+}
+
+// False when `module` already holds a slot; otherwise the first free slot
+// in `*slot`, or -1 when every slot is taken.  Checked before the free-slot
+// search, so a full table never reports the copies it already holds.
+inline bool FindNgxSlot(const NgxSlotFamily& family, HMODULE module, int* slot) {
+  *slot = -1;
+  for (int s = 0; s < kMaxNgxSlots; ++s) {
+    if (family.used[s]) {
+      if (family.module[s] == module) return false;
+    } else if (*slot < 0) {
+      *slot = s;
+    }
+  }
+  return true;
+}
+
+// A copy refused for want of a slot: named once and counted.  Until rc11 the
+// D3D12 table wrote an ERROR line for it on every present and the D3D11 one
+// said nothing at all.
+inline void NoteNgxSlotsFull(const NgxSlotFamily& family, HMODULE module,
+                             const std::wstring& module_path) {
+  if (!family.refused->insert(module).second) return;
+  hook_surface.full.fetch_add(1, std::memory_order_relaxed);
+  Log(reshade::log::level::warning,
+      "all " + std::to_string(kMaxNgxSlots) + " NGX " + family.api
+          + " detour slots are in use; " + NarrowPath(module_path.c_str())
+          + " is not detoured and its evaluates pass through without NR");
 }
 
 // The NGX core is identified by the module's own file name, not the whole
@@ -12669,7 +15044,7 @@ inline bool TryHookNgxModule(
     bool primary,
     const std::wstring& module_path) {
   if (module == nullptr || slot < 0 || slot >= kMaxNgxSlots
-      || ngx_hooked_modules.count(module) || ngx_slot_used[slot]) {
+      || ngx_slot_used[slot]) {
     return false;
   }
   // A module that failed before is retried, but not on every scan.
@@ -12678,19 +15053,17 @@ inline bool TryHookNgxModule(
   if (retrying && present_generation < backing_off->second.next_attempt_present) {
     return false;
   }
-  auto items = MakeNgxHookItems(slot);
   // A latched write-off cannot be told apart from "it worked" by any test
   // that never sees a failure, so the harness can make the next N attempts
   // fail without touching the module: RENODX_NR_TEST_FAIL_NGX_HOOK=<n>.
   const bool forced_failure = TestNgxHookFailureBudget() != 0
                               && ConsumeTestNgxHookFailure();
-  if (forced_failure || !renodx::utils::vtable::Hook(module, items)) {
+  if (forced_failure
+      || AttachNgxSlot(kNgx12Slots, slot, module, module_path) == 0) {
     // A silent false here left the module unhooked with no trace: the game
     // runs without NR while the log looks healthy.  Name the module so a
-    // debug report pinpoints the failed interception.  The plain export
-    // addresses Detours leaves behind are cleared so the slot stays
-    // re-hookable (vtable::Hook requires unset real pointers).
-    ngx_slot_real[slot] = {};
+    // debug report pinpoints the failed interception.  AttachNgxSlot leaves
+    // every real pointer of the slot unset, so it stays re-hookable.
     NgxHookRetry& retry = ngx_failed_modules[module];
     bool announce = false;
     const uint64_t delay = NoteHookInstallFailure(
@@ -12727,7 +15100,6 @@ inline bool TryHookNgxModule(
     ngx_slot_noncore[slot].store(!IsCoreNgxModulePath(lower),
                                  std::memory_order_relaxed);
   }
-  ngx_hooked_modules.insert(module);
   Log(
       reshade::log::level::info,
       "detoured NGX module copy [" + std::to_string(slot) + "] "
@@ -12780,6 +15152,9 @@ inline bool ProcessModuleSetChanged() {
 
 // Path B: the D3D11 NGX detours and the Direct3D 11 bridge.
 #include "d3d11_bridge.hpp"
+#include "present_path.hpp"
+// The NGX Vulkan detours (second inclusion: the body, v8.1).
+#include "vulkan_path.hpp"
 
 inline void InstallHooks() {
   ArmForeignDetourTransaction();
@@ -12796,15 +15171,16 @@ inline void InstallHooks() {
     return;
   }
   // Robust NGX detouring.  We no longer rely on a hard-coded name list alone:
-  // we first try the well-known copies, then scan every loaded module matching
-  // an allowlist - the NGX core (_nvngx.dll / nvngx.dll) plus DLSS/DLSSD
-  // plugins (nvngx_dlss*) - excluding the signed NR runtime nvngx_dlssnr.dll
-  // and every frame-generation plugin (nvngx_dlssg*), which NR never processes
-  // and which must stay undetoured for the game's DLSSG path.
-  // This catches game-local plugin copies and any renamed or driver-variant
-  // module (e.g. _nvngx_dlss.dll) automatically.
-  // Unrelated NGX plugins stay undetoured: DeepDVC and friends sit on the
-  // frame-generation path, and a detour there buys NR nothing.
+  // we first try the well-known copies, then scan every loaded module whose
+  // name contains "nvngx" - a DENYLIST scope, not an allowlist: every such
+  // module is a candidate EXCEPT the signed NR runtime (nvngx_dlssnr*), every
+  // frame-generation plugin (nvngx_dlssg*), which NR never processes and
+  // which must stay undetoured for the game's DLSSG path, and DeepDVC, which
+  // sits on that path too.  This catches game-local plugin copies and any
+  // renamed or driver-variant module (e.g. _nvngx_dlss.dll) automatically,
+  // and also detours NGX plugins NVIDIA ships later under names this list
+  // cannot know (nvngx_latewarp.dll in KCD2): their calls pass through, and
+  // such a detour is logged at WARN and counted (see the scan below).
   // Each detoured module gets a private slot so it always calls its own
   // original, and a plugin forwarder terminates at the true core instead of
   // looping back into the hook.  Older DLSS 2.x titles (e.g. Control) implement
@@ -12965,6 +15341,13 @@ inline void InstallHooks() {
   module_scan_presents.fetch_add(1, std::memory_order_relaxed);
   if (do_full_scan) module_scans.fetch_add(1, std::memory_order_relaxed);
   if (do_full_scan) {
+    // NRCrashDump's dbghelp, loaded here: outside DllMain (the full scan's
+    // own condition) and before any crash needs it.
+    if (lastgasp::dumps_on.load(std::memory_order_relaxed) && lastgasp::PrepareDumps()) {
+      Log(reshade::log::level::info,
+          "crash dumps on (NRCrashDump=1): a crash writes RenoDX-DLSS5-crash-<pid>-<n>.dmp"
+          " beside RenoDX-DLSS5-crash.log");
+    }
     NoteLoaderCall("InstallHooks/CreateToolhelp32Snapshot",
                    LoaderCallSafety::kUnsafeUnderLoaderLock);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
@@ -12980,17 +15363,28 @@ inline void InstallHooks() {
             && w.find(L".addon") != std::wstring::npos) {
           foreign_dx11_tool_seen.store(true, std::memory_order_relaxed);
         }
+        // The Present white's one module signal (present_mod_white): a
+        // RenoDX add-on other than this one.
+        if (w.rfind(L"renodx-", 0) == 0 && w.find(L".addon") != std::wstring::npos
+            && me.hModule != addon_module) {
+          renodx_mod_loaded.store(true, std::memory_order_relaxed);
+        }
         if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
         if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
         if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
         if (w.find(L"deepdvc") != std::wstring::npos) continue;  // frame-generation pipeline plugin
-        // Compatibility-first allowlist (executive decision): any OTHER
-        // nvngx* module is a hook candidate - driver variants, renamed or
-        // versioned plugin copies the exact-name list cannot know.  A module
-        // that implements only some of the four exports still gets those
-        // intercepted (vtable::Hook attaches what resolves); the absolute
-        // exclusions above are the plugins whose detour would break their
-        // pipeline or re-enter our own runtime.
+        // A DENYLIST, by executive decision (compatibility first): any
+        // OTHER nvngx* module is a hook candidate - driver variants, renamed
+        // or versioned plugin copies the exact-name list cannot know, and
+        // also NGX plugins NVIDIA ships later under new names
+        // (nvngx_latewarp.dll is detoured in KCD2 today and passes its calls
+        // through).  A module that implements only some of the four exports
+        // still gets those intercepted (AttachNgxSlot attaches what
+        // resolves); the absolute exclusions above are the plugins whose
+        // detour would break their pipeline or re-enter our own runtime.  A
+        // name outside kNgxModuleNames is announced at WARN and counted
+        // (hooks[unknown=]) when it is detoured, so a new plugin is visible
+        // in the first log that has it.
         push_candidate(me.hModule, true, me.szModule);
       }
       CloseHandle(snap);
@@ -13001,32 +15395,47 @@ inline void InstallHooks() {
   DecideDx11Route();
   if (candidates.empty()) return;
 
-  // Phase 2 - hook the candidates under runtime_mutex.  Already-hooked
-  // modules are rejected by TryHookNgxModule's own dedup check.
+  // Phase 2 - hook the candidates under runtime_mutex.  Slots whose detours
+  // went stale are released first, so a copy reloaded since is a candidate
+  // like any other; copies that already hold a slot are skipped before the
+  // free-slot search.
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) return;
   if (shutting_down.load(std::memory_order_acquire)) return;
+  SweepNgxSlots(kNgx12Slots);
+  if (std::find(std::begin(ngx_slot_module), std::end(ngx_slot_module),
+                hooked_ngx_module)
+      == std::end(ngx_slot_module)) {
+    hooked_ngx_module = nullptr;
+  }
   bool primary_set = (hooked_ngx_module != nullptr);
   bool hooked_any = false;
   for (const auto& candidate : candidates) {
     int slot = -1;
-    for (int s = 0; s < kMaxNgxSlots; ++s) {
-      if (!ngx_slot_used[s]) { slot = s; break; }
-    }
+    if (!FindNgxSlot(kNgx12Slots, candidate.module, &slot)) continue;
     if (slot < 0) {
-      Log(
-          reshade::log::level::error,
-          "all NGX detour slots in use; cannot hook "
-              + NarrowPath(candidate.display.c_str()));
-      break;
+      NoteNgxSlotsFull(kNgx12Slots, candidate.module, candidate.log_path);
+      continue;
     }
     const bool primary = candidate.is_core && !primary_set;
     if (TryHookNgxModule(candidate.module, slot, primary, candidate.log_path)) {
       hooked_any = true;
       if (primary) primary_set = true;
-      if (candidate.by_scan) {
+      if (!candidate.by_scan) continue;
+      if (std::any_of(std::begin(kNgxModuleNames), std::end(kNgxModuleNames),
+                      [&](const wchar_t* name) {
+                        return _wcsicmp(name, candidate.display.c_str()) == 0;
+                      })) {
         Log(reshade::log::level::info,
             "hooked NGX module by scan: " + NarrowPath(candidate.display.c_str()));
+      } else {
+        hook_surface.unknown.fetch_add(1, std::memory_order_relaxed);
+        Log(reshade::log::level::warning,
+            "hooked NGX module by scan: " + NarrowPath(candidate.display.c_str())
+                + " is not a known NGX core or DLSS plugin name; every nvngx*"
+                  " module except the NR runtime, frame generation and DeepDVC"
+                  " is detoured, and its calls pass through unless they are a"
+                  " DLSS evaluate");
       }
     }
   }
@@ -13055,8 +15464,12 @@ inline void InstallHooks() {
                          " hooks serve a third-party tool's D3D12 evaluates;"
                          " the game's own D3D11 DLSS is not detoured)")));
   }
+  // Vulkan (v8.1): the same copies' NGX Vulkan exports, in a process with a
+  // Vulkan device only - a D3D12 game's Vulkan exports stay untouched.
+  if (vulkan_device_seen.load(std::memory_order_relaxed)) vk::HookModules(candidates);
   // Path B: the game's own D3D11 DLSS, on the native route only.
   if (Dx11NativeRoute()) {
+    SweepNgxSlots(kNgx11Slots);
     bool hooked11 = false;
     for (const auto& candidate : candidates) {
       if (TryHookNgx11Module(candidate.module, candidate.log_path)) hooked11 = true;
@@ -13075,15 +15488,6 @@ inline void InstallHooks() {
                     || ngx11_any_hooked.load(std::memory_order_relaxed);
 }
 
-// Endfield: the vendor may call SL tagging while NR create owns the plain
-// runtime mutex. Internal callbacks only forward; they must never acquire it.
-inline std::atomic_uint64_t streamline_internal_callbacks{0};
-inline bool StreamlineInternalCallback() {
-  if (!InsideDirectCall() && !runtime_lock::State::HeldByThisThread()) return false;
-  streamline_internal_callbacks.fetch_add(1, std::memory_order_relaxed);
-  return true;
-}
-
 inline sl::Result HookedStreamlineEvaluate(
     sl::Feature feature,
     const sl::FrameToken& frame,
@@ -13091,22 +15495,31 @@ inline sl::Result HookedStreamlineEvaluate(
     uint32_t num_inputs,
     sl::CommandBuffer* command_buffer) {
   CallbackScope callback_scope;
-  // ENV-02: SL owns the proxy/native choice. Forward its original buffer;
-  // unwrapping before the real call breaks another interposer's contract.
-  if (!callback_scope || StreamlineInternalCallback()
-      || real_streamline_evaluate == nullptr) {
+  // The command buffer goes on exactly as the caller passed it, and the
+  // direct fallback below records into it in that same world, as the NGX
+  // hooks do with theirs (README, "ReShade's proxies").  Until rc11 both got
+  // it unwrapped from ReShade's proxy.  Streamline's NGX lives on the device
+  // the title gave it - under ReShade, ReShade's proxy - so its descriptor
+  // heaps are proxy heaps, and DLSS binding them on the unwrapped list
+  // faulted inside SetDescriptorHeaps at the first evaluate, with NR on or
+  // off (measured on the streamline_stack lane: every run of rc10 and of
+  // the first rc11 build).  The forward must happen even while shutdown is
+  // draining.
+  if (!callback_scope || real_streamline_evaluate == nullptr) {
     return real_streamline_evaluate != nullptr
-        ? real_streamline_evaluate(
+        ? ngx_serial::Serialized(real_streamline_evaluate)(
               feature, frame, inputs, num_inputs, command_buffer)
         : sl::Result::eErrorInvalidParameter;
   }
   const EvaluateChainScope chain_scope;
+  const screenshot::EvaluationScope capture_scope;
   ++intercepted_streamline_evaluations;
   if (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR) {
     ++intercepted_streamline_dlss_evaluations;
   }
   const uint64_t nr_before = successful_evaluations.load();
-  const sl::Result result = real_streamline_evaluate(
+  // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
+  const sl::Result result = ngx_serial::Serialized(real_streamline_evaluate)(
       feature, frame, inputs, num_inputs, command_buffer);
   if (result != sl::Result::eOk
       || (feature != sl::kFeatureDLSS && feature != sl::kFeatureDLSS_RR)
@@ -13121,7 +15534,12 @@ inline sl::Result HookedStreamlineEvaluate(
     return result;
   }
 
-  if (command_buffer == nullptr) return result;
+  // In a Vulkan process the command buffer is a VkCommandBuffer, whose first
+  // word is the loader's dispatch table: QueryInterface through it calls
+  // that table's first function with COM arguments (v8.1).
+  if (command_buffer == nullptr || vulkan_device_seen.load(std::memory_order_relaxed)) {
+    return result;
+  }
   auto* unknown = reinterpret_cast<IUnknown*>(command_buffer);
   ID3D12GraphicsCommandList* command_list = nullptr;
   if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(&command_list)))
@@ -13129,7 +15547,13 @@ inline sl::Result HookedStreamlineEvaluate(
     return result;
   }
   // Loader work before the lock, as on the NGX evaluate paths.
-  PrimeNgxLoaderSymbols();
+  ID3D12Device* prime_device = nullptr;
+  command_list->GetDevice(IID_PPV_ARGS(&prime_device));
+  PrimeNgxLoaderSymbols(prime_device);
+  ReleaseCom(prime_device);
+  // The original Streamline call above already took its own turn. Its
+  // fallback needs a new one after loader work and before runtime_mutex.
+  const ngx_serial::Call ngx_turn;
   RuntimeLock lock(runtime_mutex);
   if (NrWaitsForTeardown(command_list)) {
     CountNrDecline(NrDeclineReason::kTeardownPending);
@@ -13169,7 +15593,7 @@ inline sl::Result HookedStreamlineSetTag(
     uint32_t num_tags,
     sl::CommandBuffer* command_buffer) {
   CallbackScope callback_scope;
-  if (!callback_scope || StreamlineInternalCallback()) {
+  if (!callback_scope) {
     return real_streamline_set_tag(viewport, tags, num_tags, command_buffer);
   }
   ++intercepted_streamline_tag_calls;
@@ -13178,7 +15602,7 @@ inline sl::Result HookedStreamlineSetTag(
   {
     RuntimeLock lock(runtime_mutex);
     CaptureStreamlineTagSet(
-        static_cast<uint32_t>(viewport), tags, num_tags, present_generation);
+        static_cast<uint32_t>(viewport), tags, num_tags, std::nullopt);
   }
   return real_streamline_set_tag(viewport, tags, num_tags, command_buffer);
 }
@@ -13190,7 +15614,7 @@ inline sl::Result HookedStreamlineSetTagForFrame(
     uint32_t num_tags,
     sl::CommandBuffer* command_buffer) {
   CallbackScope callback_scope;
-  if (!callback_scope || StreamlineInternalCallback()) {
+  if (!callback_scope) {
     return real_streamline_set_tag_for_frame(
         frame, viewport, tags, num_tags, command_buffer);
   }
@@ -13207,76 +15631,240 @@ inline sl::Result HookedStreamlineSetTagForFrame(
       frame, viewport, tags, num_tags, command_buffer);
 }
 
-inline const std::vector<renodx::utils::vtable::HookItem> kStreamlineHooks = {
-    {"slEvaluateFeature",
-     reinterpret_cast<void**>(&real_streamline_evaluate),
-     reinterpret_cast<void*>(&HookedStreamlineEvaluate)},
-    {"slSetTag",
-     reinterpret_cast<void**>(&real_streamline_set_tag),
-     reinterpret_cast<void*>(&HookedStreamlineSetTag)},
+// slFreeResources, one detour per feature plugin.  A title frees a
+// viewport's feature on a resize or a toggle, and NR then releases the stream
+// it keeps for that (feature, viewport) pair - its NR feature, temporal
+// history and scratch - through the same retirement as a game's NGX release.
+// Until rc11 nothing did: every stream ever evaluated held its NR feature
+// until the next teardown, and a viewport id the title used again inherited
+// the previous stream's history.
+template <int Plugin>
+inline sl::Result HookedStreamlineFreeResources(
+    sl::Feature feature, const sl::ViewportHandle& viewport) {
+  {
+    CallbackScope callback_scope;
+    if (callback_scope) {
+      GuardHook([&] {
+        RuntimeLock lock(runtime_mutex);
+        const auto key = streamline_handle_keys.find(
+            StreamlineStreamKey(feature, static_cast<uint32_t>(viewport)));
+        if (key == streamline_handle_keys.end()) return;
+        ForgetSourceHandleLocked(
+            reinterpret_cast<const NVSDK_NGX_Handle*>(&key->second));
+        synthetic_handles.erase(&key->second);
+        streamline_handle_keys.erase(key);
+        hook_surface.sl_free.fetch_add(1, std::memory_order_relaxed);
+      });
+    }
+  }
+  return ngx_serial::Serialized(real_streamline_free[Plugin])(feature, viewport);
+}
+
+// Where the detours go, and why never on sl.interposer.dll.
+//
+// Streamline 2's API is implemented by its plugins, and a plugin's ONLY
+// export is slGetPluginFunction ("the only exported function - gateway to
+// all functionality", Streamline source, sl.common/commonEntry.cpp).
+// sl.interposer's slEvaluateFeature, slSetTag and slSetTagForFrame validate
+// their arguments and call the pointers the plugin manager took from that
+// gateway (pluginManager.cpp, mapPluginCallbacks); an evaluate for a feature
+// whose plugin has no override - DLSS and DLSS-RR included - goes to
+// sl.common's (sl.cpp, slEvaluateFeature).  So the detours go on the
+// functions the gateways return: the implementation every caller reaches,
+// the interposer included.  sl.interposer's exports are never detoured: that
+// forwarder is the layer other injected mods patch, and Monster Hunter Wilds
+// (RE Engine) hard-crashes at launch when anything detours it.
+//
+// Until rc11 the install asked GetProcAddress(sl.common.dll) for the three
+// API names, which a plugin never exports, so it failed every time and fell
+// through to sl.interposer.dll - in every Streamline title (field logs:
+// Borderlands 4, Arknights Endfield).  Its log line also named the module
+// by the candidate-list index while the found-module list was compacted.
+//
+// The detour signatures are Streamline 2's (FrameToken), so the install
+// also requires proof of Streamline 2: sl.interposer exporting
+// slGetNewFrameToken (2.0 and later) - read, never patched - or sl.common
+// offering slSetTagForFrame (2.x only).
+inline const detour_guard::Hook kStreamlineHooks[] = {
+    {"slEvaluateFeature", reinterpret_cast<void**>(&real_streamline_evaluate),
+     reinterpret_cast<void*>(&HookedStreamlineEvaluate), &streamline_records[0]},
+    {"slSetTag", reinterpret_cast<void**>(&real_streamline_set_tag),
+     reinterpret_cast<void*>(&HookedStreamlineSetTag), &streamline_records[1]},
     {"slSetTagForFrame",
      reinterpret_cast<void**>(&real_streamline_set_tag_for_frame),
-     reinterpret_cast<void*>(&HookedStreamlineSetTagForFrame)},
+     reinterpret_cast<void*>(&HookedStreamlineSetTagForFrame),
+     &streamline_records[2]},
+    {"slFreeResources", reinterpret_cast<void**>(&real_streamline_free[0]),
+     reinterpret_cast<void*>(&HookedStreamlineFreeResources<0>),
+     &streamline_records[3]},
+    {"slFreeResources", reinterpret_cast<void**>(&real_streamline_free[1]),
+     reinterpret_cast<void*>(&HookedStreamlineFreeResources<1>),
+     &streamline_records[4]},
 };
+// The plugin that implements each kStreamlineHooks entry.
+inline constexpr const wchar_t* kStreamlineHookPlugins[] = {
+    L"sl.common.dll", L"sl.common.dll", L"sl.common.dll",
+    L"sl.dlss.dll",   L"sl.dlss_d.dll",
+};
+inline NgxHookRetry streamline_retry;
+// The sl.common image already judged unhookable (no gateway, not Streamline
+// 2, or no evaluate in it), so the verdict is logged and counted once.
+inline uint64_t streamline_unhookable_image = 0;
 
 inline void InstallStreamlineHooks() {
+  // A Vulkan process: the Streamline layer's tags are Vulkan handles, which
+  // the fallback cannot read; NR on Vulkan reaches Streamline's DLSS through
+  // the NGX Vulkan exports (vulkan_path.hpp).  Hooks installed before the
+  // Vulkan device appeared pass through (ToStreamlineResourceRef).
   if (!hooks_enabled.load(std::memory_order_acquire)
       || !streamline_hooks_enabled.load(std::memory_order_acquire)
-      || Dx11SourceOffDefers()) {
+      || Dx11SourceOffDefers() || vulkan_device_seen.load(std::memory_order_relaxed)) {
     return;
   }
   if (streamline_hooks_installed.load(std::memory_order_relaxed)) return;
-  // ENV-02: hook the implementation only. sl.interposer is a forwarder
-  // shared with other injected mods; detouring it can corrupt that stack.
-  // The independent NGX hooks remain available when sl.common is absent.
-  constexpr const wchar_t* kStreamlineModuleNames[] = {
-      L"sl.common.dll",
-  };
   // Discovery without runtime_mutex (GetModuleHandleW takes the loader lock;
-  // see the locking note in InstallHooks); the hook attempt itself runs under
-  // the mutex so it serializes against Shutdown's unhook.
-  HMODULE found[2] = {};
-  int found_count = 0;
-  for (const wchar_t* name : kStreamlineModuleNames) {
-    NoteLoaderCall("InstallStreamlineHooks/GetModuleHandleW");
-    HMODULE module = GetModuleHandleW(name);
-    if (module != nullptr && found_count < 2) found[found_count++] = module;
-  }
-  for (int i = 0; i < found_count; ++i) {
-    RuntimeTryLock lock(runtime_mutex);
-    if (!lock.owns_lock()) return;
-    if (shutting_down.load(std::memory_order_acquire)) return;
-    if (streamline_hooks_installed.load(std::memory_order_relaxed)) return;
-    // Marker so a crash during installation is identifiable from the log.
-    Log(
-        reshade::log::level::info,
-        "installing Streamline hooks into "
-            + NarrowPath(kStreamlineModuleNames[i]) + "...");
-    if (renodx::utils::vtable::Hook(found[i], kStreamlineHooks)) {
-      streamline_hooks_installed.store(true, std::memory_order_relaxed);
-      hooked_streamline_module = found[i];
-      Log(
-          reshade::log::level::info,
-          "Streamline hooks installed in " + NarrowPath(kStreamlineModuleNames[i])
-              + "; NGX/Streamline deduplication armed");
-      return;
+  // see the locking note in InstallHooks); the gateways are plain name
+  // lookups returning static function addresses.  The attach runs under the
+  // mutex so it serializes against Shutdown's unhook.
+  NoteLoaderCall("InstallStreamlineHooks/GetModuleHandleW");
+  const HMODULE common = GetModuleHandleW(L"sl.common.dll");
+  if (common == nullptr) {
+    // Retried per present until found; report the absence once (~10 s in)
+    // so direct-NGX games like KCD2 are identifiable from the log.
+    const uint32_t attempt = streamline_hook_attempts.fetch_add(1) + 1;
+    if (attempt == 600u && !logged_no_streamline.exchange(true)) {
+      Log(reshade::log::level::info,
+          "no Streamline sl.common.dll loaded; Streamline fallback hooks "
+          "skipped (game calls NGX directly)");
     }
-    // A failed commit leaves the plain export addresses in the real
-    // pointers; clear all three so the per-present retry (and the other
-    // module candidate) starts from unset pointers.
-    real_streamline_evaluate = nullptr;
-    real_streamline_set_tag = nullptr;
-    real_streamline_set_tag_for_frame = nullptr;
+    return;
   }
-  // Retried per present until found; report the absence once (~10 s in) so
-  // direct-NGX games like KCD2 are identifiable from the log.
-  const uint32_t attempt = streamline_hook_attempts.fetch_add(1) + 1;
-  if (attempt == 600u && !logged_no_streamline.exchange(true)) {
-    Log(
-        reshade::log::level::info,
-        "no Streamline common module loaded; Streamline fallback hooks "
-        "skipped (game calls NGX directly)");
+  const uint64_t common_image = detour_guard::ImageIdentity(common);
+  if (common_image == streamline_unhookable_image) return;
+  using Gateway = void* (*)(const char*);
+  void* resolved[std::size(kStreamlineHooks)] = {};
+  static std::atomic_bool logged_gateway_fault{false};
+  for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
+    const HMODULE plugin = GetModuleHandleW(kStreamlineHookPlugins[i]);
+    const auto gateway = plugin == nullptr
+        ? nullptr
+        : reinterpret_cast<Gateway>(GetProcAddress(plugin, "slGetPluginFunction"));
+    DWORD gateway_fault = 0;
+    void* const function =
+        gateway != nullptr
+            ? GatewayLookupSeh(gateway, kStreamlineHooks[i].name, &gateway_fault)
+            : nullptr;
+    if (gateway_fault != 0 && !logged_gateway_fault.exchange(true)) {
+      // The gateway fault the SEH wrap exists for.  resolved[i] stays null,
+      // so the unhookable-image verdict below logs the consequence.
+      std::ostringstream message;
+      message << "slGetPluginFunction in "
+              << NarrowPath(kStreamlineHookPlugins[i])
+              << " faulted (exception 0x" << std::hex << gateway_fault
+              << std::dec << ") while resolving " << kStreamlineHooks[i].name
+              << ", which used to kill the game; the Streamline layer stays"
+                 " undetoured. Count is on the telemetry line as"
+                 " native_seh_faults=.";
+      Log(reshade::log::level::error, message.str());
+    }
+    // Inside the plugin's own image, or not at all: a gateway some other
+    // tool has wrapped could hand back anything.
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(function)
+                             - reinterpret_cast<uintptr_t>(plugin);
+    if (function != nullptr
+        && offset < (detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu)) {
+      resolved[i] = function;
+    }
   }
+  const HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
+  const bool streamline2 =
+      (interposer != nullptr
+       && GetProcAddress(interposer, "slGetNewFrameToken") != nullptr)
+      || resolved[2] != nullptr;
+  if (resolved[0] == nullptr || !streamline2) {
+    streamline_unhookable_image = common_image;
+    hook_surface.sl_missing.fetch_add(1, std::memory_order_relaxed);
+    Log(reshade::log::level::warning,
+        std::string("sl.common.dll is loaded but ")
+            + (resolved[0] == nullptr
+                   ? "offers no slEvaluateFeature through slGetPluginFunction"
+                   : "is not Streamline 2 (no slGetNewFrameToken)")
+            + "; the Streamline layer is not detoured (sl.interposer.dll never"
+              " is), so NR reaches this title through the NGX hooks only");
+    return;
+  }
+
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()) return;
+  if (shutting_down.load(std::memory_order_acquire)) return;
+  if (streamline_hooks_installed.load(std::memory_order_relaxed)) return;
+  if (present_generation < streamline_retry.next_attempt_present) return;
+  for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
+    *kStreamlineHooks[i].real = resolved[i];
+  }
+  // Marker so a crash during installation is identifiable from the log.
+  Log(reshade::log::level::info,
+      "installing Streamline hooks into sl.common.dll's API implementation"
+      " and the DLSS plugins' slFreeResources (sl.interposer.dll is not"
+      " detoured)...");
+  size_t failed = 0;
+  detour_guard::AttachAll(kStreamlineHooks, &failed);
+  if (real_streamline_evaluate == nullptr) {
+    // Without the evaluate the layer has nothing to add; whatever else took
+    // comes off again, and the attempt is retried on the shared schedule.
+    for (const detour_guard::Hook& hook : kStreamlineHooks) {
+      NoteDetourRemoval(detour_guard::Detach(hook));
+    }
+    bool announce = false;
+    const uint64_t delay = NoteHookInstallFailure(
+        streamline_retry.attempts, streamline_retry.next_attempt_present,
+        announce);
+    if (announce) {
+      Log(reshade::log::level::warning,
+          "detouring sl.common.dll's slEvaluateFeature FAILED; Streamline"
+          " evaluates reach NR through the NGX hooks only. Attempt "
+              + std::to_string(streamline_retry.attempts) + ", retrying in "
+              + std::to_string(delay) + " presents");
+    }
+    return;
+  }
+  streamline_hooks_installed.store(true, std::memory_order_relaxed);
+  std::string live;
+  std::string missing;
+  for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
+    std::string& list = *kStreamlineHooks[i].real != nullptr ? live : missing;
+    list += (list.empty() ? "" : ", ") + std::string(kStreamlineHooks[i].name);
+    if (i >= 3) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
+  }
+  Log(reshade::log::level::info,
+      "Streamline hooks installed in sl.common.dll: " + live
+          + (missing.empty() ? std::string() : "; not detoured: " + missing)
+          + "; NGX/Streamline deduplication armed");
+  if (failed != 0) {
+    hook_surface.partial.fetch_add(1, std::memory_order_relaxed);
+    Log(reshade::log::level::warning,
+        "Streamline hooks: Detours could not attach " + std::to_string(failed)
+            + " resolved function(s) (listed as not detoured); calls through"
+              " them pass through without NR");
+  }
+}
+
+// Runs a pending teardown once its proof holds.  Called where the game is
+// not inside a hook of ours: presents, swapchain destroys and queue destroys
+// (never NgxLifecycleTick, which runs inside an evaluate's CallbackScope and
+// would wait on itself in Shutdown's drain; never a list destroy, see
+// OnDestroyCommandListEvent).  ReShade raises present and destroy_swapchain
+// holding the present queue's lock (dxgi_swapchain.cpp, on_present and
+// on_reset), so a game thread submitting to that queue waits out the drain -
+// which is why Shutdown bounds it by the clock.  Returns whether it released.
+inline bool ServicePendingTeardown() {
+  if (!teardown_pending.load(std::memory_order_acquire)
+      || !TeardownMayRelease(TeardownProof()) || !Shutdown(/*proof_gated=*/true)) {
+    return false;
+  }
+  RuntimeLock lock(runtime_mutex);
+  screenshot::AbortPending();
+  return true;
 }
 
 // List-destruction untracking (audit issue 04) via ReShade's own event
@@ -13346,6 +15934,10 @@ inline void InstallStreamlineHooks() {
 inline void OnDestroyCommandListEvent(reshade::api::command_list* cmd_list) {
   if (cmd_list == nullptr) return;
   reshade::api::device* device = cmd_list->get_device();
+  if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan) {
+    vk::ForgetCommandList(cmd_list);
+    return;
+  }
   if (device == nullptr
       || device->get_api() != reshade::api::device_api::d3d12) {
     return;
@@ -13354,24 +15946,16 @@ inline void OnDestroyCommandListEvent(reshade::api::command_list* cmd_list) {
       static_cast<uintptr_t>(cmd_list->get_native()));
   if (native == nullptr) return;
   submission::OnCommandListDestroyed(native);
-}
-
-// Runs a pending teardown once its proof holds.  Called where the game is
-// not inside a hook of ours: presents, swapchain destroys and queue destroys
-// (never NgxLifecycleTick, which runs inside an evaluate's CallbackScope and
-// would wait on itself in Shutdown's drain).  ReShade raises present and
-// destroy_swapchain holding the present queue's lock (dxgi_swapchain.cpp,
-// on_present and on_reset), so a game thread submitting to that queue waits
-// out the drain - which is why Shutdown bounds it by the clock.  Returns
-// whether it released.
-inline bool ServicePendingTeardown() {
-  if (!teardown_pending.load(std::memory_order_acquire)
-      || !TeardownProofHolds() || !Shutdown(/*proof_gated=*/true)) {
-    return false;
-  }
-  RuntimeLock lock(runtime_mutex);
-  screenshot::AbortPending();
-  return true;
+  // NOT a teardown service point, although the destroy may be what closes
+  // the recording a pending teardown waits for.  ReShade's list proxy holds
+  // no reference to its device proxy (d3d12_command_list.cpp:16-24; the
+  // queue proxy does, d3d12_command_queue.cpp:14-20 and 145), so a game that dropped
+  // its device first has only NGX's reference left, and a Shutdown here
+  // releases it: the device proxy dies inside the call, ReShade unloads
+  // this add-on, and the call returns into unmapped code (measured, rc11
+  // kept_list lane: an access violation at <Unloaded_renodx-dlss5>).  A list
+  // that outlives the game's last queue is released there instead (see
+  // TeardownMayRelease).
 }
 
 // A destroyed queue leaves the lease tracker (gpu_lease.hpp,
@@ -13431,7 +16015,7 @@ inline void ServeD3D12Device(reshade::api::device* device) {
 // longer takes the load and the IAT patch it could never use; a D3D12 game
 // whose launcher d3d11 device inits first still gets the eager load, on its
 // d3d12 device init, before any evaluate can exist.
-inline void PreloadNrRuntime() {
+inline void PreloadNrRuntime(ID3D12Device* device) {
   if (!hooks_enabled.load()) return;
   // The load state machine fails fast after the first attempt, so only
   // report the outcome when it actually changed - one line, not one per
@@ -13444,7 +16028,7 @@ inline void PreloadNrRuntime() {
   // removes.  The loader half now runs first with NO lock held and
   // publishes atomically; LoadDirectApi keeps the mutex and only adopts it.
   const DirectLoadState load_state_before = direct_load_state;
-  PrimeNgxLoaderSymbols();
+  PrimeNgxLoaderSymbols(device);
   RuntimeLock lock(runtime_mutex);
   if (LoadDirectApi()) {
     if (load_state_before != DirectLoadState::Ready) {
@@ -13466,6 +16050,11 @@ inline void OnInitDevice(reshade::api::device* device) {
   // other): not a D3D12 game, so none of the D3D12 half below applies.
   if (bridge_creating_device) return;
   debug::Mark("init_device:begin");
+  lastgasp::MarkOnce("device:first-seen");
+  if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan) {
+    vulkan_device_seen.store(true, std::memory_order_relaxed);
+    vk::OnInitDevice(device);
+  }
   InstallHooks();
   const bool d3d12_device =
       device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
@@ -13499,7 +16088,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
   InstallStreamlineHooks();
   if (d3d12_device && !defer_d3d12) {
-    PreloadNrRuntime();
+    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()));
   }
   // A new device means any in-flight capture's readback buffers belong to
   // the old device. Abort it - the screenshot worker releases the buffers
@@ -13525,7 +16114,9 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
     return;
   }
   if (device->get_api() != reshade::api::device_api::d3d12) {
-    other_api_seen.store(true, std::memory_order_relaxed);
+    (device->get_api() == reshade::api::device_api::vulkan ? vulkan_present_seen
+                                                           : other_api_seen)
+        .store(true, std::memory_order_relaxed);
     return;
   }
   d3d12_swapchain_seen.store(true, std::memory_order_relaxed);
@@ -13538,7 +16129,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
         " on now");
     ServeD3D12Device(device);
     InstallStreamlineHooks();
-    PreloadNrRuntime();
+    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()));
   }
 }
 
@@ -13658,6 +16249,51 @@ inline void PollHotkeys() {
 
   screenshot::PollHotkey(screenshot_hotkey.load(std::memory_order_relaxed),
                          focused);
+  // The e2e lanes' stand-ins for keys and overlay clicks (a test host cannot
+  // drive GetAsyncKeyState without taking the desktop's focus, nor the
+  // overlay at all): 0 when unset.
+  const auto test_present_count = [](const char* name) {
+    char buffer[16] = {};
+    size_t length = 0;
+    if (getenv_s(&length, buffer, sizeof(buffer), name) != 0 || length == 0) {
+      return uint64_t{0};
+    }
+    return static_cast<uint64_t>(strtoull(buffer, nullptr, 10));
+  };
+  const uint64_t presents = presents_observed.load(std::memory_order_relaxed);
+  // RENODX_NR_TEST_SCREENSHOT_EVERY=<n>: the screenshot key on every n-th
+  // present.
+  static const uint64_t test_capture_every =
+      test_present_count("RENODX_NR_TEST_SCREENSHOT_EVERY");
+  if (test_capture_every != 0 && presents % test_capture_every == 0) {
+    screenshot::RequestCapture();
+  }
+  // RENODX_NR_TEST_PRESENT_SWITCH_AT=<n>: the player's switch to the Present
+  // hook point at the n-th present, as the overlay commits it (the value and
+  // the recreate; no config write).  The Code Vein II shape: Upscaled ran
+  // first and left its workset and NR state behind.
+  static const uint64_t test_present_switch_at =
+      test_present_count("RENODX_NR_TEST_PRESENT_SWITCH_AT");
+  if (test_present_switch_at != 0 && presents == test_present_switch_at) {
+    hook_point.store(kHookPresent);
+    RecreateFeatures();
+  }
+  // The existing Present-switch lane also exercises the real user's off/on
+  // path. The disabled control arm stays off; no foreground input is sent.
+  // RENODX_NR_TEST_NR_ARM=1 (v8.5.0-rc8) is an NR arm the runner started
+  // with NR off (RENODX_E2E_NR_STARTS_OFF): ENABLE_AT is then the player's
+  // first ON mid-session, which creates NR there (Endfield rc4/rc5).
+  static const bool test_started_enabled =
+      enabled.load() || test_present_count("RENODX_NR_TEST_NR_ARM") != 0;
+  static const uint64_t test_disable_at =
+      test_present_count("RENODX_NR_TEST_DISABLE_AT");
+  static const uint64_t test_enable_at =
+      test_present_count("RENODX_NR_TEST_ENABLE_AT");
+  if (test_started_enabled
+      && ((test_disable_at != 0 && presents == test_disable_at && enabled.load())
+          || (test_enable_at != 0 && presents == test_enable_at && !enabled.load()))) {
+    ToggleNrFromHotkey(toggle_key, false);
+  }
 }
 
 // The hotkeys while ReShade's overlay is open, where PollHotkeys cannot see
@@ -13673,7 +16309,8 @@ inline void PollHotkeys() {
 // The screenshot latch is shared with a poll that still runs; a second
 // request for one press is ignored while the first capture is armed.
 inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
-  if (ImGui::IsAnyItemActive()
+  if (!hud_overlay_open.load(std::memory_order_relaxed)
+      || ImGui::IsAnyItemActive()
       || hotkey_capture_target.load(std::memory_order_relaxed) != 0) {
     return;
   }
@@ -13696,33 +16333,106 @@ inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
 // Fills the funnel from this session's counters.  Everything here is a load;
 // the decision itself lives in funnel.hpp, where it can be tested against
 // sessions that cannot be staged on a dev box.
-inline FunnelInputs CollectFunnelInputs() {
-  // Item 19: terminals that make an evaluate INELIGIBLE (never ours to
-  // inject, or not a usable frame) rather than a decline that needs
-  // explaining.  They are subtracted from `eligible` and excluded from the
-  // named sum, so an NR-off or frame-generation evaluate neither dilutes the
-  // engagement ratio nor competes for the top-decline tag.  Shared by the
-  // denominator and both loops below so the sets cannot drift apart.
-  auto nr_terminal_is_ineligible = [](std::size_t reason_index) {
-    switch (static_cast<NrDeclineReason>(reason_index)) {
-      case NrDeclineReason::kNgxNotDlssEvaluation:
-      case NrDeclineReason::kNestedMirror:
-      case NrDeclineReason::kNrDisabledEvaluation:
-      case NrDeclineReason::kGameEvaluateFailed:
-      case NrDeclineReason::kMalformedEvaluate:
-      // P4 (plan 4.3): a foreign tool's D3D12 evaluate is ineligible under
-      // DX11Source=native - not ours to inject, never a decline to explain.
-      case NrDeclineReason::kSourceOther:
-      // A-1: a first argument that is not a readable object is not a frame.
-      case NrDeclineReason::kImplausibleArgument:
-      // Standing down beside another NR producer is deliberate, like NR off.
-      case NrDeclineReason::kForeignNr:
-        return true;
-      default:
-        return false;
-    }
-  };
+//
+// Item 19: terminals that make an evaluate INELIGIBLE (never ours to
+// inject, or not a usable frame) rather than a decline that needs
+// explaining.  They are subtracted from `eligible` and excluded from the
+// named sum, so an NR-off or frame-generation evaluate neither dilutes the
+// engagement ratio nor competes for the top-decline tag.  Shared by the
+// denominator and both loops in CollectFunnelInputs, and by the panel's
+// "Skipped because" list, so the sets cannot drift apart.
+inline constexpr bool NrTerminalIsIneligible(std::size_t reason_index) {
+  switch (static_cast<NrDeclineReason>(reason_index)) {
+    case NrDeclineReason::kNgxNotDlssEvaluation:
+    case NrDeclineReason::kNestedMirror:
+    case NrDeclineReason::kNrDisabledEvaluation:
+    case NrDeclineReason::kGameEvaluateFailed:
+    case NrDeclineReason::kMalformedEvaluate:
+    // P4 (plan 4.3): a foreign tool's D3D12 evaluate is ineligible under
+    // DX11Source=native - not ours to inject, never a decline to explain.
+    case NrDeclineReason::kSourceOther:
+    // A-1: a first argument that is not a readable object is not a frame.
+    case NrDeclineReason::kImplausibleArgument:
+    // Standing down beside another NR producer is deliberate, like NR off.
+    case NrDeclineReason::kForeignNr:
+    // rc11: at the Present hook point the units are presents (declines.hpp
+    // names which terminals are units of neither).
+    case NrDeclineReason::kPresentHook:
+    case NrDeclineReason::kPresentFormat:
+    case NrDeclineReason::kPresentRepeat:
+    case NrDeclineReason::kPresentPreFg:
+    case NrDeclineReason::kScreenshotWait:
+      return true;
+    default:
+      return false;
+  }
+}
 
+// i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
+// The player's words for each eligible decline (v8.0.3), indexed by
+// NrDeclineReason: Diagnostics' "Skipped because" rows and the card's
+// flicker line, translated where drawn.  The log's names (kNrDeclineNames)
+// and tags stay in Raw details and the log.  An ineligible terminal is never
+// listed and has none (nullptr).
+inline constexpr const char* kSkipReasonText[] = {
+    nullptr,  // not_dlss
+    "The game's DLSS call lacked its output, depth or motion",
+    "The game's DLSS output has a size or layout NR cannot use",
+    "The game's image before upscaling has a size or layout NR cannot use",
+    "Streamline did not hand over every image NR needs",
+    "Streamline's images were in a state NR cannot use",
+    "The NR runtime was not ready for Streamline",
+    "The frame was already enhanced (the game ran DLSS twice)",
+    "The game's GPU state could not be restored safely",
+    "The game's GPU state could not be restored safely",  // pre-SR
+    "NR could not set up its working images",
+    "Warm-up after a start or a settings change",
+    "Strength is 0 in every pass",
+    "Waiting to retry after a failure",
+    nullptr,  // mirror
+    "The NR runtime is not available",
+    nullptr,  // nr_off
+    nullptr,  // game_failed
+    nullptr,  // malformed
+    nullptr,  // source_other
+    nullptr,  // implausible_arg
+    "The Direct3D 11 bridge was not running",
+    "This frame's images cannot cross the Direct3D 11 bridge",
+    "The Direct3D 11 bridge was still busy on the GPU",
+    "A Direct3D 11 bridge frame stalled and was released",
+    "The Direct3D 11 bridge was lost",
+    "The game ran DLSS on a deferred Direct3D 11 context",
+    nullptr,  // foreign_nr
+    "Waiting for a closed window's GPU work to finish",
+    nullptr,  // present_hook
+    "Earlier presents or the game's DLSS work were still busy",
+    nullptr,  // present_format
+    "No depth and motion matched the present (Depth and motion: Required)",
+    nullptr,  // present_repeat
+    "NR is moving to another device and waits for its GPU work",
+    "The game switches between two views of its device",
+    "The game's DLSS call named no render size (EnableHooks=1 helps Streamline"
+    " games)",
+    nullptr,  // present_prefg
+    "The game's Vulkan device lacks an extension NR needs",
+    "NR has not seen the game's Vulkan DLSS start up",
+    nullptr,  // screenshot_wait
+    "The game ran DLSS on a second Vulkan device",
+};
+// i18n: end
+// A new eligible decline without a player phrase fails the build: the panel
+// would otherwise show the player the log's wording, or nothing.
+static_assert(std::size(kSkipReasonText) == static_cast<size_t>(NrDeclineReason::kCount));
+static_assert(
+    [] {
+      for (size_t i = 0; i < std::size(kSkipReasonText); ++i) {
+        if ((kSkipReasonText[i] == nullptr) != NrTerminalIsIneligible(i)) return false;
+      }
+      return true;
+    }(),
+    "kSkipReasonText: a phrase for every eligible decline, none for an ineligible one");
+
+inline FunnelInputs CollectFunnelInputs() {
   FunnelInputs in;
   in.hooks_enabled = hooks_enabled.load(std::memory_order_relaxed);
   in.nr_enabled = enabled.load(std::memory_order_relaxed);
@@ -13747,13 +16457,19 @@ inline FunnelInputs CollectFunnelInputs() {
   // Path B: the D3D11 detours are the NGX hooks of a bridged session, and
   // the bridge's own list is the list NR records on.
   in.ngx_hooked = ngx_ever_hooked.load(std::memory_order_relaxed)
-                  || ngx11_ever_hooked.load(std::memory_order_relaxed);
+                  || ngx11_ever_hooked.load(std::memory_order_relaxed)
+                  || vk::ngx_ever_hooked.load(std::memory_order_relaxed);
   if (cmd_hooks_installed) {
     cmd_hooks_ever_installed.store(true, std::memory_order_relaxed);
   }
+  // Vulkan: NR records into the game's command buffer inside its own DLSS
+  // evaluate, which the NGX contract already lets clobber compute state, so
+  // there is no list state to shadow (vulkan_path.hpp).
   in.list_hooks_live = cmd_hooks_ever_installed.load(std::memory_order_relaxed)
-                       || bridge_ever_live.load(std::memory_order_relaxed);
+                       || bridge_ever_live.load(std::memory_order_relaxed)
+                       || vk::ngx_ever_hooked.load(std::memory_order_relaxed);
   in.dlss_feature_seen = intercepted_creates.load(std::memory_order_relaxed) > 0
+                         || ngx_dlss_evaluate_seen.load(std::memory_order_relaxed)
                          || ngx11_dlss_evaluate_seen.load(std::memory_order_relaxed);
   in.d3d11_bridge = ngx11_ever_hooked.load(std::memory_order_relaxed);
   in.nr_feature_ready = active_features.load(std::memory_order_relaxed) > 0
@@ -13765,11 +16481,16 @@ inline FunnelInputs CollectFunnelInputs() {
   in.foreign_nr = NrYieldsToForeign();
   in.api = D3D12SessionKnown()    ? SessionApi::kD3D12
            : D3D11OnlySession()   ? SessionApi::kD3D11
+           : vulkan_present_seen.load(std::memory_order_relaxed)
+               ? SessionApi::kVulkan
            : other_api_seen.load(std::memory_order_relaxed)
                ? SessionApi::kOther
                : SessionApi::kUnknown;
 
-  in.seen = intercepted_evaluations.load(std::memory_order_relaxed);
+  in.present_hook = PresentHookServes();
+  in.seen = intercepted_evaluations.load(std::memory_order_relaxed)
+      + present_frames_seen.load(std::memory_order_relaxed)
+      + present_prefg_attempts.load(std::memory_order_relaxed);
   in.injected = successful_evaluations.load(std::memory_order_relaxed)
       + successful_pre_sr_evaluations.load(std::memory_order_relaxed);
   in.submitted_ok = submitted_injections.load(std::memory_order_relaxed);
@@ -13781,7 +16502,7 @@ inline FunnelInputs CollectFunnelInputs() {
   // quintillion would read as a healthy 0.00 ratio forever.
   std::uint64_t ineligible = own_evaluations.load(std::memory_order_relaxed);
   for (std::size_t i = 0; i < static_cast<std::size_t>(NrDeclineReason::kCount); ++i) {
-    if (nr_terminal_is_ineligible(i)) {
+    if (NrTerminalIsIneligible(i)) {
       ineligible += nr_decline_counts[i].load(std::memory_order_relaxed);
     }
   }
@@ -13792,7 +16513,7 @@ inline FunnelInputs CollectFunnelInputs() {
   // ineligible terminals above are not a reason NR is off.
   std::uint64_t best = 0;
   for (std::size_t i = 0; i < static_cast<std::size_t>(NrDeclineReason::kCount); ++i) {
-    if (nr_terminal_is_ineligible(i)) continue;
+    if (NrTerminalIsIneligible(i)) continue;
     const std::uint64_t count = nr_decline_counts[i].load(std::memory_order_relaxed);
     if (count > best) {
       best = count;
@@ -13809,7 +16530,7 @@ inline FunnelInputs CollectFunnelInputs() {
   // the ratio a guess rather than a measurement.
   std::uint64_t named = in.injected;
   for (std::size_t i = 0; i < static_cast<std::size_t>(NrDeclineReason::kCount); ++i) {
-    if (nr_terminal_is_ineligible(i)) continue;
+    if (NrTerminalIsIneligible(i)) continue;
     named += nr_decline_counts[i].load(std::memory_order_relaxed);
   }
   // An evaluate still running has not reached a terminal yet and must not
@@ -13969,7 +16690,11 @@ inline void UpdateDlssUserHint(int64_t now_ns) {
   // state is about to be claimed.  EnableHooks=0 returns before anything
   // runs, so safe mode's zero-loader-call contract is untouched.
   static std::atomic<int64_t> last_poll_ns{0};
+  // At the Present hook point NR does not need DLSS (NRPresentGuides), so
+  // "turn DLSS on" is not the fix for anything.
   if (!enabled.load(std::memory_order_relaxed)
+      || PresentHookServes()
+      || vulkan_present_seen.load(std::memory_order_relaxed)
       || !hooks_enabled.load(std::memory_order_relaxed)
       || (!ngx_any_hooked.load(std::memory_order_relaxed)
           && !ngx11_any_hooked.load(std::memory_order_relaxed))) {
@@ -13995,9 +16720,14 @@ inline void UpdateDlssUserHint(int64_t now_ns) {
                            | logged_create11_ids.load(std::memory_order_relaxed);
   int state = 0;
   if ((creates & dlss_bits) == 0
+      && !ngx_dlss_evaluate_seen.load(std::memory_order_relaxed)
       && !ngx11_dlss_evaluate_seen.load(std::memory_order_relaxed)) {
+    // A frame generation stream the block only guessed (a handle created
+    // before the hooks) may be the game's DLSS: "only Frame Generation is
+    // on" would tell the player to turn on what is already on (Onimusha,
+    // rc5).  No hint then; the not_dlss decline and the guess line name it.
     if (logged_skip_ids.load(std::memory_order_relaxed) != 0) {
-      state = 2;
+      if (block_guessed_fg_handles.load(std::memory_order_relaxed) == 0) state = 2;
     } else if (intercepted_creates.load(std::memory_order_relaxed) != 0
                || intercepted_evaluations.load(std::memory_order_relaxed) != 0
                || GetModuleHandleW(L"sl.common.dll") == nullptr) {
@@ -14051,8 +16781,8 @@ inline void UpdateDlssUserHint(int64_t now_ns) {
               " DX11Source=native in [RenoDX.DLSS5] to serve the game's own"
               " DLSS instead."
             : "Neural Rendering is on and idle: this game runs a DLSS"
-              " provider without presenting through Direct3D 12 or Direct3D"
-              " 11, the two APIs Neural Rendering serves. Nothing is wrong;"
+              " provider without presenting through Direct3D 12, Direct3D"
+              " 11, or Vulkan. Nothing is wrong;"
               " the addon stays loaded and out of the way.");
     return;
   }
@@ -14078,23 +16808,298 @@ inline void UpdateDlssUserHint(int64_t now_ns) {
 // the lifecycle tick, read by the overlay.
 inline std::atomic_int64_t nr_on_since_ns{0};
 
+// ---- the health ledger (rc11, health.hpp) -----------------------------------
+// Every degraded state the addon can see while NR still runs, judged per
+// window from the counters the telemetry line prints: the SH2 session ran
+// its stabilizer without motion on 80.5% of frames under a green card.  The
+// lifecycle tick owns the ledger (runtime_mutex); the overlay and the
+// shutdown line read what it publishes.
+inline health::Ledger health_ledger;
+inline std::atomic_uint64_t health_active_mask{0};
+inline std::atomic_uint32_t health_entered{0};
+inline std::atomic<double> health_row_values[health::kRowCount];
+inline uint32_t health_published_windows = 0;
+// Gauges the telemetry pass measures (runtime_mutex, like the tick).
+inline double health_vram_usage_mib = 0.0;
+inline double health_vram_budget_mib = 0.0;
+inline double health_unproven_mib = 0.0;
+inline double health_lease_starved = 0.0;
+
+// ENV-01: ini values that could not be used as written ("key: raw (using
+// X)"), for the ini_value_invalid row's key list.  LoadConfiguration fills
+// it; a key's entry goes when the panel writes that key.
+inline std::mutex ini_issues_mutex;
+inline std::vector<std::pair<std::string, std::string>> ini_issues;
+inline std::atomic_uint32_t ini_issue_count{0};
+
+// One entry per key: the first reason wins (the raw text over a clamp).
+inline void NoteIniIssue(const char* key, std::string text) {
+  std::lock_guard<std::mutex> lock(ini_issues_mutex);
+  for (const auto& issue : ini_issues) {
+    if (issue.first == key) return;
+  }
+  ini_issues.emplace_back(key, std::move(text));
+  ini_issue_count.store(static_cast<uint32_t>(ini_issues.size()), std::memory_order_relaxed);
+}
+
+// The panel wrote the key (a change or a reset): the ini holds a clean value.
+inline void DropIniIssue(const char* key) {
+  std::lock_guard<std::mutex> lock(ini_issues_mutex);
+  std::erase_if(ini_issues, [key](const auto& issue) { return issue.first == key; });
+  ini_issue_count.store(static_cast<uint32_t>(ini_issues.size()), std::memory_order_relaxed);
+}
+
+// ENV-03, a second copy of this add-on in one game (two .addon64 files under
+// different names hook the same NGX twice).  Each copy writes "[pid:base]"
+// into one process environment variable at attach and takes it out at
+// detach; this process's entries that are not this copy's are the peers.
+// The pid keeps a launcher's copy, inherited by the game it starts (Alan
+// Wake 2 relaunches itself), from reading as a peer.  Environment calls take
+// the PEB lock, not the loader's, so DllMain may make them.  Observe-only:
+// both copies still run, and the duplicate_addon row names the fix.
+inline constexpr wchar_t kAddonCopiesVariable[] = L"RENODX_DLSS5_ADDON_COPIES";
+inline std::atomic_uint32_t peer_addon_copies{0};
+
+inline std::wstring ReadAddonCopies() {
+  wchar_t buffer[1024] = {};
+  const DWORD length =
+      GetEnvironmentVariableW(kAddonCopiesVariable, buffer, static_cast<DWORD>(std::size(buffer)));
+  return length < std::size(buffer) ? std::wstring(buffer, length) : std::wstring();
+}
+
+inline std::wstring AddonCopyToken(bool own) {
+  wchar_t token[48] = {};
+  if (own) {
+    swprintf_s(token, L"[%lu:%llx]", GetCurrentProcessId(),
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addon_module)));
+  } else {
+    swprintf_s(token, L"[%lu:", GetCurrentProcessId());
+  }
+  return token;
+}
+
+inline void PublishAddonCopy(bool attach) {
+  std::wstring copies = ReadAddonCopies();
+  const std::wstring token = AddonCopyToken(true);
+  if (const size_t at = copies.find(token); at != std::wstring::npos) {
+    copies.erase(at, token.size());
+  }
+  if (attach) copies += token;
+  SetEnvironmentVariableW(kAddonCopiesVariable, copies.empty() ? nullptr : copies.c_str());
+}
+
+inline uint32_t CountPeerAddonCopies() {
+  const std::wstring copies = ReadAddonCopies();
+  const std::wstring process = AddonCopyToken(false);
+  uint32_t peers = 0;
+  for (size_t at = copies.find(process); at != std::wstring::npos;
+       at = copies.find(process, at + 1)) {
+    ++peers;
+  }
+  return copies.find(AddonCopyToken(true)) != std::wstring::npos && peers != 0 ? peers - 1
+                                                                                : peers;
+}
+
+// U4's issue notice: a corner line when a warn row enters, for a few
+// seconds, and again every five minutes while one stays active.  UiIssueNotice
+// (default on) mutes it; the overlay's list is not muted.
+inline std::atomic_bool health_notice_enabled{true};
+inline std::atomic_int64_t health_notice_until_ns{0};
+inline std::atomic_uint8_t health_notice_row{0};
+inline int64_t health_notice_shown_ns = 0;  // lifecycle tick only
+inline constexpr int64_t kHealthNoticeNs = 6'000'000'000LL;
+inline constexpr int64_t kHealthNoticeRepeatNs = 300'000'000'000LL;
+
+inline health::Sample CollectHealthSample(const NrVerdict& verdict) {
+  using health::Signal;
+  const auto count = [](const std::atomic_uint64_t& counter) {
+    return static_cast<double>(counter.load(std::memory_order_relaxed));
+  };
+  health::Sample sample;
+  sample[Signal::kNrFrames] = static_cast<double>(verdict.injected);
+  sample[Signal::kEligible] = static_cast<double>(verdict.eligible);
+  sample[Signal::kUnaccounted] = static_cast<double>(verdict.unaccounted);
+  sample[Signal::kMotionChecked] = count(motion_checked_evaluates);
+  sample[Signal::kMotionMissing] = count(motion_missing_evaluates);
+  sample[Signal::kMotionMisfit] = count(motion_misfit_evaluates);
+  sample[Signal::kLookStabilized] = count(look_stabilized_passes);
+  sample[Signal::kLookMotionWanted] = count(look_motion_wanted_passes);
+  sample[Signal::kLookMotionMissing] = count(look_motion_missing_passes);
+  sample[Signal::kLookRestarts] = count(look_history_restarts);
+  sample[Signal::kWorksetsEvicted] = static_cast<double>(worksets_evicted);
+  sample[Signal::kFeedTexture] = count(feed_texture_frames);
+  sample[Signal::kFeedHeld] = count(feed_exposure_ring_full);
+  sample[Signal::kHookExceptions] = count(hook_exceptions);
+  sample[Signal::kLoaderUnderLock] = count(runtime_lock_loader_calls);
+  sample[Signal::kNrDeviceChanges] = count(nr_runtime_device_changes);
+  // The feed guard's session totals (rc11-presr), read under runtime_mutex
+  // like its telemetry print; the ledger takes their deltas per window.
+  sample[Signal::kGuardSampled] = static_cast<double>(norm_trace::guard_probe::sampled);
+  sample[Signal::kGuardV1] = static_cast<double>(norm_trace::guard_probe::guarded);
+  sample[Signal::kGuardLost] = static_cast<double>(norm_trace::guard_probe::lost);
+  // The guide contract's degraded decisions (rc11-data), per evaluate.
+  sample[Signal::kGuideMvContradiction] = count(guide_mv_contradiction_frames);
+  sample[Signal::kGuideMvScaleInvalid] = count(guide_mv_scale_invalid_frames);
+  sample[Signal::kGuideOutRectClamped] = count(guide_out_rect_clamped_frames);
+  sample[Signal::kGuideExposureUnreadable] = count(guide_exposure_unreadable_frames);
+  sample[Signal::kGuideMvJittered] = count(guide_mv_jittered_frames);
+  // The hook surface's degraded paths (rc11-hooks): copies whose calls never
+  // reach the addon are a session-long level; frozen overlay presents count.
+  sample[Signal::kOverlayFrozen] = count(hook_surface.overlay_frozen);
+  sample[Signal::kVramUsageMib] = health_vram_usage_mib;
+  sample[Signal::kVramBudgetMib] = health_vram_budget_mib;
+  sample[Signal::kIniIssues] = ini_issue_count.load(std::memory_order_relaxed);
+  sample[Signal::kPeerCopies] = peer_addon_copies.load(std::memory_order_relaxed);
+  sample[Signal::kLeaseStarved] = health_lease_starved;
+  sample[Signal::kMotionScale] = (std::min)(std::fabs(motion_scale_x_multiplier.load()),
+                                            std::fabs(motion_scale_y_multiplier.load()));
+  sample[Signal::kUnprovenMib] = health_unproven_mib;
+  sample[Signal::kHookBypass] = count(hook_surface.full) + count(hook_surface.partial);
+  sample[Signal::kSlUnhookable] = count(hook_surface.sl_missing);
+  for (size_t i = 0; i < static_cast<size_t>(NrDeclineReason::kCount); ++i) {
+    sample.declines[i] = static_cast<double>(nr_decline_counts[i].load(std::memory_order_relaxed));
+  }
+  return sample;
+}
+
+inline void EmitHealthSummary() {
+  char line[1280];
+  health::FormatSummaryLine(line, sizeof(line),
+                            health_active_mask.load(std::memory_order_relaxed),
+                            health_entered.load(std::memory_order_relaxed));
+  Log(reshade::log::level::info, line);
+}
+
+// Lifecycle tick (runtime_mutex), after gpu_timers::Poll: this tick's
+// present interval (0 when it has none) and any newly published chain into
+// the window; the window out once it is kCostWindowNs old.  A window needs 8
+// presents to be paced, as the health ledger's windows do.
+inline void TickNrCost(int64_t now_ns, double interval_ms) {
+  if (gpu_timers::published_segments != cost_seen_published) {
+    cost_seen_published = gpu_timers::published_segments;
+    if (gpu_timers::stats.valid) {
+      cost_window.chain_ms += gpu_timers::stats.total_us / 1000.0;
+      ++cost_window.samples;
+    }
+  }
+  if (interval_ms > 0.0 && enabled.load(std::memory_order_relaxed)) {
+    ++cost_window.presents;
+    cost_window.frame_ms += interval_ms;
+  }
+  const uint64_t evals = successful_evaluations.load(std::memory_order_relaxed)
+                         + successful_pre_sr_evaluations.load(std::memory_order_relaxed);
+  if (cost_window.start_ns != 0 && now_ns - cost_window.start_ns < kCostWindowNs) return;
+  const uint64_t nr_evals = evals - cost_window.start_evals;
+  if (cost_window.samples != 0) cost_chain_ms = cost_window.chain_ms / cost_window.samples;
+  if (nr_evals == 0) cost_chain_ms = 0.0;
+  const bool paced = cost_window.start_ns != 0 && cost_window.presents >= 8;
+  nr_cost_frame_ms.store(paced ? static_cast<float>(cost_window.frame_ms / cost_window.presents)
+                               : 0.f,
+                         std::memory_order_relaxed);
+  nr_cost_present_ms.store(
+      paced ? static_cast<float>(cost_chain_ms * nr_evals / cost_window.presents) : 0.f,
+      std::memory_order_relaxed);
+  nr_cost_gpu_ms.store(paced ? static_cast<float>(cost_chain_ms) : 0.f,
+                       std::memory_order_relaxed);
+  cost_window = {.start_ns = now_ns, .start_evals = evals};
+}
+
+// Lifecycle tick (runtime_mutex).  `frame`: a real present; synthetic ticks
+// advance time only, so a starved stretch closes windows at 4 s, not per tick.
+inline void TickHealth(const NrVerdict& verdict, int64_t now_ns, bool frame) {
+  static int64_t peers_read_ns = 0;
+  if (now_ns - peers_read_ns >= 2'000'000'000LL) {
+    peers_read_ns = now_ns;
+    peer_addon_copies.store(CountPeerAddonCopies(), std::memory_order_relaxed);
+  }
+  // Share rules wait out NR's first seconds, where the first evaluates of a
+  // session decline by design; gauges and counts are judged from the start.
+  // Three seconds, not the DLSS hint's 60 s grace (which this used until
+  // rc11 review): a player whose game drops its motion vectors hears it in
+  // the first minute, and a lane of a few seconds can reach a share row.
+  constexpr int64_t kHealthWarmupNs = 3'000'000'000LL;
+  const int64_t on_since = nr_on_since_ns.load(std::memory_order_relaxed);
+  const bool rates = on_since != 0 && now_ns - on_since >= kHealthWarmupNs;
+  health::Event events[health::kRowCount];
+  const size_t count =
+      health_ledger.Tick(CollectHealthSample(verdict), now_ns / 1e9, frame, rates, events,
+                         std::size(events));
+  bool warned = false;
+  for (size_t i = 0; i < count; ++i) {
+    const health::Event& event = events[i];
+    const health::Row& row = health::kRows[event.row];
+    const health::RowState& state = health_ledger.State(event.row);
+    char line[320];
+    if (event.transition == health::Transition::kExit) {
+      health::FormatExitLine(line, sizeof(line), event, state);
+      Log(reshade::log::level::info, line);
+      continue;
+    }
+    health::FormatEnterLine(line, sizeof(line), event, state);
+    const auto level = row.tone == health::Tone::kWarn ? reshade::log::level::warning
+                                                        : reshade::log::level::info;
+    Log(level, line);
+    if (row.tone == health::Tone::kLog) continue;
+    // The same words the overlay shows, in English, for whoever reads the log.
+    char measure[128] = {};
+    std::snprintf(measure, sizeof(measure), row.measure, state.value * row.measure_scale);
+    Log(level, std::string("NR issue: ") + row.title + " (" + measure + ")."
+                   + (row.fix != nullptr ? std::string(" ") + row.fix : std::string()));
+    if (health::Counted(row)) {
+      warned = true;
+      health_notice_row.store(event.row, std::memory_order_relaxed);
+    }
+  }
+  const uint64_t mask = health_ledger.ActiveMask();
+  if (health_ledger.Windows() != health_published_windows) {
+    health_published_windows = health_ledger.Windows();
+    for (size_t i = 0; i < health::kRowCount; ++i) {
+      health_row_values[i].store(health_ledger.State(i).value, std::memory_order_relaxed);
+    }
+    health_active_mask.store(mask, std::memory_order_relaxed);
+    health_entered.store(health_ledger.Entered(), std::memory_order_relaxed);
+  }
+  if (!health_notice_enabled.load(std::memory_order_relaxed)
+      || !enabled.load(std::memory_order_relaxed) || health::CountedIssues(mask) == 0) {
+    return;
+  }
+  if (!warned && now_ns - health_notice_shown_ns < kHealthNoticeRepeatNs) return;
+  // A repeat names the first active warning; an enter names the one that
+  // entered.
+  if (!warned) {
+    for (size_t i = 0; i < health::kRowCount; ++i) {
+      if (((mask >> i) & 1u) != 0 && health::Counted(health::kRows[i])) {
+        health_notice_row.store(static_cast<uint8_t>(i), std::memory_order_relaxed);
+        break;
+      }
+    }
+  }
+  health_notice_shown_ns = now_ns;
+  health_notice_until_ns.store(now_ns + kHealthNoticeNs, std::memory_order_relaxed);
+}
+
+// The card tick's last partly-active judgement (ui::kPartialEnterRatio):
+// every reader of the card sees the same band edge.
 inline std::atomic_bool card_partial_latched{false};
 
 inline ui::CardInputs CollectCardInputs(const NrVerdict& verdict,
                                         int64_t now_ns) {
   ui::CardInputs in;
-  in.partial_latched = card_partial_latched.load(std::memory_order_relaxed);
   in.verdict = verdict;
+  in.partial_latched = card_partial_latched.load(std::memory_order_relaxed);
   in.dlss_hint = dlss_user_hint.load(std::memory_order_relaxed);
-  in.active_features = active_features.load(std::memory_order_relaxed);
+  in.active_features = active_features.load(std::memory_order_relaxed)
+                       + vk::live_nr_features.load(std::memory_order_relaxed);
   // Ray Reconstruction keeps the after path under pre-SR (PreSrTakes).
   in.pre_sr = nr_before_upscale.load(std::memory_order_relaxed)
       && !logged_pre_sr_rr.load(std::memory_order_relaxed);
+  in.present = PresentHookServes();
   in.streamline_hooks_on = streamline_hooks_enabled.load(std::memory_order_relaxed);
   in.streamline_shape = static_cast<ui::StreamlineShape>(
       streamline_hint_shape.load(std::memory_order_relaxed));
   in.runtime_fault = static_cast<ui::RuntimeFault>(
       nr_runtime_fault.load(std::memory_order_relaxed));
+  in.gpu_older = nr_gpu_older.load(std::memory_order_relaxed);
   // The same grace the hint machine waits out: a card must not call a
   // session idle before the hint would be allowed to say why.
   in.starting = ui::InStartingWindow(
@@ -14103,13 +17108,34 @@ inline ui::CardInputs CollectCardInputs(const NrVerdict& verdict,
   in.input_height = last_input_height.load(std::memory_order_relaxed);
   in.output_width = last_output_width.load(std::memory_order_relaxed);
   in.output_height = last_output_height.load(std::memory_order_relaxed);
+  in.issues = health::CountedIssues(health_active_mask.load(std::memory_order_relaxed));
+  in.nr_gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
+  in.nr_present_ms = nr_cost_present_ms.load(std::memory_order_relaxed);
+  in.frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
+  // The Present path's own frame generation verdict (the whole-number
+  // multiplier with its hysteresis), so the card says what its "frame
+  // generation detected (4x)" log line says.
+  if (const uint32_t multiplier = present_fg_multiplier.load(std::memory_order_relaxed);
+      multiplier > 1) {
+    in.frame_gen_multiplier = multiplier;
+  }
+  in.present_every_frame = present_frames.load(std::memory_order_relaxed) == 0;
+  in.present_before_fg = present_prefg_active.load(std::memory_order_relaxed);
+  // The flicker at Present, with the verdict's top decline in the player's
+  // words.
+  in.present_gaps = present_gaps.load(std::memory_order_relaxed);
+  if (verdict.reason != nullptr) {
+    for (size_t i = 0; i < std::size(kSkipReasonText); ++i) {
+      if (std::strcmp(kNrDeclineTags[i], verdict.reason) == 0) in.gap_reason = kSkipReasonText[i];
+    }
+  }
   return in;
 }
 
 inline std::atomic_uint8_t last_emitted_card{0xff};
 // A token bucket, not a spacing: a lane's first change (starting -> active)
-// must be logged at once, and a session whose ratio hovers at the 0.99 line
-// must not write a line every tick.  Eight at once, one more every 5 s.
+// must be logged at once, and a session whose ratio hovers at an edge of the
+// partial band must not write a line every tick.  Eight at once, one more every 5 s.
 // Lifecycle tick only (runtime_mutex).
 inline double card_line_tokens = 8.0;
 inline int64_t card_line_refill_ns = 0;
@@ -14192,6 +17218,7 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/,
 // re-opening Home would flash it.  Once per session, so a window the user
 // floats and sizes on purpose stays where they put it.
 inline void OnDockOverlayWindow(reshade::api::effect_runtime* /*runtime*/) {
+  if (!hud_overlay_open.load(std::memory_order_relaxed)) return;
   const uint32_t step = overlay_dock_step.load(std::memory_order_relaxed);
   if (step == 1) {
     ImGui::SetWindowFocus(kOverlayTitle);
@@ -14311,6 +17338,9 @@ inline void RefreshUiLanguage() {
 // panel does: atomics only, and the pill never shows a card the tick has
 // since left.
 inline void OnHudOverlay(reshade::api::effect_runtime* /*runtime*/) {
+  // Registered only while due, except when a second effect runtime froze
+  // the listeners (OnPresent): then this is the check.
+  if (hud_overlay_open.load(std::memory_order_relaxed)) return;
   RefreshUiLanguage();
   const int64_t now_ns = SteadyNowNs();
   const ui::StatusCard card = ui::ComputeStatusCard(
@@ -14318,19 +17348,40 @@ inline void OnHudOverlay(reshade::api::effect_runtime* /*runtime*/) {
   const bool pill = ui::ShowsOnHud(card);
   const int64_t toast_ns =
       hud_toast_until_ns.load(std::memory_order_relaxed) - now_ns;
-  if (!pill && (toast_ns <= 0 || card.tone != ui::CardTone::kGood)) return;
+  // The issue notice (rc11): a warn row of the health ledger entered, or is
+  // still active five minutes on.  Below the pill (NR not working says more)
+  // and above the green toast, which an issue keeps from being green anyway.
+  //
+  // Ordering: everything here draws from reshade_overlay, which ReShade runs
+  // inside its own present, after the `present` add-on event - where a
+  // present-time NR pass records - and after effects, onto the back buffer it
+  // is about to present.  Nothing NR reads is downstream of that, so the
+  // notice can never be enhanced, stabilized or fed to the exposure meter.
+  // Keep it there: drawn from `present`, begin_effects or onto a game
+  // surface, it would be.
+  const int64_t notice_ns =
+      health_notice_until_ns.load(std::memory_order_relaxed) - now_ns;
+  const bool notice = !pill && notice_ns > 0
+                      && health_notice_enabled.load(std::memory_order_relaxed);
+  if (!pill && !notice && (toast_ns <= 0 || card.tone != ui::CardTone::kGood)) return;
   // One line per kind and session: the proof the HUD was entered, which no
   // counter of the listener's registration can give.
   static std::atomic_bool logged_pill{false};
   static std::atomic_bool logged_toast{false};
-  if (!(pill ? logged_pill : logged_toast).exchange(true)) {
+  static std::atomic_bool logged_notice{false};
+  const uint8_t notice_row = health_notice_row.load(std::memory_order_relaxed);
+  if (!(pill ? logged_pill : notice ? logged_notice : logged_toast).exchange(true)) {
     Log(reshade::log::level::info,
-        std::string("status HUD drawn: ") + (pill ? "pill" : "toast")
-            + " card=" + ui::CardSlug(card.id));
+        std::string("status HUD drawn: ")
+            + (pill ? "pill" : notice ? "notice" : "toast") + " card="
+            + ui::CardSlug(card.id)
+            + (notice ? std::string(" row=") + health::kRows[notice_row].slug
+                      : std::string()));
   }
+  const int64_t fade_ns = notice ? notice_ns : toast_ns;
   ui::StyleScope hud;
   hud.Var(ImGuiStyleVar_Alpha,
-          pill ? 1.f : (std::min)(1.f, static_cast<float>(toast_ns) / 1e9f))
+          pill ? 1.f : (std::min)(1.f, static_cast<float>(fade_ns) / 1e9f))
       .Var(ImGuiStyleVar_WindowRounding, ui::tokens::kRadiusCard)
       .Var(ImGuiStyleVar_WindowPadding,
            ImVec2(ui::tokens::kCardPadding, ui::tokens::kRowGap))
@@ -14345,7 +17396,25 @@ inline void OnHudOverlay(reshade::api::effect_runtime* /*runtime*/) {
                        | ImGuiWindowFlags_NoDocking
                        | ImGuiWindowFlags_NoFocusOnAppearing
                        | ImGuiWindowFlags_AlwaysAutoResize)) {
-    ui::CardHeading(card);
+    // A tooltip's width (tokens::kTooltipEm): the hint and a long translated
+    // ledger title ran as one strip across the top of the screen.
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * ui::tokens::kTooltipEm);
+    if (notice) {
+      const uint32_t others = health::CountedIssues(
+          health_active_mask.load(std::memory_order_relaxed)) - 1u;
+      ui::CardHeading({.tone = ui::CardTone::kWarn,
+                       .glyph = ui::CardGlyph::kWarning,
+                       .title = health::kRows[notice_row].title});
+      ui::StyleScope hint;
+      hint.FontSize(ui::SmallFontSize())
+          .Color(ImGuiCol_Text, ui::tokens::kTextSecondary);
+      if (others != 0 && others < health::kRowCount) {
+        ImGui::Text(ui::Tr(ui::text::kIssueNoticeMore), others);
+      }
+      ImGui::Text(ui::Tr(ui::text::kIssueNoticeHint), kOverlayTitle);
+    } else {
+      ui::CardHeading(card);
+    }
     if (pill) {
       ui::StyleScope hint;
       hint.FontSize(ui::SmallFontSize())
@@ -14353,6 +17422,7 @@ inline void OnHudOverlay(reshade::api::effect_runtime* /*runtime*/) {
       ImGui::Text(ui::Tr(ui::text::kHudHint), kOverlayTitle,
                   VirtualKeyName(toggle_hotkey.load()).c_str());
     }
+    ImGui::PopTextWrapPos();
   }
   ImGui::End();
 }
@@ -14402,10 +17472,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   unsigned ngx_entered = 0;
   // Exports no detoured copy actually had.  Without this, `evalc=0` reads
   // as "the detour is installed and dead" when the truth is that nothing
-  // was installed: vtable::Hook SKIPS an export the module does not
-  // provide, and its own comment says most nvngx copies do not implement
-  // the _C evaluate variant.  Measured 2026-09-21 - that is exactly the
-  // wrong conclusion this tally led to the first time it was read.
+  // was installed: AttachNgxSlot SKIPS an export the module does not
+  // provide (most nvngx copies do not implement the _C evaluate variant),
+  // and one Detours could not attach is left unset the same way.  Measured
+  // 2026-09-21 - that is exactly the wrong conclusion this tally led to the
+  // first time it was read.
   bool ngx_have[4] = {false, false, false, false};
   uint64_t ngx_create_entries = 0;
   uint64_t ngx_eval_entries = 0;
@@ -14491,7 +17562,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   uint32_t idle_queues = 0;
   uint32_t faulted_queues = 0;
   {
-    std::lock_guard<std::mutex> lock(queue_completion_mutex);
+    std::lock_guard<std::shared_mutex> lock(queue_completion_mutex);
     for (const auto& [queue, tracker] : queue_completions) {
       ++queues;
       if (tracker.faulted) ++faulted_queues;
@@ -14535,6 +17606,45 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
             << ']';
     foreign_text = foreign.str();
   }
+  // Handles the hooks never saw created (FrameGenerationEvaluate) and game
+  // creates a teardown let through unrecorded, only in a session that had
+  // one: adopted_dlss = unseen handles NR serves as DLSS/RR beside a seen
+  // DLSS-G create, guessed_fg = unseen handles the block alone called frame
+  // generation (NR skips them).
+  std::string blocks_text;
+  if (const uint64_t adopted = block_adopted_dlss_handles.load(std::memory_order_relaxed),
+      guessed = block_guessed_fg_handles.load(std::memory_order_relaxed),
+      in_teardown = ngx_creates_in_teardown.load(std::memory_order_relaxed);
+      adopted + guessed + in_teardown != 0) {
+    blocks_text = " blocks[adopted_dlss=" + std::to_string(adopted) + " guessed_fg="
+                  + std::to_string(guessed) + " creates_in_teardown="
+                  + std::to_string(in_teardown) + "]";
+  }
+  // The hook surface's degraded paths (HookSurfaceCounters), only the ones
+  // that fired, and only in a session where one has: every other session's
+  // line is byte-identical to rc10's.
+  std::string hooks_text;
+  {
+    const std::pair<const char*, const std::atomic_uint64_t*> counters[] = {
+        {"partial", &hook_surface.partial},
+        {"stale", &hook_surface.stale},
+        {"full", &hook_surface.full},
+        {"foreign", &hook_surface.foreign},
+        {"stranded", &hook_surface.stranded},
+        {"unknown", &hook_surface.unknown},
+        {"sl_missing", &hook_surface.sl_missing},
+        {"sl_free", &hook_surface.sl_free},
+        {"sl_frame_miss", &hook_surface.sl_frame_miss},
+        {"overlay_frozen", &hook_surface.overlay_frozen},
+    };
+    for (const auto& [name, counter] : counters) {
+      const uint64_t value = counter->load(std::memory_order_relaxed);
+      if (value == 0) continue;
+      hooks_text += (hooks_text.empty() ? " hooks[" : " ") + std::string(name)
+                    + '=' + std::to_string(value);
+    }
+    if (!hooks_text.empty()) hooks_text += ']';
+  }
   // Every reason that has fired, cumulative: the session totals only print
   // at Shutdown, which a killed or crashed game never reaches, and a decline
   // that recurs is otherwise invisible after its one-shot log line.
@@ -14546,12 +17656,93 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
     declines_text << kNrDeclineTags[i] << '=' << total;
   }
   const telemetry::VideoMemory vram = telemetry::QueryVideoMemory(direct_device);
+  // The ledger's gauges, measured at this cadence (vram_over_budget,
+  // vram_retained, lease_starved); a gauge holds its value between lines.
+  health_vram_usage_mib = vram.valid ? static_cast<double>(vram.local_usage >> 20) : 0.0;
+  health_vram_budget_mib = vram.valid ? static_cast<double>(vram.local_budget >> 20) : 0.0;
+  health_unproven_mib = static_cast<double>(unproven_bytes >> 20);
+  // The every-queue lease is the proof only while the queue tracker is not
+  // live; with it live, retirement, the traces and F5 captures use the
+  // tracker's exact per-list proofs, and a queue that went idle (frame
+  // generation switched off, a copy queue done loading) starves a lease no
+  // consumer waits on.  The probe still prints STARVED; the ledger row that
+  // says "releases and F5 captures wait" enters only when they would.  Field:
+  // Forza Horizon 6 v8.0.2 and Code Vein II v8.0.1 entered it with
+  // `queues=4[idle2s=2]` and nothing retained (own_mib retired=0).
+  health_lease_starved = std::strcmp(probe, "STARVED") == 0
+                                 && !queue_tracking_active.load(std::memory_order_relaxed)
+                             ? 1.0
+                             : 0.0;
+  // What own_mib[live=] leaves out (rc5, additive, observe-only): live
+  // objects only, as live= is.  hist= the D3D12 NR slots' look-history pairs
+  // (2 x N x look::kHistoryBytesPerPixel: 190 MiB at a 4K NR grid, Detail
+  // stability Auto); present= the Present path's guide-capture sets, neutral
+  // guides and pre-FG stand-in and composite; bridge= the D3D11 bridge's
+  // shared twins (bridge[shared_mib=]) plus each set's unshared depth_stage;
+  // vk= the Vulkan path's worksets and look histories.  Sized as width x
+  // height x bytes per pixel, without the driver's placement padding that
+  // live= includes (0.5-3 %).  None of them holds the NR runtime's own
+  // memory, about 1 GB per NR feature at a 4K network (README).
+  const auto texture_bytes = [](uint32_t format, uint64_t width, uint32_t height) {
+    const auto api_format = static_cast<reshade::api::format>(format);
+    return static_cast<uint64_t>(reshade::api::format_slice_pitch(
+        api_format, reshade::api::format_row_pitch(api_format, static_cast<uint32_t>(width)),
+        height));
+  };
+  const auto d3d12_bytes = [&](ID3D12Resource* resource) -> uint64_t {
+    if (resource == nullptr) return 0;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+               ? desc.Width
+               : texture_bytes(desc.Format, desc.Width, desc.Height);
+  };
+  const auto d3d11_bytes = [&](ID3D11Texture2D* texture) -> uint64_t {
+    if (texture == nullptr) return 0;
+    D3D11_TEXTURE2D_DESC desc = {};
+    texture->GetDesc(&desc);
+    return texture_bytes(desc.Format, desc.Width, desc.Height);
+  };
   uint32_t live_slots = 0;
+  uint64_t hist_bytes = 0;
   for (const auto& [_, state] : features) {
     for (const auto& slot : state.slots) {
       if (slot.handle != nullptr) ++live_slots;
+      if (slot.look_history.buffers[0] != nullptr) {
+        hist_bytes += 2ull * slot.look_history.width * slot.look_history.height
+                      * look::kHistoryBytesPerPixel;
+      }
     }
   }
+  uint64_t present_bytes =
+      d3d12_bytes(present_prefg_hudless) + d3d12_bytes(present_prefg_compose.output);
+  for (const PresentGuideSet& set : present_guide_sets) {
+    present_bytes += d3d12_bytes(set.motion) + d3d12_bytes(set.depth)
+                     + d3d11_bytes(set.motion11) + d3d11_bytes(set.depth11);
+  }
+  for (const auto& [_, stream] : present_streams) {
+    present_bytes += d3d12_bytes(stream.neutral_motion) + d3d12_bytes(stream.neutral_depth)
+                     + d3d11_bytes(stream.neutral_motion11)
+                     + d3d11_bytes(stream.neutral_depth11);
+  }
+  uint64_t bridge_bytes = 0;
+  for (const auto& [_, set] : bridge_sets) bridge_bytes += set.bytes + d3d11_bytes(set.depth_stage);
+  uint64_t vk_bytes = 0;
+  for (const auto& [_, feature] : vk::features) {
+    if (feature.device == nullptr) continue;
+    const auto image_bytes = [&](reshade::api::resource image) -> uint64_t {
+      if (image.handle == 0) return 0;
+      const reshade::api::resource_desc desc = feature.device->get_resource_desc(image);
+      return texture_bytes(static_cast<uint32_t>(desc.texture.format), desc.texture.width,
+                           desc.texture.height);
+    };
+    for (const vk::Workset& workset : feature.worksets) {
+      for (const reshade::api::resource image : workset.images) vk_bytes += image_bytes(image);
+    }
+    for (const vk::LookHistoryVk& history : feature.look_history) {
+      for (const vk::LookHistoryImage& half : history.buffers) vk_bytes += image_bytes(half.image);
+    }
+  }
+  live_bytes_max = (std::max)(live_bytes_max, live_bytes);
 
   std::ostringstream line;
   line.setf(std::ios::fixed);
@@ -14578,10 +17769,26 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   }
   line << " own_mib[live=" << (live_bytes >> 20)
        << " retired=" << (retired_bytes >> 20)
-       << " unproven=" << (unproven_bytes >> 20) << "] worksets[live="
+       << " unproven=" << (unproven_bytes >> 20) << " hist=" << (hist_bytes >> 20)
+       << " present=" << (present_bytes >> 20) << " bridge=" << (bridge_bytes >> 20)
+       << " vk=" << (vk_bytes >> 20) << " live_max=" << (live_bytes_max >> 20)
+       << "] worksets[live="
        << worksets.size() << " orphan=" << orphans << " evicted="
-       << worksets_evicted << ' '
-       << worksets_text.str() << "] retired[ws="
+       << worksets_evicted << " recycled=" << worksets_recycled
+       << " idle_retired=" << worksets_idle_retired;
+  // v8.0.1: the game-is-leaving latch and the Keep release policy, so an
+  // abruptly-ending log states which retirement posture it died under.
+  if (const uint32_t quiesce_arms =
+          shutdown_quiesce_arms.load(std::memory_order_relaxed);
+      quiesce_arms != 0) {
+    line << " quiesce=" << quiesce_arms
+         << (shutdown_quiesce_latched.load(std::memory_order_relaxed) ? ":held"
+                                                                      : "");
+  }
+  if (workset_free_policy.load(std::memory_order_relaxed) != 0u) {
+    line << " policy=keep";
+  }
+  line << ' ' << worksets_text.str() << "] retired[ws="
        << retired_final_resources.size()
        << " nr=" << retired_nr_features.size()
        << " oldest_ticks=" << oldest_retired
@@ -14599,6 +17806,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
        << " unprovable=" << tracker.unprovable_submissions
        << " fallbacks=" << tracker.identity_fallbacks << " inert="
        << queue_detour_inert_submits.load(std::memory_order_relaxed)
+       << " late_leases=" << retired_late_leases
        << "] shadow[mode="
        << list_state_mode.load(std::memory_order_relaxed)
        // Command-list detours ENTERED this session, out of the ones
@@ -14639,11 +17847,18 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
        << " eval=" << ngx_eval_entries
        << " evalc=" << ngx_evalc_entries
        << " release=" << ngx_release_entries
+       << " over_live=" << features_created_over_live
+       // NGX calls through the detours that began while another thread was
+       // inside one (nvsdk_ngx.h: "NOT thread safe"), and game calls that
+       // waited ngx_serial::kGameWait and ran unserialized (ngx_serial.hpp).
+       << " overlap=" << ngx_serial::overlap.load(std::memory_order_relaxed)
+       << " serial_timeouts=" << ngx_serial::serial_timeouts.load(std::memory_order_relaxed)
        << (ngx_absent.empty() ? std::string() : (" absent=" + ngx_absent))
        << "] entries[create_list="
        << device_create_list_entries.load(std::memory_order_relaxed)
        << " submit=" << queue_submit_entries.load(std::memory_order_relaxed)
-       << ']' << foreign_text << ArgGateTelemetry() << BridgeTelemetry()
+       << ']' << foreign_text << blocks_text << ArgGateTelemetry() << BridgeTelemetry() << vk::Telemetry()
+       << hooks_text
        << " seen="
        << intercepted_evaluations.load(std::memory_order_relaxed)
        << " bypassed=" << bypassed_evaluations.load(std::memory_order_relaxed)
@@ -14652,6 +17867,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
        // still ran, but a non-zero here is the first thing to triage.
        << " hook_exceptions="
        << hook_exceptions.load(std::memory_order_relaxed)
+       // The SEH boundaries around the NR runtime's LoadLibraryW and the
+       // sl.common gateway (either could kill the game).  Nonzero: a fault
+       // was caught and routed to the degraded path the log names.
+       << " native_seh_faults="
+       << native_seh_faults.load(std::memory_order_relaxed)
        << " detour_contended="
        << renodx::utils::vtable::transaction_contended.load(
               std::memory_order_relaxed)
@@ -14696,17 +17916,21 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   const uint64_t look_traced = look_traced_passes.load(std::memory_order_relaxed);
   if (look_shaped != 0 || look_traced != 0) {
     line << " look[shaped=" << look_shaped
+         << " stability=" << look_stability_passes.load(std::memory_order_relaxed)
          << " transport=" << look_transport_passes.load(std::memory_order_relaxed)
          << " restarts=" << look_history_restarts.load(std::memory_order_relaxed)
+         << " recycled=" << look_motion_ring_recycled.load(std::memory_order_relaxed)
          << " ring_full=" << look_motion_ring_full.load(std::memory_order_relaxed)
          << " traced=" << look_traced << " published=" << edit_trace::Published()
          << " dropped=" << edit_trace::Dropped()
          << " unexecuted=" << edit_trace::Unexecuted()
          << " lease_starved=" << edit_trace::LeaseStarved() << ']';
   }
-  // NRGpuTimers' own delivery: a sample dropped or never executed is
-  // otherwise silent (the timers printed nothing from v6.1.1 to alpha45).
-  if (gpu_timers_enabled.load(std::memory_order_relaxed)) {
+  // The stage timers' own delivery (NRGpuTimers, NRCostMeter): a sample
+  // dropped or never executed is otherwise silent (the timers printed
+  // nothing from v6.1.1 to alpha45).
+  if (gpu_timers_enabled.load(std::memory_order_relaxed)
+      || cost_meter_enabled.load(std::memory_order_relaxed)) {
     line << " timers[published=" << gpu_timers::published_segments
          << " dropped=" << gpu_timers::dropped_segments
          << " unexecuted=" << gpu_timers::unexecuted_segments
@@ -14715,7 +17939,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   // Feed v2 (NRFeedMode), once it has run a frame: frames on the exposure-
   // texture feed, frames fed at a fixed 1 (pre-exposed), exposure view ring
   // entries recycled for a new texture, and texture frames that held the
-  // last scale because no ring entry was provably idle.
+  // last scale because no ring entry was provably idle.  Then Auto's range
+  // guard, from the always-on probe (norm_trace.hpp guard_probe, one sample
+  // per 8 presents): samples read, samples on v1's divisor (so texture= is
+  // not all the game's exposure: guard_v1/guard_sampled of it is the meter),
+  // engage transitions, and samples lost.
   const uint64_t feed_texture = feed_texture_frames.load(std::memory_order_relaxed);
   const uint64_t feed_fixed = feed_fixed_frames.load(std::memory_order_relaxed);
   if (feed_texture != 0 || feed_fixed != 0) {
@@ -14723,11 +17951,131 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
          << " recycled="
          << feed_exposure_ring_recycled.load(std::memory_order_relaxed)
          << " ring_full=" << feed_exposure_ring_full.load(std::memory_order_relaxed)
+         << " guard_sampled=" << norm_trace::guard_probe::sampled
+         << " guard_v1=" << norm_trace::guard_probe::guarded
+         << " guard_engaged=" << norm_trace::guard_probe::engaged
+         << " guard_lost=" << norm_trace::guard_probe::lost << ']';
+  }
+  // The guide contract (ReportGuideContract), once any decision was taken
+  // that differs from a plain render-resolution, full-output contract.
+  const uint64_t guide_counts[] = {
+      guide_mv_display_frames.load(std::memory_order_relaxed),
+      guide_mv_contradiction_frames.load(std::memory_order_relaxed),
+      guide_mv_scale_absent_frames.load(std::memory_order_relaxed),
+      guide_mv_scale_invalid_frames.load(std::memory_order_relaxed),
+      guide_out_rect_frames.load(std::memory_order_relaxed),
+      guide_out_rect_clamped_frames.load(std::memory_order_relaxed),
+      guide_out_declared_disagree.load(std::memory_order_relaxed),
+      guide_exposure_unreadable_frames.load(std::memory_order_relaxed),
+      guide_mv_jittered_frames.load(std::memory_order_relaxed),
+      guide_mv_window_outside_frames.load(std::memory_order_relaxed),
+      guide_depth_window_outside_frames.load(std::memory_order_relaxed)};
+  if (std::any_of(std::begin(guide_counts), std::end(guide_counts),
+                  [](uint64_t count) { return count != 0; })) {
+    line << " guide[mv_display=" << guide_counts[0]
+         << " mv_contradiction=" << guide_counts[1]
+         << " mv_scale_absent=" << guide_counts[2]
+         << " mv_scale_invalid=" << guide_counts[3] << " out_rect=" << guide_counts[4]
+         << " out_rect_clamped=" << guide_counts[5]
+         << " out_declared_disagree=" << guide_counts[6]
+         << " exposure_unreadable=" << guide_counts[7]
+         << " mv_jittered=" << guide_counts[8]
+         << " mv_window_outside=" << guide_counts[9]
+         << " depth_window_outside=" << guide_counts[10] << ']';
+  }
+  // The Present hook point (present_path.hpp), once a present took it:
+  // presents seen, NR runs on captured and on neutral guides, captures and
+  // the ones skipped busy, queue waits on a capture's submission, presents
+  // that passed over a capture still in flight on another queue, the
+  // evaluates that ran the Upscaled hook point instead (presents starved,
+  // swapchain unusable), and presents per game frame over the last second.
+  // v8.0.3: the frame generation multiplier and its verdict changes, the
+  // presents of a running stream that went out without NR (gaps: the
+  // flicker), ring slot waits and their timeouts, and history resets.
+  if (const uint64_t present_seen = present_frames_seen.load(std::memory_order_relaxed);
+      present_seen != 0) {
+    line << " present[seen=" << present_seen
+         << " real=" << present_guides_real.load(std::memory_order_relaxed)
+         << " neutral=" << present_guides_neutral.load(std::memory_order_relaxed)
+         << " captures=" << present_captures.load(std::memory_order_relaxed)
+         << " capture_busy=" << present_capture_busy.load(std::memory_order_relaxed)
+         << " waits=" << present_guide_waits.load(std::memory_order_relaxed)
+         << " in_flight=" << present_guides_in_flight.load(std::memory_order_relaxed)
+         << " starved=" << present_starved_fallbacks.load(std::memory_order_relaxed)
+         << " unusable=" << present_format_fallbacks.load(std::memory_order_relaxed)
+         << " ngx_busy=" << ngx_serial::present_busy.load(std::memory_order_relaxed)
+         << " ngx_retried=" << ngx_serial::present_retried.load(std::memory_order_relaxed)
+         << " cadence=" << present_cadence.load(std::memory_order_relaxed)
+         << " fg=" << present_fg_multiplier.load(std::memory_order_relaxed)
+         << " fg_flips=" << present_fg_flips.load(std::memory_order_relaxed)
+         << " gaps=" << present_gaps.load(std::memory_order_relaxed)
+         << " slot_waits=" << present_slot_waits.load(std::memory_order_relaxed)
+         << " slot_timeouts=" << present_slot_timeouts.load(std::memory_order_relaxed)
+         << " resets=" << present_history_resets.load(std::memory_order_relaxed)
+         // v8.0.4 (NRPresentPreFg): game frames NR ran on before DLSS-G, its
+         // NR passes there, DLSS-G evaluates seen, and the ones it could not
+         // serve (their presents ran NR instead).
+         << " prefg=" << present_prefg_frames.load(std::memory_order_relaxed)
+         << " prefg_passes=" << present_prefg_passes.load(std::memory_order_relaxed)
+         << " prefg_evaluates=" << present_prefg_evaluates.load(std::memory_order_relaxed)
+         << " prefg_fallbacks=" << present_prefg_fallbacks.load(std::memory_order_relaxed)
+         // v8.1.0: served game frames that ran two NR passes instead of the
+         // HUD composite, and the composite's latest HUD share (1/1000).
+         << " prefg_two_pass=" << present_prefg_two_pass.load(std::memory_order_relaxed)
+         << " prefg_hud_permille=" << present_prefg_hud_permille.load(std::memory_order_relaxed)
+         // v8.5.0-rc4: the frames above the HUD share that took the residual.
+         << " prefg_residual=" << present_prefg_residual.load(std::memory_order_relaxed)
+         // v8.5.0-rc2, observe-only: served frames with a HUD-less in another
+         // storage format, on a compute list, and beside other swapchains.
+         << " prefg_mixed_format=" << present_prefg_mixed_format.load(std::memory_order_relaxed)
+         << " prefg_compute=" << present_prefg_compute.load(std::memory_order_relaxed)
+         << " prefg_multi_stream=" << present_prefg_multi_stream.load(std::memory_order_relaxed)
+         // v8.5.0-rc5: served frames whose swapchain had another device face
+         // than DLSS-G's frame, and the evaluates that ran the Upscaled hook
+         // point because pre-FG could not serve frame generation.
+         << " prefg_foreign_face=" << present_prefg_foreign_face.load(std::memory_order_relaxed)
+         << " prefg_upscaled=" << present_prefg_upscaled.load(std::memory_order_relaxed)
          << ']';
   }
-  if (const auto count = streamline_internal_callbacks.load(std::memory_order_relaxed);
-      count != 0) {
-    line << " sl_internal_callbacks=" << count;
+  // DATA-12: evaluates that carried other create flags than the feature's.
+  if (const uint64_t disagree = create_flags_disagree.load(std::memory_order_relaxed);
+      disagree != 0) {
+    line << " create_flags_disagree=" << disagree;
+  }
+  // Releases and teardowns that ran on less than an exact proof (rc11), once
+  // any happened.  nr_on_lease: NR features retired with no live tracker.
+  if (nr_features_retired_on_lease != 0) {
+    line << " lifecycle[nr_on_lease=" << nr_features_retired_on_lease << ']';
+  }
+  // Swapchain teardowns an evaluate withdrew while Shutdown drained (TIME-10),
+  // releases for a game on a new device on a replayable proof (LIFE-08) or an
+  // aged pending one (TIME-07), teardowns that kept NR state because its
+  // submitted work was not proven complete (v8, TIME-12), and the foreign
+  // route's deferred last-feature teardowns: armed, cancelled by a recreate,
+  // run by a present (TIME-12 b).
+  if (const uint64_t drain_resumes = teardown_resumes_in_drain.load(),
+      replayable = teardown_replayable_releases.load(),
+      abandoned = teardown_abandoned_releases.load(),
+      unproven = teardown_unproven.load(),
+      foreign_arms = foreign_teardown_arms.load(),
+      foreign_cancels = foreign_teardown_cancels.load(),
+      foreign_runs = foreign_teardown_runs.load();
+      drain_resumes + replayable + abandoned + unproven + foreign_arms != 0) {
+    line << " teardown[drain_resumes=" << drain_resumes
+         << " replayable_release=" << replayable
+         << " abandoned_release=" << abandoned
+         << " unproven_kept=" << unproven
+         << " foreign_arms=" << foreign_arms
+         << " foreign_cancels=" << foreign_cancels
+         << " foreign_runs=" << foreign_runs << ']';
+  }
+  // Screenshots that did not deliver, and buffer sets waiting for a proof.
+  if (const uint64_t cancelled = screenshot::internal::captures_cancelled.load(),
+      unexecuted = screenshot::internal::captures_unexecuted.load(),
+      retained = screenshot::internal::retained_sets.load();
+      cancelled + unexecuted + retained != 0) {
+    line << " screenshot[cancelled=" << cancelled << " unexecuted=" << unexecuted
+         << " retained=" << retained << ']';
   }
   // What the game sent this window (GameWindow).
   if (game_window.frames != 0) {
@@ -14744,24 +18092,58 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   {
     std::ostringstream settings;
     settings << "NR effective settings: enabled=" << enabled.load()
+             << " disable_release=" << disable_release_mode.load()
              << " intensity=" << intensity.load() << " passes=" << stack_passes.load()
              << " chained_history=" << chained_temporal_history.load() << " path="
-             << (!nr_before_upscale.load() ? "after"
-                 : logged_pre_sr_rr.load() ? "pre-SR (after for RR)"
-                                           : "pre-SR")
+             << (PresentHookServes()               ? "present"
+                 : !nr_before_upscale.load()       ? "after"
+                 : logged_pre_sr_rr.load()         ? "pre-SR (after for RR)"
+                                                   : "pre-SR")
              << " resolution_scale=" << nr_resolution_scale.load()
-             << " foveation=" << nr_foveation.load() << ':' << nr_foveation_width.load()
-             << 'x' << nr_foveation_height.load() << '/' << nr_foveation_falloff.load()
-             << '/' << nr_foveation_edge.load()
              << " follow_input=" << nr_follow_input_res.load()
+             << " output_rect=" << nr_output_rect.load()
              << " look=" << look_mode.load() << " stabilize=" << look_stabilize.load()
-             << " upsample=" << look_upsample.load() << " codec=" << codec_mode.load()
+             // As text: through v8.0.1 the stored 0 was Classic (look_stage.hpp).
+             << " upsample="
+             << (look_upsample.load() == look::kUpsampleAuto         ? "auto"
+                 : look_upsample.load() == look::kUpsampleEdgeAware ? "edge-aware"
+                 : look_upsample.load() == look::kUpsampleAreaInput ? "edge-aware-area"
+                                                                     : "classic")
+             << " codec=" << codec_mode.load()
+             << " display_pedestal=" << display_pedestal.load()
+             << " sdr_black_restore=" << sdr_black_restore.load()
              << " feed=" << feed_mode.load() << " governor=" << norm_governor.load();
+    if (hook_point.load() == kHookPresent) {
+      settings << " present_guides=" << present_guides.load()
+               << " present_encoding=" << present_encoding.load()
+               << " present_white=" << present_white_nits.load()
+               << " present_white_source=" << present_white_source.load()
+               << " present_ui_correction=" << present_ui_correction.load()
+               << " present_frames=" << present_frames.load()
+               << " present_pre_fg=" << present_pre_fg.load()
+               << " present_pre_fg_contract=" << present_pre_fg_contract.load()
+               << " present_fg_source=" << present_fg_source.load();
+    }
     static std::string logged_settings;
     if (settings.str() != logged_settings) {
       logged_settings = settings.str();
       Log(reshade::log::level::info, logged_settings);
     }
+  }
+  // NR's cost (NRCostMeter) in the words the panel shows, on the same
+  // cadence: a report's log says what NR cost that session's frame rate.
+  // gpu_ms is per NR evaluate since rc5 (per present before); present_ms is
+  // the old per-present figure, share its part of frame_ms.
+  if (const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed); gpu_ms > 0.f) {
+    const float present_ms = nr_cost_present_ms.load(std::memory_order_relaxed);
+    const float frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
+    char text[256];
+    ui::FormatNrCost(text, sizeof(text), gpu_ms, present_ms, frame_ms, false);
+    char cost[400];
+    std::snprintf(cost, sizeof(cost),
+                  "NR cost: gpu_ms=%.2f frame_ms=%.2f share=%.3f present_ms=%.2f | %s", gpu_ms,
+                  frame_ms, present_ms / frame_ms, present_ms, text);
+    Log(reshade::log::level::info, cost);
   }
   {
     std::lock_guard<std::mutex> lock(last_telemetry_mutex);
@@ -14771,9 +18153,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false) {
   // a session answers "is NR running" without the reader deriving it from
   // fifteen counters.
   EmitNrVerdict("interval");
+  EmitHealthSummary();
 
   telemetry_pacing = {};
   game_window = {};
+  live_bytes_max = live_bytes;
   telemetry_window_start_ns = now_ns;
   telemetry_window_ticks = 0;
   telemetry_window_start_evals = evals;
@@ -14808,27 +18192,145 @@ inline void SweepListShadowsOncePerSecond() {
 // meters, and drain any settled capture (atomic fast path when idle; no QI,
 // no fence, no file IO).  Must not be called with runtime_mutex held.
 // `present_ns` is the present's timestamp, 0 for an NGX-driven tick.
-inline void RunLifecycleTick(int64_t present_ns) {
+//
+// The present never waits for runtime_mutex (rc11, TIME-06).  ReShade calls
+// OnPresent holding its lock on the present queue (D3D12), which that
+// queue's ExecuteCommandLists takes too, so a present blocked here stalled
+// every game thread submitting to the queue for as long as an evaluate held
+// runtime_mutex - an NR feature create is 100-250 ms, and SH2 logged a
+// 285 ms wait.  A present that finds the lock held owes its tick instead
+// (lifecycle_tick_owed_ns, counted in locks[present_deferred=]), and the
+// next outermost game evaluate pays it before its admission
+// (NgxLifecycleTick), or the next present that gets the lock runs it merged
+// with its own.  Nothing in the tick needs the present thread.
+inline std::atomic<int64_t> lifecycle_tick_owed_ns{0};
+
+// The game-is-leaving latch (v8.0.1, the 2026-09-25 RTX 5090 crash report).
+// Both logged faults ended with NR retiring/releasing a hundreds-of-MiB
+// workset and creating its successor seconds before the process exited with
+// NO teardown (no shutdown verdict, no unhook lines); the display died one to
+// three minutes later.  The v8 proof-gated Shutdown never ran - what ran was
+// the runtime retirement machinery, driven in fault B by the NGX starvation
+// ticks through the game's own shutdown.  While the shutdown signature is
+// present - a pending swapchain teardown, or present events starved while NGX
+// evaluates continue together with a fresh game history-Reset burst (the
+// engines' exit-time pattern) - workset retirement and retired-resource
+// releases are held: nothing is freed on the way out of a process the OS is
+// about to reclaim whole.  The latch is hold-only: evaluates, workset
+// creation and in-place recycling keep running, so a false arm costs memory
+// for seconds, never function.  A present at a healthy cadence (a gap under
+// kQuiesceHealthyPresentNs) clears it; a recovery present after a starvation
+// does not, because fault B's shutdown trickled single presents between
+// starved windows.  Ini-only kill switch: NRShutdownQuiesce=0 restores the
+// unlatched retirement behavior.  State and constants sit with the
+// starvation constants; counted in telemetry as worksets[... quiesce=N].
+inline uint32_t shutdown_quiesce_logged = 0;
+
+// Called at the top of every lifecycle tick under runtime_mutex.  Caller
+// holds runtime_mutex.
+inline void UpdateShutdownQuiesce(bool from_present, int64_t present_ns) {
+  static int64_t previous_present_ns = 0;
+  if (from_present && present_ns != 0) {
+    const bool healthy_cadence =
+        previous_present_ns == 0
+        || present_ns - previous_present_ns < kQuiesceHealthyPresentNs;
+    if (healthy_cadence
+        && shutdown_quiesce_latched.exchange(false, std::memory_order_relaxed)) {
+      Log(reshade::log::level::info,
+          "NR quiesce released: presents are flowing again; workset"
+          " retirement and releases resume");
+    }
+    previous_present_ns = present_ns;
+  }
+  if (!shutdown_quiesce_enabled.load(std::memory_order_relaxed)) return;
+  if (shutdown_quiesce_latched.load(std::memory_order_relaxed)) return;
+  const int64_t now_ns = SteadyNowNs();
+  const bool reset_recent =
+      last_game_reset_ns != 0
+      && now_ns - last_game_reset_ns < kQuiesceResetWindowNs;
+  const int64_t last_present =
+      last_present_steady_ns.load(std::memory_order_relaxed);
+  const bool starved =
+      last_present != 0
+      && now_ns - last_present >= kPresentStarvationNs
+      && evaluates_since_present.load(std::memory_order_relaxed)
+             >= kPresentStarvationEvaluates;
+  if (!teardown_pending.load(std::memory_order_acquire)
+      && !(reset_recent
+           && (synthetic_tick_active.load(std::memory_order_relaxed)
+               || starved))) {
+    return;
+  }
+  shutdown_quiesce_latched.store(true, std::memory_order_relaxed);
+  shutdown_quiesce_arms.fetch_add(1, std::memory_order_relaxed);
+  if (shutdown_quiesce_logged < 4) {
+    ++shutdown_quiesce_logged;
+    Log(reshade::log::level::info,
+        "NR quiesce: the game is leaving (presents starved while NGX"
+        " evaluates continue, with a fresh history-reset burst); workset"
+        " retirement and releases are held until the process exits - the"
+        " teardown proof-gated release (KEPT, not released) covers what"
+        " follows, this covers the window before it");
+  }
+}
+
+inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
+  std::optional<BridgeDeviceLock> retirement_device_lock;
+  std::optional<ngx_serial::PresentTurn> retirement_turn;
+  if (nr_retirement_pending.load(std::memory_order_relaxed)) {
+    retirement_device_lock.emplace();
+    retirement_turn.emplace(/*force=*/true);
+  }
   uint64_t generation = 0;
   {
-    RuntimeLock lock(runtime_mutex);
+    RuntimeTryLock lock(runtime_mutex);
+    if (!lock.owns_lock()) {
+      if (from_present) {
+        lifecycle_tick_owed_ns.store(present_ns, std::memory_order_relaxed);
+        runtime_lock_present_deferred.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      lock.lock();
+    }
+    // A merged tick: the deferred present's pacing sample would span two
+    // frames, so this present starts the next one instead.
+    if (from_present
+        && lifecycle_tick_owed_ns.exchange(0, std::memory_order_relaxed) != 0) {
+      telemetry_previous_present_ns = 0;
+    }
     generation = ++present_generation;
     processed_outputs.clear();
-    streamline_viewports.clear();
+    // Streamline tags are NOT dropped here: a present can fall between a
+    // tag and its evaluate (DLSS-G's pacer presents 2-4 times a frame), and
+    // frame-indexed tags age out by frame (StreamlineViewportState).
     streamline_tag_mask_this_present.store(0, std::memory_order_relaxed);
     streamline_tag_max_batch.store(0, std::memory_order_relaxed);
     SettleRetiredQueueFences();
-    RetireSupersededWorksets(SteadyNowNs());
-    DrainRetiredResources();
-    gpu_timers::Poll(queue_tracking_active.load());
+    UpdateShutdownQuiesce(from_present, present_ns);
+    // Keep policy (NRWorksetFreePolicy=1) and the quiesce latch both hold:
+    // no idle retirement, no retired-resource releases at runtime - see the
+    // comments at their definitions.  SettleRetiredQueueFences still runs
+    // above: it settles destroyed queues' fences, frees nothing, and a
+    // pending lease left unsettled would block the recycle fast path.
+    if (workset_free_policy.load(std::memory_order_relaxed) == 0u
+        && !shutdown_quiesce_latched.load(std::memory_order_relaxed)
+        && (enabled.load(std::memory_order_relaxed)
+            || disable_release_mode.load(std::memory_order_relaxed) == 0u)) {
+      RetireSupersededWorksets(SteadyNowNs());
+      DrainRetiredResources(retirement_turn.has_value() && retirement_turn->owns());
+    }
+    gpu_timers::Poll(queue_tracking_active.load(), gpu_timers_enabled.load());
     norm_trace::Poll(queue_tracking_active.load());
     edit_trace::Poll(queue_tracking_active.load());
+    double interval_ms = 0.0;
     if (present_ns != 0) {
       if (telemetry_previous_present_ns != 0) {
-        telemetry_pacing.Add((present_ns - telemetry_previous_present_ns) / 1e6);
+        interval_ms = (present_ns - telemetry_previous_present_ns) / 1e6;
+        telemetry_pacing.Add(interval_ms);
       }
       telemetry_previous_present_ns = present_ns;
     }
+    TickNrCost(present_ns != 0 ? present_ns : SteadyNowNs(), interval_ms);
     ++telemetry_window_ticks;
     EmitTelemetry(present_ns != 0 ? present_ns : SteadyNowNs());
     // The verdict is emitted the moment engagement changes, not only on the
@@ -14843,27 +18345,47 @@ inline void RunLifecycleTick(int64_t present_ns) {
     } else if (nr_on_since_ns.load(std::memory_order_relaxed) == 0) {
       nr_on_since_ns.store(tick_ns, std::memory_order_relaxed);
     }
+    // Before the card, which counts the issues it publishes.
+    TickHealth(verdict, tick_ns, present_ns != 0);
     MaybeEmitStatusCard(verdict, tick_ns);
   }
+  retirement_turn.reset();
+  retirement_device_lock.reset();
   SweepListShadowsOncePerSecond();
   PollHotkeys();
-  screenshot::OnPresent(generation);
+  screenshot::OnPresent(generation,
+                        queue_tracking_active.load(std::memory_order_acquire));
 }
 
 // Present-starvation fallback: when present events stop while NGX keeps
 // evaluating once per frame, evaluate entry becomes the real frame cadence,
 // so the lifecycle re-keys onto it.  No-op while presents flow (gated on a
-// 250 ms present gap); install attempts stay present-only because they need
+// 250 ms present gap AND 8 evaluates without a present, so a hitch is not
+// starvation); install attempts stay present-only because they need
 // the present's queue, and a session that starves mid-run already installed
 // them while presents were flowing.  Call only from an OUTERMOST game
 // evaluate (not InsideDirectCall(), not a nested C-wrapper re-entry): our
 // internal NR evaluates run under runtime_mutex, which this would re-lock.
 inline void NgxLifecycleTick() {
   if (shutting_down.load(std::memory_order_acquire)) return;
+  // A present deferred its tick (RunLifecycleTick): paid here, before this
+  // evaluate's admission.
+  if (lifecycle_tick_owed_ns.load(std::memory_order_relaxed) != 0) {
+    const int64_t owed =
+        lifecycle_tick_owed_ns.exchange(0, std::memory_order_relaxed);
+    if (owed != 0) {
+      RunLifecycleTick(owed, false);
+      return;
+    }
+  }
   const int64_t now_ns = SteadyNowNs();
   const int64_t last_present =
       last_present_steady_ns.load(std::memory_order_relaxed);
-  if (last_present != 0 && now_ns - last_present < kPresentStarvationNs) {
+  const uint32_t unpresented =
+      evaluates_since_present.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (last_present != 0
+      && (now_ns - last_present < kPresentStarvationNs
+          || unpresented < kPresentStarvationEvaluates)) {
     return;
   }
   int64_t expected = last_synthetic_tick_ns.load(std::memory_order_relaxed);
@@ -14880,12 +18402,111 @@ inline void NgxLifecycleTick() {
         " per-frame lifecycle (hotkeys, captures, retirement) from"
         " NGX evaluate ticks");
   }
-  RunLifecycleTick(0);
+  RunLifecycleTick(0, false);
+}
+
+// The effect runtime census the overlay listeners are changed under (see
+// OnPresent).  ReShade raises these on the thread that creates or resets the
+// runtime, before its first overlay pass and before it is deleted.
+inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
+  std::scoped_lock lock(overlay_listener_mutex);
+  live_effect_runtimes.push_back(runtime);
+}
+
+inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
+  std::scoped_lock lock(overlay_listener_mutex);
+  std::erase(live_effect_runtimes, runtime);
+}
+
+// Explicit-off cleanup runs only on Present, never inside a game's NGX
+// evaluate. The device -> NGX -> runtime lock order also covers the D3D11
+// bridge. A forced serial epoch keeps new game calls protected at Upscaled
+// and Render while cleanup retries; OnPresent's normal Present-only arming
+// cannot lower it. Every wait precedes runtime_mutex, and GPU proof is polled.
+inline void ServiceDisabledNr() {
+  if (!ngx_serial::retirement_armed.load(std::memory_order_acquire)
+      && (enabled.load(std::memory_order_acquire)
+              ? !disabled_resources_released.load(std::memory_order_relaxed)
+              : disabled_resources_released.load(std::memory_order_relaxed)
+                    || disable_release_mode.load(std::memory_order_relaxed) == 0u
+                    || workset_free_policy.load(std::memory_order_relaxed) != 0u)) {
+    return;
+  }
+  const CallbackScope callback_scope;
+  if (!callback_scope) return;
+  const BridgeDeviceLock device_lock;
+  ngx_serial::retirement_armed.store(true, std::memory_order_release);
+  const ngx_serial::PresentTurn ngx_turn;
+  if (!ngx_turn.owns()) return;
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()) return;
+  if (enabled.load(std::memory_order_acquire)) {
+    disabled_resources_released.store(false, std::memory_order_relaxed);
+    ngx_serial::retirement_armed.store(false, std::memory_order_release);
+    return;
+  }
+  if (disable_release_mode.load(std::memory_order_relaxed) == 0u
+      || workset_free_policy.load(std::memory_order_relaxed) != 0u) {
+    ngx_serial::retirement_armed.store(false, std::memory_order_release);
+    return;
+  }
+  // Nothing to release in a never-engaged or Vulkan-only session. Vulkan
+  // features have no equivalent recording proof and keep their normal
+  // game-feature-release/device-teardown lifetime.
+  if (worksets.empty() && retired_final_resources.empty()
+      && active_features.load(std::memory_order_relaxed) == 0u
+      && retired_nr_features.empty() && present_ring.device == nullptr
+      && present_streams.empty()) {
+    disabled_resources_released.store(true, std::memory_order_relaxed);
+    ngx_serial::retirement_armed.store(false, std::memory_order_release);
+    return;
+  }
+  if (shutdown_quiesce_latched.load(std::memory_order_relaxed)
+      || !queue_tracking_active.load(std::memory_order_acquire)) {
+    return;
+  }
+  // The D3D11 bridge's lists also belong to the addon. Discard their old
+  // recordings only after its private completion fence, while keeping the
+  // ring reusable. A failed bridge queue never licenses an off-time release.
+  if (bridge_device_live.load(std::memory_order_acquire)) {
+    if (bridge_state.load(std::memory_order_acquire) != BridgeState::kUp
+        || bridge.fence_done12 == nullptr
+        || bridge.fence_done12->GetCompletedValue()
+               < bridge_submitted_value.load(std::memory_order_acquire)) {
+      return;
+    }
+    for (BridgeSlot& slot : bridge.ring) {
+      if (slot.list == nullptr || slot.value == 0) continue;
+      if (FAILED(slot.allocator->Reset())
+          || FAILED(slot.list->Reset(slot.allocator, nullptr))) {
+        return;
+      }
+      submission::OnCommandListReset(slot.list);
+      if (FAILED(slot.list->Close())) return;
+      slot.value = 0;
+    }
+  }
+  if (!ReleasePresentRing()
+      || TeardownProof() != submission::RecordedWork::kComplete) return;
+  // The addon owns the Present recordings and can discard them after their
+  // fence; a game's completed but replayable recording NEVER passes this
+  // proof. No age, CPU present count or abandoned-device rule can free it.
+  if (!ReleasePresentPath()) return;
+  ReleaseFeatureStates();
+  ReleaseAllWorksets();
+  FlushRetiredResources();
+  ReleaseCodecPipeline();
+  disabled_resources_released.store(true, std::memory_order_relaxed);
+  Log(reshade::log::level::info,
+      "NR off: Direct3D 12 NR features and working surfaces released after"
+      " completed, closed recording proof; runtime and hooks kept for"
+      " re-enable (NRDisableRelease=1)");
+  ngx_serial::retirement_armed.store(false, std::memory_order_release);
 }
 
 inline void OnPresent(
     reshade::api::command_queue* queue,
-    reshade::api::swapchain*,
+    reshade::api::swapchain* swapchain,
     const reshade::api::rect*,
     const reshade::api::rect*,
     uint32_t,
@@ -14906,7 +18527,10 @@ inline void OnPresent(
                  == reshade::api::device_api::d3d12) {
         d3d12_present_seen.store(true, std::memory_order_relaxed);
       } else {
-        other_api_seen.store(true, std::memory_order_relaxed);
+        (present_device->get_api() == reshade::api::device_api::vulkan
+             ? vulkan_present_seen
+             : other_api_seen)
+            .store(true, std::memory_order_relaxed);
       }
     }
   }
@@ -14916,21 +18540,73 @@ inline void OnPresent(
   if (teardown_pending.load(std::memory_order_acquire)) {
     GuardHook([] { ServicePendingTeardown(); });
   }
+  // The foreign route's deferred last-feature teardown (TIME-12 b), on the
+  // first D3D11 present once its delay has passed with no DLSS create.
+  if (int64_t due = foreign_teardown_due_ns.load(std::memory_order_acquire);
+      due != 0 && SteadyNowNs() >= due && queue != nullptr
+      && queue->get_device() != nullptr
+      && queue->get_device()->get_api() == reshade::api::device_api::d3d11
+      && foreign_teardown_due_ns.compare_exchange_strong(
+          due, 0, std::memory_order_acq_rel)
+      && direct_device != nullptr) {
+    GuardHook([] {
+      if (foreign_teardown_runs.fetch_add(1, std::memory_order_relaxed) + 1
+          <= kForeignTeardownLogCap) {
+        Log(reshade::log::level::info,
+            "the foreign session's tool created no DLSS feature for 2 s after"
+            " its last release; releasing NR state for re-arm");
+      }
+      if (Shutdown()) {
+        RuntimeLock lock(runtime_mutex);
+        screenshot::AbortPending();
+      }
+    });
+  }
   debug::TouchPresent();
+  lastgasp::MarkOnce("present:armed");
   const int64_t present_ns = SteadyNowNs();
   last_present_steady_ns.store(present_ns, std::memory_order_relaxed);
+  evaluates_since_present.store(0, std::memory_order_relaxed);
   if (synthetic_tick_active.exchange(false, std::memory_order_relaxed)) {
     debug::Mark("lifecycle:present-resumed");
     Log(
         reshade::log::level::info,
         "present events resumed; NGX-driven lifecycle ticks retired");
   }
-  RunLifecycleTick(present_ns);
+  RunLifecycleTick(present_ns, true);
+  GuardHook([] { ServiceDisabledNr(); });
   // Listen for ReShade's overlay pass only while a listener has work: U4's
   // HUD while a pill or toast is due, the hotkey reader while the overlay is
-  // open.  Here and nowhere else: ReShade walks its listener list unlocked,
-  // and this is the present thread, just before that walk.
-  {
+  // open.  (Registered for good, the listeners would cost every present an
+  // ImGui frame: ReShade skips the GUI pass only while no reshade_overlay
+  // listener exists, runtime_gui.cpp.)
+  //
+  // ReShade walks that listener list without a lock, on each effect
+  // runtime's own present thread, and registering or unregistering changes
+  // it without a lock too (addon_manager.cpp, ReShadeRegisterEventForAddon:
+  // a push_back that can reallocate under the walk).  So the list changes
+  // only where no other thread can be walking it: with no effect runtime
+  // live, or with exactly one and on the present of that runtime's own
+  // swapchain - the thread that walks it next.  The runtime count moves
+  // under the same mutex, so a second runtime cannot start walking while a
+  // change is under way.  With two or more live the listeners keep the state
+  // they have (each callback checks its own condition, so a registration
+  // left behind draws nothing it should not) and the present is counted.
+  // Until rc11 the change ran on whichever thread presented.
+  std::unique_lock overlay_lock(overlay_listener_mutex);
+  if (live_effect_runtimes.size() > 1) {
+    hook_surface.overlay_frozen.fetch_add(1, std::memory_order_relaxed);
+    if (!logged_overlay_frozen.exchange(true, std::memory_order_relaxed)) {
+      Log(reshade::log::level::info,
+          std::to_string(live_effect_runtimes.size())
+              + " ReShade effect runtimes are live (a second window or swap"
+                " chain); the status HUD, the overlay hotkeys and the window"
+                " dock keep their current state until only one is left");
+    }
+  } else if (live_effect_runtimes.empty()
+             || (swapchain != nullptr
+                 && live_effect_runtimes.front()->get_hwnd()
+                        == swapchain->get_hwnd())) {
     const auto listen = [](std::atomic_bool* listening, bool due,
                            void (*callback)(reshade::api::effect_runtime*)) {
       if (listening->exchange(due, std::memory_order_relaxed) == due) return;
@@ -14946,7 +18622,8 @@ inline void OnPresent(
     listen(&hud_listening,
            !overlay_open
                && (hud_pill.load(std::memory_order_relaxed)
-                   || present_ns < hud_toast_until_ns.load(std::memory_order_relaxed)),
+                   || present_ns < hud_toast_until_ns.load(std::memory_order_relaxed)
+                   || present_ns < health_notice_until_ns.load(std::memory_order_relaxed)),
            OnHudOverlay);
     listen(&hotkeys_listening, overlay_open, OnOverlayHotkeys);
     // A dock whose tab-select frame never came (the overlay closed first)
@@ -14962,6 +18639,7 @@ inline void OnPresent(
                    || overlay_dock_step.load(std::memory_order_relaxed) == 1),
            OnDockOverlayWindow);
   }
+  overlay_lock.unlock();
   InstallHooks();
   InstallStreamlineHooks();
   // The present path is already the addon's designated place for loader work
@@ -15002,7 +18680,15 @@ inline void OnPresent(
               && (intercepted_creates.load(std::memory_order_relaxed) != 0
                   || intercepted_evaluations.load(std::memory_order_relaxed)
                          != 0)))) {
-    PrimeNgxLoaderSymbols();
+    // Only a D3D12 presenting queue names the adapter NR will run on; a
+    // D3D11 queue's device would be the wrong identity for a D3D12 runtime.
+    reshade::api::device* const prime_api_device =
+        queue != nullptr ? queue->get_device() : nullptr;
+    PrimeNgxLoaderSymbols(
+        prime_api_device != nullptr
+                && prime_api_device->get_api() == reshade::api::device_api::d3d12
+            ? reinterpret_cast<ID3D12Device*>(prime_api_device->get_native())
+            : nullptr);
   }
   // Streamline auto-escalation (see streamline_escalation_deficits): polled
   // on a slow cadence so the present path stays cheap; GetModuleHandleW
@@ -15054,6 +18740,27 @@ inline void OnPresent(
             reinterpret_cast<ID3D12Device*>(api_device->get_native()));
       }
     }
+  }
+  // A game can stop sending DLSS/RR evaluates after startup while its
+  // DLSS-G evaluations keep arriving (CONTROL Resonant's report: 2 NR
+  // frames, then thousands of FG-only evaluations). Use the existing Present
+  // path while that stream is absent, and return to inline on its next
+  // successful evaluate. The setting can retain the old inline-only policy.
+  const bool fg_fallback = UpdateAutoFgFallback(queue, swapchain);
+  // The Present hook point (NRHookPoint=2): NR on this present's back
+  // buffer, here - after the queue detour's install above, before ReShade's
+  // effects and overlay, which run after this event returns.  Every present
+  // arms or disarms the NGX serialization first (ngx_serial.hpp): stored
+  // before RunPresentPath's turn reads unlocked_in_flight, so a game call
+  // either saw it armed and locked, or is counted and drained.
+  ngx_serial::armed.store(PresentHookServes());
+  GuardHook([&] { RunPresentPath(queue, swapchain, fg_fallback); });
+  // And the present ends here: its own NR work (an NR feature create runs
+  // 250-600 ms) is not a gap in presents.  Stamped at entry only, the first
+  // NRPresentGuides=Required run tripped the 250 ms starvation fallback on
+  // the present that created the feature, then kept switching hook points.
+  if (PresentHookServes()) {
+    last_present_steady_ns.store(SteadyNowNs(), std::memory_order_relaxed);
   }
   // One-shot compatibility hint (v5): NGX hooks see creates and evaluates but
   // NR never engaged while an sl.common module is loaded.  In a private
@@ -15243,6 +18950,7 @@ struct Setting {
   void Commit(float value) const {
     Store(value);
     Persist();
+    DropIniIssue(key);
     ApplySettingEffect(effect);
   }
 
@@ -15271,6 +18979,7 @@ inline constexpr Setting kSetLocalStructure{
 inline constexpr Setting kSetSkinStructure{
     "NRSkinStructure", &skin_structure_strength, defaults::kSkinStructure,
     SettingEffect::kHistory};
+// It changes what every pass sends the model, so like the steering itself.
 inline constexpr Setting kSetSkinIndependent{
     "NRSkinIndependent", &skin_independent, defaults::kSkinIndependent,
     SettingEffect::kHistory};
@@ -15279,35 +18988,38 @@ inline constexpr Setting kSetAutoMask{
 inline constexpr Setting kSetUiCorrection{
     "NRUICorrection", &ui_correction, defaults::kUiCorrection, SettingEffect::kHistory};
 
-// The two insertion points use differently-dimensioned resource sets and NR
-// features, so a flip retires all temporal state.  The working resolution
-// settles through the present path's contract debounce; the panel's
-// discrete choices skip it (CommitResolutionMode).
-inline constexpr Setting kSetPreSr{
-    "NRPreUpscale", &nr_before_upscale, defaults::kPreSr, SettingEffect::kRecreate};
+// The three insertion points use differently-dimensioned resource sets and
+// NR features, so a change retires all temporal state.  The working
+// resolution settles through the present path's contract debounce; the
+// panel's discrete choices skip it (CommitResolutionMode).  NRPreUpscale,
+// the older on/off key, is read once for migration (LoadConfiguration).
+inline constexpr Setting kSetHookPoint{
+    "NRHookPoint", &hook_point, defaults::kHookPoint, SettingEffect::kRecreate};
+// The Present hook point's own settings (present_path.hpp).  The guides, the
+// encoding, the white level and the UI correction change what the model
+// sees, so they restart its history; which presents run it does not.
+inline constexpr Setting kSetPresentGuides{
+    "NRPresentGuides", &present_guides, defaults::kPresentGuides,
+    SettingEffect::kHistory};
+inline constexpr Setting kSetPresentEncoding{
+    "NRPresentEncoding", &present_encoding, defaults::kPresentEncoding,
+    SettingEffect::kHistory};
+inline constexpr Setting kSetPresentWhite{
+    "NRPresentWhiteNits", &present_white_nits, defaults::kPresentWhiteNits,
+    SettingEffect::kHistory};
+inline constexpr Setting kSetPresentUiCorrection{
+    "NRPresentUICorrection", &present_ui_correction, defaults::kPresentUiCorrection,
+    SettingEffect::kHistory};
+inline constexpr Setting kSetPresentFrames{
+    "NRPresentFrames", &present_frames, defaults::kPresentFrames, SettingEffect::kNone};
+inline constexpr Setting kSetPresentFgSource{
+    "NRPresentFgSource", &present_fg_source, defaults::kPresentFgSource, SettingEffect::kNone};
 inline constexpr Setting kSetFollowInputRes{
     "NRFollowInputRes", &nr_follow_input_res, defaults::kFollowInputRes,
     SettingEffect::kNone};
 inline constexpr Setting kSetResolutionScale{
     "NRResolutionScale", &nr_resolution_scale, defaults::kResolutionScale,
     SettingEffect::kNone};
-// Foveated NR (after upscale).  The working width follows from the warp and
-// settles through the same contract debounce as the resolution scale; a new
-// warp resets the temporal histories by itself (the after path compares
-// FeatureState::foveation), so no effect is needed here.
-inline constexpr Setting kSetFoveation{
-    "NRFoveation", &nr_foveation, defaults::kFoveation, SettingEffect::kNone};
-inline constexpr Setting kSetFoveationWidth{
-    "NRFoveationWidth", &nr_foveation_width, defaults::kFoveationWidth,
-    SettingEffect::kNone};
-inline constexpr Setting kSetFoveationHeight{
-    "NRFoveationHeight", &nr_foveation_height, defaults::kFoveationHeight,
-    SettingEffect::kNone};
-inline constexpr Setting kSetFoveationFalloff{
-    "NRFoveationFalloff", &nr_foveation_falloff, defaults::kFoveationFalloff,
-    SettingEffect::kNone};
-inline constexpr Setting kSetFoveationEdge{
-    "NRFoveationEdge", &nr_foveation_edge, defaults::kFoveationEdge, SettingEffect::kNone};
 
 // Lowering the pass count must free the retired passes' NR feature handles;
 // raising it starts the new passes from clean temporal state.  The per-pass
@@ -15417,6 +19129,8 @@ inline constexpr Setting kSetToggleKey{
 inline constexpr Setting kSetScreenshotKey{
     "NRScreenshotKey", &screenshot_hotkey, defaults::kScreenshotHotkey,
     SettingEffect::kNone};
+inline constexpr Setting kSetScreenshotSource{
+    "NRScreenshotSource", &screenshot::source_mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotFormat{
     "NRScreenshotFormat", &screenshot::file_format, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotLayout{
@@ -15427,13 +19141,16 @@ inline constexpr Setting kSetScreenshotMaxMB{
     "NRScreenshotMaxMB", &screenshot::max_megabytes, 10u, SettingEffect::kNone};
 inline constexpr Setting kSetGpuTimers{
     "NRGpuTimers", &gpu_timers_enabled, defaults::kGpuTimers, SettingEffect::kNone};
+inline constexpr Setting kSetCostMeter{
+    "NRCostMeter", &cost_meter_enabled, defaults::kCostMeter, SettingEffect::kNone};
 inline constexpr Setting kSetEditTrace{
     "NREditTrace", &edit_trace_enabled, defaults::kEditTrace, SettingEffect::kNone};
 
 // The look stage's Result group (PLAN_NR_LOOK_V71.md 3): it reshapes what the
-// model returned, so no change restarts the model's history.  The chain reads
-// them every frame; the switch, Stabilize and Upsampling also decide what the
-// workset allocates, which the next evaluate settles on its own.
+// model returned, so those gains do not restart the model's history.  The
+// chain reads them every frame; the switch, Stabilize and Upsampling also
+// decide what the workset allocates.  Upsampling can change the SDR input
+// sampling, so its setting resets history before the next evaluate.
 inline constexpr Setting kSetLookMode{
     "NRLookMode", &look_mode, defaults::kLookMode, SettingEffect::kNone};
 inline constexpr Setting kSetLookStrength{
@@ -15471,6 +19188,11 @@ inline constexpr Setting kSetLookDetailRadius{
     SettingEffect::kNone};
 inline constexpr Setting kSetLookHalo{
     "NRLookHalo", &look_halo, defaults::kLook.halo, SettingEffect::kNone};
+// The bright-side twin (v8): the other polarity of halo suppression, default
+// off and bit-identical at 0 (the generic-mod separate-mode policy).
+inline constexpr Setting kSetLookHaloBrightSide{
+    "NRLookHaloBrightSide", &look_halo_bright, defaults::kLook.halo_bright,
+    SettingEffect::kNone};
 inline constexpr Setting kSetLookStabilize{
     "NRLookStabilize", &look_stabilize, defaults::kLook.stabilize, SettingEffect::kNone};
 inline constexpr Setting kSetLookStabilizeMs{
@@ -15479,8 +19201,15 @@ inline constexpr Setting kSetLookStabilizeMs{
 inline constexpr Setting kSetLookStabilizeDetail{
     "NRLookStabilizeDetail", &look_stabilize_detail, defaults::kLook.stabilize_detail,
     SettingEffect::kNone};
+// kNone: LookSettingsSnapshot restarts the history when a change crosses
+// the area input (3), the one mode that changes the model's input.
 inline constexpr Setting kSetLookUpsample{
     "NRLookUpsample", &look_upsample, defaults::kLook.upsample, SettingEffect::kNone};
+// Detail stability filters what the model returned, like the look, so a
+// change does not restart the model's history.
+inline constexpr Setting kSetDetailStability{
+    "NRDetailStability", &detail_stability, defaults::kDetailStability,
+    SettingEffect::kNone};
 
 // The HDR colour bridge: an Encoding or Linear Unit change recreates the
 // worksets, because the linear working surfaces and descriptor views are
@@ -15523,6 +19252,11 @@ inline constexpr Setting kSetChromaClamp{
     SettingEffect::kNone};
 inline constexpr Setting kSetTransferMode{
     "NRTransferMode", &transfer_mode, defaults::kTransferMode, SettingEffect::kNone};
+// Resolve-side like the transfer mode: applies on the next frame, no
+// history reset, and 0 is the previous math bit for bit.
+inline constexpr Setting kSetStyleHighlightGuard{
+    "NRStyleHighlightGuard", &style_highlight_guard,
+    defaults::kStyleHighlightGuard, SettingEffect::kNone};
 inline constexpr Setting kSetDisplayPedestal{
     "NRDisplayPedestal", &display_pedestal, defaults::kDisplayPedestal,
     SettingEffect::kNone};
@@ -15540,6 +19274,8 @@ inline constexpr Setting kSetNormAttack{
 inline constexpr Setting kSetNormRelease{
     "NRNormReleaseStops", &norm_release_stops, defaults::kNormReleaseStops,
     SettingEffect::kNone};
+inline constexpr Setting kSetNormCutAware{
+    "NRNormCutAware", &norm_cut_aware, defaults::kNormCutAware, SettingEffect::kNone};
 inline constexpr Setting kSetNormSlew{
     "NRNormSlewStops", &norm_slew_stops, defaults::kNormSlewStops,
     SettingEffect::kHistory};
@@ -15566,17 +19302,24 @@ inline constexpr const Setting* kLookSettings[] = {
     &kSetLocalStructure, &kSetSkinStructure, &kSetSkinIndependent,
     &kSetAutoMask,       &kSetUiCorrection};
 inline constexpr const Setting* kLookResultSettings[] = {
+    &kSetDetailStability,
     &kSetLookMode,        &kSetLookStrength,     &kSetLookBrighten,
     &kSetLookDarken,      &kSetLookColour,       &kSetLookHue,
     &kSetLookShadows,     &kSetLookMidtones,     &kSetLookHighlights,
     &kSetLookMaxBrighten, &kSetLookMaxDarken,    &kSetLookMaxColour,
     &kSetLookTone,        &kSetLookDetail,       &kSetLookDetailRadius,
-    &kSetLookHalo,        &kSetLookStabilize,    &kSetLookStabilizeMs,
-    &kSetLookStabilizeDetail};
+    &kSetLookHalo,        &kSetLookHaloBrightSide, &kSetLookStabilize,
+    &kSetLookStabilizeMs, &kSetLookStabilizeDetail};
+// The hook point and its Present rows draw at the top of both layouts
+// (DrawSectionHookPoint, since rc3), each row with its own reset arrow.
+// Through v8.0.2 they were still listed under Performance: a changed hook
+// point lit "Reset performance" on a section whose rows were all stock, and
+// the link reset a control drawn outside it.
+inline constexpr const Setting* kHookPointSettings[] = {
+    &kSetHookPoint,    &kSetPresentGuides,       &kSetPresentEncoding,
+    &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentFrames, &kSetPresentFgSource};
 inline constexpr const Setting* kPerformanceSettings[] = {
-    &kSetPreSr,           &kSetFollowInputRes, &kSetResolutionScale,
-    &kSetFoveation,       &kSetFoveationWidth, &kSetFoveationHeight,
-    &kSetFoveationFalloff, &kSetFoveationEdge, &kSetLookUpsample};
+    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample};
 inline constexpr const Setting* kStackingSettings[] = {
     &kSetStackPasses,     &kSetPassIntensity[0], &kSetPassIntensity[1],
     &kSetPassIntensity[2], &kSetPassTransfer[0], &kSetPassTransfer[1],
@@ -15590,21 +19333,24 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassAutoMask[2], &kSetPassUiCorrection[0], &kSetPassUiCorrection[1],
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
-    &kSetToggleKey, &kSetScreenshotKey, &kSetScreenshotFormat, &kSetScreenshotLayout,
-    &kSetScreenshotJpegQuality, &kSetScreenshotMaxMB};
-inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetEditTrace};
+    &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
+    &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
+    &kSetScreenshotMaxMB};
+inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetCostMeter,
+                                                          &kSetEditTrace};
 inline constexpr const Setting* kFixesSettings[] = {
     &kSetCodecMode,       &kSetProxyAnchor,      &kSetSourceEncoding,
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
     &kSetDiffuseWhite,    &kSetPaperWhiteScale,  &kSetTransferStrength,
     &kSetColorStrength,   &kSetChromaClamp,      &kSetTransferMode,
-    &kSetDisplayPedestal, &kSetNeuralFloorGuard, &kSetFeedMode,
-    &kSetNormGovernor,    &kSetNormAttack,       &kSetNormRelease,
-    &kSetNormSlew,        &kSetDepthMode,        &kSetMvecScaleX,
-    &kSetMvecScaleY,      &kSetChainedHistory};
+    &kSetStyleHighlightGuard, &kSetDisplayPedestal, &kSetNeuralFloorGuard,
+    &kSetFeedMode,        &kSetNormGovernor,     &kSetNormAttack,
+    &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew,
+    &kSetDepthMode,       &kSetMvecScaleX,       &kSetMvecScaleY,
+    &kSetChainedHistory};
 inline constexpr SettingGroup kSettingSections[] = {
     kCoreSettings,        kStrengthSettings, kLookSettings,
-    kLookResultSettings,  kPerformanceSettings, kStackingSettings,
+    kLookResultSettings,  kHookPointSettings,   kPerformanceSettings, kStackingSettings,
     kHotkeySettings,      kDiagnosticsSettings, kFixesSettings};
 
 inline bool AnyModified(std::initializer_list<SettingGroup> groups) {
@@ -15625,6 +19371,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
       if (!setting->Modified()) continue;
       setting->Store(setting->fallback);
       setting->Persist();
+      DropIniIssue(setting->key);
       effect = (std::max)(effect, setting->effect);
     }
   }
@@ -15689,6 +19436,15 @@ inline void PersistConfig() {
   }
   reshade::set_config_value(nullptr, kConfigSection, "NRMaxWorksets", max_worksets.load());
   reshade::set_config_value(
+      nullptr, kConfigSection, "NRWorksetFreePolicy",
+      workset_free_policy.load(std::memory_order_relaxed));
+  reshade::set_config_value(
+      nullptr, kConfigSection, "NRDisableRelease",
+      disable_release_mode.load(std::memory_order_relaxed));
+  reshade::set_config_value(
+      nullptr, kConfigSection, "NRShutdownQuiesce",
+      shutdown_quiesce_enabled.load(std::memory_order_relaxed));
+  reshade::set_config_value(
       nullptr, kConfigSection, "UiMode",
       ui_classic_layout.load() ? "classic" : "modern");
   StoreUiLanguage(ui_language_choice.load());
@@ -15705,10 +19461,19 @@ inline void ResetToDefaults(reshade::api::effect_runtime* runtime) {
     for (const Setting* setting : section) setting->Store(setting->fallback);
   }
   max_worksets = kDefaultMaxWorksets;
+  workset_free_policy.store(kDefaultWorksetFreePolicy, std::memory_order_relaxed);
+  disable_release_mode.store(kDefaultDisableRelease, std::memory_order_relaxed);
+  shutdown_quiesce_enabled.store(true, std::memory_order_relaxed);
+  shutdown_quiesce_latched.store(false, std::memory_order_relaxed);
   ui_classic_layout = false;
   ui_language_choice = 0;
   RecreateFeatures();
   PersistConfig();
+  {
+    std::lock_guard<std::mutex> lock(ini_issues_mutex);
+    ini_issues.clear();
+    ini_issue_count.store(0, std::memory_order_relaxed);
+  }
   Log(
       reshade::log::level::info,
       "all settings restored to the built-in defaults");
@@ -15726,7 +19491,6 @@ inline std::atomic_int ui_panel_resets{0};
 // RENODX_NR_TEST_UI_VIEW=defaults: after the first capture the Defaults
 // view goes on and every card is captured again (the tuned lane).
 inline bool ui_capture_defaults_view = false;
-inline bool ui_capture_tooltip = false;
 
 // Set by the card's "Open Diagnostics" button; consumed by that section.
 inline bool ui_open_diagnostics = false;
@@ -15774,8 +19538,11 @@ inline void SettleSlider(bool now) {
 // widget, or the modern row - label, control, and the reset button while
 // the setting differs from its default.  A change goes through
 // Setting::Commit: the value, its config write and its restart (a slider
-// defers the last two to its release, above). A negative stored skin value
-// is a stock sentinel: the control shows what that value sends to the model.
+// defers the last two to its release, above).
+// `sentinel_format` is for a setting whose negative stored values are a
+// sentinel (Character / skin's "stock"): while one is stored, the knob sits
+// at `sentinel_shown`, the value it acts as, and the row says so in
+// `sentinel_format`; the reset button names the default the same way.
 inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, float min, float max, const char* format,
                           const char* tooltip, const char* sentinel_format = nullptr,
@@ -15910,22 +19677,27 @@ inline void DrawModelSteering(const ui::PanelText& text, uint32_t pass) {
   SliderSetting(
       text, kModelSteering[pass].local_tone,
       text.Pick("Local Tone Intensity", "Local tone"), 0.f, 2.f, "%.2f",
-      "Tone strength of the neural pass region by region.");
+      "How strongly the model reshapes brightness and contrast area by area;"
+      " higher is a stronger change, 1 is the default.  A change restarts NR's"
+      " history for a moment.");
   SliderSetting(
       text, kModelSteering[pass].structure,
       text.Pick("Structure Intensity", "Structure"), 0.f, 2.f, "%.2f",
-      "Strength of the neural pass on fine structure and detail.  It changes"
-      " what the model makes and restarts it; Fine detail below reshapes what"
-      " it made, live.");
-  // Runtime 310.8 reads Skin only when Character mask is on. A stored -1
-  // means stock, shown as 1 with independent steering or as Structure in
-  // the legacy mode. The 0..1 range has no false "negative smooths" half.
+      "How strongly the model reworks fine structure and surface detail;"
+      " higher is a stronger change, 1 is the default.  It changes what the"
+      " model makes and restarts it; Fine detail under Limits and stability"
+      " reshapes what it made, live.");
+  // Skin is read by the runtime only through the Character mask, so the
+  // slider is live only with it; its stored "stock" (negative) is drawn as
+  // the value it is sent as (SentSkinSteering): 1, or Structure's value
+  // with Skin independent of Structure off.
   const bool masked = kModelSteering[pass].auto_mask.Get() != 0.f;
   const bool independent = skin_independent.load();
   const float structure = kModelSteering[pass].structure.Get();
   if (masked && independent && structure > 1.f) {
     if (text.modern) ui::RowLabel("");
-    ImGui::TextDisabled(text.Tr("sent as 1.00: higher values are ignored"));
+    ImGui::TextDisabled(
+        text.Tr("sent as 1.00: higher values are ignored"));
   }
   ImGui::BeginDisabled(!masked);
   SliderSetting(
@@ -15973,16 +19745,21 @@ inline void DrawSectionModelStyling(const ui::PanelText& text) {
       "Default", "Preset #1", "Preset #2", "Preset #3"};
   ChoiceSetting(
       text, kSetPreset, text.Pick("NR Preset", "Preset"), kPresets,
-      "Render-preset hint passed to the NR runtime; Default lets the"
-      " runtime choose.");
+      "Which of the NR runtime's model presets it uses; each gives a slightly"
+      " different look.  Default lets the runtime choose.");
   DrawModelSteering(text, 0);
 }
 
 // The Look's Result group (PLAN_NR_LOOK_V71.md 3 A-F): the look stage
 // reshapes what the model returned, live, so no row here restarts NR's
 // history.  The rows stay drawn while the switch is off, disabled, so the
-// player sees what it offers; off, with Upsampling on Classic, the stage is
-// absent and the image is bit-identical to a build without it.
+// player sees what it offers; off, with Upsampling on Classic and Detail
+// stability Off, the stage is absent and the image is bit-identical to a
+// build without it.  Detail stability sits above the switch: it runs with
+// the switch off, and Auto runs it by default.
+// The off hint of the look result's gate (rc4), drawn under the switch and
+// inside the Limits fold: the rows follow the switch and say nothing
+// themselves, so the panel names it where the player is looking.
 inline void DrawLookGateHint(const ui::PanelText& text) {
   if (look_mode.load()) return;
   if (text.modern) ui::RowLabel("");
@@ -15992,6 +19769,15 @@ inline void DrawLookGateHint(const ui::PanelText& text) {
 
 inline void DrawSectionLookResult(const ui::PanelText& text) {
   if (text.modern) ui::SubCaption(ui::text::kLookResult);
+  constexpr const char* kDetailStabilityModes[] = {"Auto (recommended)", "Off", "Always"};
+  ChoiceSetting(
+      text, kSetDetailStability, "Detail stability", kDetailStabilityModes,
+      "Keeps fine detail from boiling.  The model redraws small detail such"
+      " as foliage a little differently every frame, and in motion that"
+      " shimmers and crawls.  This averages the model's change over a few"
+      " frames, following the game's motion vectors.  Auto does it when"
+      " Neural Rendering runs after the upscaler, the default; Always also"
+      " before it.  Stabilize, when on, replaces it.");
   ToggleSetting(
       text, kSetLookMode, "Adjust NR's look",
       "Reshapes what Neural Rendering returned, live: how far it brightens,"
@@ -16032,7 +19818,7 @@ inline void DrawSectionLookResult(const ui::PanelText& text) {
       text, kSetLookHighlights, "Highlights", 0.f, 2.f, "%.2f",
       "Scales the change where the game's image is bright.");
   ImGui::EndDisabled();
-  // The fold opens with Shape result off too, and says when it holds a
+  // The fold opens with Adjust NR's look off too, and says when it holds a
   // changed value: through rc4 it was greyed out with the switch, so a
   // stored Halo suppression of 1 (Alan Wake 2, rc4) lifted the image near
   // bright objects the moment the switch went on, from a fold the player
@@ -16040,18 +19826,18 @@ inline void DrawSectionLookResult(const ui::PanelText& text) {
   constexpr const Setting* kLimits[] = {
       &kSetLookMaxBrighten, &kSetLookMaxDarken, &kSetLookMaxColour,
       &kSetLookTone,        &kSetLookDetail,    &kSetLookDetailRadius,
-      &kSetLookHalo,        &kSetLookStabilize, &kSetLookStabilizeMs,
-      &kSetLookStabilizeDetail};
+      &kSetLookHalo,        &kSetLookHaloBrightSide, &kSetLookStabilize,
+      &kSetLookStabilizeMs, &kSetLookStabilizeDetail};
   const bool limits_changed = AnyModified({kLimits});
   if (ui::expand_all_sections) ImGui::SetNextItemOpen(true);
   if (limits_changed) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
   if (ImGui::TreeNodeEx(
           "look_limits", 0, "%s",
           text.Tr(limits_changed ? ui::text::kLookLimitsChanged : ui::text::kLookLimits))) {
-    ImGui::BeginDisabled(!look_mode.load());
-    DrawLookGateHint(text);
-    SliderSetting(
-        text, kSetLookMaxBrighten, "Max brightening", 0.f, 4.f, "%.2f stops",
+  ImGui::BeginDisabled(!look_mode.load());
+  DrawLookGateHint(text);
+  SliderSetting(
+      text, kSetLookMaxBrighten, "Max brightening", 0.f, 4.f, "%.2f stops",
         "A soft ceiling on how far the model may brighten a pixel; 0 is no"
         " ceiling.");
     SliderSetting(
@@ -16077,6 +19863,13 @@ inline void DrawSectionLookResult(const ui::PanelText& text) {
         " objects.  Darkening spread evenly over a surface, and a shadow"
         " beside a dark object, are left alone.  A larger Detail radius"
         " reaches wider halos.");
+    SliderSetting(
+        text, kSetLookHaloBrightSide, "Halo next to dark objects", 0.f, 1.f,
+        "%.2f",
+        "Reduces the soft dark skirt Neural Rendering can leave on the"
+        " brighter side of dark objects, which deepens once per extra"
+        " stacked pass.  A darkening the scene means, beside something"
+        " brighter, is left alone.");
     constexpr const char* kStabilizeModes[] = {"Off", "Static", "Motion"};
     ChoiceSetting(
         text, kSetLookStabilize, "Stabilize", kStabilizeModes,
@@ -16125,25 +19918,106 @@ inline void ResolutionResetButton(const char* id) {
   }
 }
 
-inline void DrawSectionStackingResolution(const ui::PanelText& text) {
-  // NR insertion point.  After (default): NR runs on the game's finished DLSS
-  // output at display resolution - correct whenever the game feeds DLSS a
-  // display-res color.  Before (pre-SR): NR runs on the game's DLSS INPUT
-  // color at render resolution against the game's own depth/motion guides, so
-  // color and guides share a resolution by construction; the game's DLSS then
-  // upscales an already-enhanced image.  For render-resolution DLSS titles
-  // (e.g. KCD2: 1440p color in, 4K out, 1440p guides) pre-SR is the in-spec
-  // arrangement; the after path is out of contract there.
-  ToggleSetting(
-      text, kSetPreSr, text.pre_sr,
-      text.modern ? "Runs Neural Rendering on the game's image before DLSS"
-                    " upscales it (pre-SR), against the game's own depth and"
-                    " motion.  The right choice for games whose DLSS renders"
-                    " below the display resolution.  Games that upscale with"
-                    " Ray Reconstruction keep running after it: its input is"
-                    " still noisy."
-                  : nullptr);
+// HDR Transfer Strength's tooltip, pass 1's and every stacked pass's: why
+// the slider is greyed out, else what it does.
+inline const char* TransferStrengthTip(const ui::PanelText& text) {
+  switch (transfer_strength_inert.load(std::memory_order_relaxed)) {
+    case 1u: return ui::text::kTransferInertTip;
+    case 2u: return ui::text::kTransferSdrTip;
+    default: return text.modern ? ui::text::kTransferTip : nullptr;
+  }
+}
 
+// The hook point decides where every other control's effect lands, so it
+// draws at the top of both layouts (rc3), not inside Performance where the
+// owner could not find it.  Both layout roots call it directly.
+inline void DrawSectionHookPoint(const ui::PanelText& text) {
+  // NR insertion point.  Upscaled (default): NR runs on the game's finished
+  // DLSS output at display resolution - correct whenever the game feeds DLSS
+  // a display-res color.  Render (pre-SR): NR runs on the game's DLSS INPUT
+  // color at render resolution against the game's own depth/motion guides,
+  // so color and guides share a resolution by construction; the game's DLSS
+  // then upscales an already-enhanced image.  For render-resolution DLSS
+  // titles (e.g. KCD2: 1440p color in, 4K out, 1440p guides) pre-SR is the
+  // in-spec arrangement; the after path is out of contract there.  Present:
+  // NR runs on the swapchain's back buffer at the present event, after the
+  // game's own post-processing and UI and before ReShade's effects and
+  // overlay (present_path.hpp).
+  constexpr const char* kHookPoints[] = {"Upscaled", "Render", "Present"};
+  ChoiceSetting(
+      text, kSetHookPoint, text.hook_point, kHookPoints,
+      "Where Neural Rendering runs.  Upscaled: on the game's DLSS output."
+      "  Render: on the game's image before DLSS upscales it, against the"
+      " game's own depth and motion (Ray Reconstruction keeps Upscaled: its"
+      " input is still noisy).  Present: on the finished frame the game"
+      " presents, after its own post-processing and HUD, before ReShade's"
+      " effects.");
+  // A hook point this session cannot run keeps NR on the Upscaled one
+  // (PreSrTakes, PresentHookServes, PresentTakesEvaluate).  Through v8.0.2
+  // only Raw details and the log said so: the choice looked applied.
+  const uint32_t chosen = hook_point.load();
+  const char* const fallback =
+      chosen == kHookRender && logged_pre_sr_rr.load() ? ui::text::kHookRenderRr
+      : chosen == kHookPresent && vulkan_present_seen.load(std::memory_order_relaxed)
+          ? ui::text::kHookPresentVulkan
+      : chosen == kHookPresent && D3D11OnlySession() && !Dx11NativeRoute()
+          ? ui::text::kHookPresentDx11Foreign
+      : chosen == kHookPresent
+              && (present_unusable.load(std::memory_order_relaxed)
+                  || present_prefg_upscaled_active.load(std::memory_order_relaxed))
+          ? ui::text::kHookPresentUnusable
+          : nullptr;
+  if (fallback != nullptr) {
+    if (text.modern) ui::RowLabel("");
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextColored(ui::tokens::kWarn, "%s", text.Tr(fallback));
+    ImGui::PopTextWrapPos();
+  }
+  if (chosen == kHookPresent) {
+    constexpr const char* kPresentGuideModes[] = {"Optional", "Required", "Never"};
+    ChoiceSetting(
+        text, kSetPresentGuides, text.Pick("Present Guides", "Depth and motion"),
+        kPresentGuideModes,
+        "Depth and motion for the Present hook point.  Optional: the game's"
+        " DLSS depth and motion when they match the frame, neutral ones"
+        " otherwise.  Required: no NR without them.  Never: always neutral,"
+        " for games without DLSS.");
+    constexpr const char* kPresentEncodings[] = {"Auto", "SDR", "HDR10", "scRGB"};
+    ChoiceSetting(
+        text, kSetPresentEncoding, text.Pick("Present Encoding", "Frame encoding"),
+        kPresentEncodings,
+        "What the presented frame holds.  Auto reads the swapchain's colour"
+        " space; override it only for a game that declares it wrongly.");
+    SliderSetting(
+        text, kSetPresentWhite, text.Pick("Present White (nits)", "HDR paper white"),
+        0.f, 1000.f, "%.0f",
+        "Where diffuse white sits in an HDR frame, in nits.  0 follows a loaded"
+        " RenoDX HDR mod's game brightness, otherwise the SDR content"
+        " brightness set in Windows.");
+    ToggleSetting(
+        text, kSetPresentUiCorrection,
+        text.Pick("Present UI Correction", "Keep the HUD"),
+        "Asks the model to leave the game's HUD as it is: at the present, the"
+        " frame already carries it.");
+    constexpr const char* kPresentFrameModes[] = {"Every frame", "Game frames"};
+    ChoiceSetting(
+        text, kSetPresentFrames, text.Pick("Present Frames", "Generated frames"),
+        kPresentFrameModes,
+        "With frame generation: Neural Rendering on every presented frame, or"
+        " only on the first one of each game frame (less GPU time, but the"
+        " generated frames are shown without it, which can read as a"
+        " flicker).");
+    constexpr const char* kPresentFgSources[] = {"Auto", "Stable timing", "Legacy timing"};
+    ChoiceSetting(
+        text, kSetPresentFgSource, "Frame generation detection", kPresentFgSources,
+        "Auto uses the game's declared frame generation multiplier when available."
+        " Otherwise it measures a stable cadence, keeping the motion scale through"
+        " hitches. Stable timing ignores declarations. Legacy timing restores the"
+        " earlier detection rule for compatibility.");
+  }
+}
+
+inline void DrawSectionStackingResolution(const ui::PanelText& text) {
   // NR stacking (v5.0.1): chained feature-18 passes.  Pass 1 IS the global
   // sliders above (and the existing config keys) and carries the model's
   // temporal history.  Passes 2..kMaxNrPasses are reset on every frame -
@@ -16191,6 +20065,26 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
       && ui::ResetButton("passes_reset", kPassSegments[0])) {
     kSetStackPasses.Commit(kSetStackPasses.fallback);
   }
+  // Stacking spends one more NR pass per extra pass on every game frame;
+  // with frame generation that competes with its budget (field reports: MFG
+  // fell from 3x/4x to 2x, worst case a device hang).  Frame generation is
+  // a DLSS-G feature the game created, or the Present path's cadence rule.
+  // Beside the control since v8.0.3; through v8.0.2 it sat in Raw details.
+  if (stack_passes.load() > 1) {
+    bool frame_gen = present_fg_multiplier.load(std::memory_order_relaxed) > 1;
+    if (!frame_gen) {
+      RuntimeLock lock(runtime_mutex);
+      for (const auto& [_, created_id] : created_feature_ids) {
+        if (created_id == NVSDK_NGX_Feature_FrameGeneration) frame_gen = true;
+      }
+    }
+    if (frame_gen) {
+      if (text.modern) ui::RowLabel("");
+      ImGui::PushTextWrapPos(0.f);
+      ImGui::TextColored(ui::tokens::kWarn, "%s", text.Tr(ui::text::kStackFrameGenWarning));
+      ImGui::PopTextWrapPos();
+    }
+  }
   if (!text.modern && stack_passes.load() > 1) {
     ImGui::TextDisabled(
         "%s",  // i18n: skip (Developer view)
@@ -16213,13 +20107,10 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
     SliderSetting(text, kSetPassIntensity[pass - 1], text.Pick("Intensity", "Strength"),
                   0.f, 2.f, "%.2f", ui::text::kIntensityTip);
     // Greyed out like pass 1's (DrawSectionHdrDetails), the value still shown.
-    const bool transfer_inert = transfer_strength_inert.load(std::memory_order_relaxed);
-    ImGui::BeginDisabled(transfer_inert);
+    ImGui::BeginDisabled(transfer_strength_inert.load(std::memory_order_relaxed) != 0u);
     SliderSetting(text, kSetPassTransfer[pass - 1],
                   text.Pick("HDR Transfer Strength", "HDR transfer"), 0.f, 1.f, "%.2f",
-                  transfer_inert ? ui::text::kTransferInertTip
-                  : text.modern  ? ui::text::kTransferTip
-                                 : nullptr);
+                  TransferStrengthTip(text));
     ImGui::EndDisabled();
     SliderSetting(text, kSetPassColor[pass - 1], text.Pick("Color Strength", "Color"),
                   0.f, 1.f, "%.2f", text.modern ? ui::text::kColorTip : nullptr);
@@ -16289,92 +20180,20 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
   }
   if (text.modern) ResolutionResetButton("resolution_scale_reset");
   if (resolution_changed) CommitResolutionMode(ui_res_mode);
-  // Beside the resolution since rc5, independent of Shape result: it is how
+  // Beside the resolution since rc5, independent of Adjust NR's look: it is how
   // a reduced working resolution's edit reaches the output.
-  constexpr const char* kUpsampleModes[] = {"Classic", "Edge-aware"};
+  // Indexed by the stored value, look::kUpsample* (Auto took over 0 in v8.0.2).
+  constexpr const char* kUpsampleModes[] = {
+      "Auto", "Edge-aware", "Classic", "Edge-aware (area input)"};
   ChoiceSetting(
       text, kSetLookUpsample, "Upsampling", kUpsampleModes,
       "How Neural Rendering's change reaches the screen when it works below"
-      " the output resolution (no effect at 100%).  Edge-aware keeps the"
-      " change on the edges it belongs to; Classic is the upsampling of"
-      " earlier versions.");
-  // Foveated resolution (foveation.hpp): after-upscale only.  The centre zone
-  // keeps the resolution above; outside it each axis falls to Edge along a
-  // smoothstep over the fall-off.  Sizes are output pixels: the slider ranges
-  // follow the running output, and every frame clamps them again, so one
-  // setting is valid at any resolution.
-  {
-    const bool was_foveated = nr_foveation.load();
-    ImGui::BeginDisabled(nr_before_upscale.load());
-    ToggleSetting(
-        text, kSetFoveation, "Foveated resolution",
-        "After upscaling only.  Keeps the resolution above inside a centre"
-        " zone and lowers it toward every screen edge, so Neural Rendering"
-        " costs less.  Sizes are in screen pixels and adapt to any display.");
-    if (nr_foveation.load() != was_foveated) nr_resolution_commit_now = true;
-    if (nr_foveation.load()) {
-      // Ranges from the running output; before the first frame, generous
-      // defaults (the evaluate clamps regardless).
-      const uint32_t out_w = last_output_width.load();
-      const uint32_t out_h = last_output_height.load();
-      const float max_w = static_cast<float>(out_w != 0 ? out_w : 7680u);
-      const float max_h = static_cast<float>(out_h != 0 ? out_h : 4320u);
-      const float max_falloff = std::max(max_w, max_h) * 0.5f;
-      // A stored value above the running output (set on a larger display)
-      // is kept as is - the evaluate clamps it and the readout below shows
-      // the effective size - so switching displays never loses a setting.
-      SliderSetting(
-          text, kSetFoveationWidth, "Centre width", 0.f, max_w, "%.0f px",
-          "Width of the full-resolution centre zone, in screen pixels.");
-      SliderSetting(
-          text, kSetFoveationHeight, "Centre height", 0.f, max_h, "%.0f px",
-          "Height of the full-resolution centre zone, in screen pixels.  At the"
-          " full screen height only the sides are lowered.");
-      SliderSetting(
-          text, kSetFoveationFalloff, "Fall-off", 0.f, max_falloff, "%.0f px",
-          "Distance over which the resolution blends from the centre to the"
-          " edge value, on every side.  0 is a hard step.  Longer than the"
-          " space to the screen edge simply never reaches the edge value.");
-      SliderSetting(
-          text, kSetFoveationEdge, "Edge resolution", foveation::kMinEdge,
-          foveation::kMaxEdge, "%.2f",
-          "Resolution beyond the fall-off, per axis, relative to the centre"
-          " (0.50 = half; corners get both).");
-      if (out_w != 0 && out_h != 0) {
-        // What the running output actually gets.
-        foveation::Inactive why = foveation::Inactive::kNone;
-        const foveation::Grid grid = CurrentFoveation(out_w, out_h, &why);
-        const foveation::Axis ax = foveation::MakeAxis(
-            out_w, nr_foveation_width.load(), nr_foveation_falloff.load(),
-            nr_foveation_edge.load());
-        const foveation::Axis ay = foveation::MakeAxis(
-            out_h, nr_foveation_height.load(), nr_foveation_falloff.load(),
-            nr_foveation_edge.load());
-        char effective[160];
-        if (why == foveation::Inactive::kNone) {
-          std::snprintf(
-              effective, sizeof(effective),
-              "%ux%u: centre %ux%u, fall-off %u/%u px, edges %.2f/%.2f, %.0f%% of the"
-              " NR pixels",
-              out_w, out_h, ax.center_px, ay.center_px, ax.falloff_px, ay.falloff_px,
-              ax.edge_reached, ay.edge_reached, grid.PixelFactor() * 100.0);
-        } else {
-          std::snprintf(
-              effective, sizeof(effective), "%ux%u: inactive (%s)", out_w, out_h,
-              why == foveation::Inactive::kCentreCoversScreen
-                  ? "the centre covers the screen"
-                  : "would save under 5% - not worth the extra pass");
-        }
-        if (text.modern) {
-          ui::RowLabel("Foveation");
-          ImGui::TextWrapped("%s", effective);
-        } else {
-          ImGui::TextWrapped("Foveation at %s", effective);  // i18n: skip (Developer view)
-        }
-      }
-    }
-    ImGui::EndDisabled();
-  }
+      " the output resolution, including Match game (no effect when it works"
+      " at the output resolution).  Auto and Edge-aware keep the change on"
+      " the edges it belongs to and the full-resolution detail under it, and"
+      " sample the nearest SDR pixel for NR.  Edge-aware (area input)"
+      " averages SDR pixels before NR; this can change NR's look.  Classic shows NR's own"
+      " lower-resolution pixels, which look blocky.");
   if (last_input_width.load() != 0) {
     if (text.modern) {
       ui::RowLabel("Working at");
@@ -16457,10 +20276,13 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
                             "fixed, %.0f nits per unit")),
           ui_units.unit_nits);
     } else {
+      // By NRNormGovernor; through v8.5.0-rc9 anything but 0 read "slew",
+      // Stable (the default) included.
+      constexpr const char* kGovernorNow[] = {"off (raw candidate)", "slew", "stable"};
       ImGui::Text(
           text.Tr(text.Pick("Normalization: same-frame GPU autoscale, governor %s.",
                             "GPU autoscale, governor %s")),
-          text.Tr(norm_governor.load() == 0u ? "off (raw candidate)" : "slew"));
+          text.Tr(kGovernorNow[(std::min)(norm_governor.load(), 2u)]));
     }
   }
   if (current_codec == 1u || current_codec == 3u) {
@@ -16519,26 +20341,24 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
                 " diffuse white); PQ sources use Diffuse White and PQ"
                 " Calibration instead.",
                 ui::text::kSceneWhiteTip));
-  constexpr const char* kDisplayPedestals[] = {"Auto (recommended)", "Always"};
+  constexpr const char* kDisplayPedestals[] = {"Auto (recommended)", "Always", "Smooth Auto"};
   ChoiceSetting(
       text, kSetDisplayPedestal, "Dark pedestal removal", kDisplayPedestals,
       "Float-HDR games: whether the dark lift the model adds in near-black"
-      " areas is removed; HDR Transfer Strength sets how much.  Auto skips"
+      " areas is removed; HDR transfer sets how much.  Auto skips"
       " the removal where the game's brightness is relative (Kingdom Come"
       " Deliverance II, Alan Wake 2, GTA V): there it reads shadow noise as a"
       " lift and darkens shadows block by block, which flickers.  Always"
-      " removes it in every HDR game, as releases up to rc7 did.");
-  // While the evaluated frame skips the removal, HDR Transfer Strength has
-  // nothing to scale: greyed out with the reason as its tooltip, the value
-  // still shown.
-  const bool transfer_inert = transfer_strength_inert.load(std::memory_order_relaxed);
-  ImGui::BeginDisabled(transfer_inert);
+      " removes it in every HDR game, as releases up to rc7 did.  Smooth Auto"
+      " keeps Auto's source policy and gradually fades restoration at the"
+      " edge of the near-black range, avoiding an abrupt boundary.");
+  // While the evaluated frame skips the removal or is SDR, HDR Transfer
+  // Strength has nothing to scale: greyed out with the reason as its
+  // tooltip, the value still shown.
+  ImGui::BeginDisabled(transfer_strength_inert.load(std::memory_order_relaxed) != 0u);
   SliderSetting(
       text, kSetTransferStrength, text.Pick("HDR Transfer Strength", "HDR transfer"),
-      0.f, 1.f, "%.2f",
-      transfer_inert ? ui::text::kTransferInertTip
-      : text.modern  ? ui::text::kTransferTip
-                     : nullptr);
+      0.f, 1.f, "%.2f", TransferStrengthTip(text));
   ImGui::EndDisabled();
   SliderSetting(
       text, kSetColorStrength, text.Pick("Color Strength", "Color"), 0.f, 1.f, "%.2f",
@@ -16562,6 +20382,13 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
       "  Consistent also undoes the curve's gain change, damped where the"
       " curve is too flat to invert.  The model sees the same input either"
       " way.");
+  SliderSetting(
+      text, kSetStyleHighlightGuard, "Style highlight guard (stops)", 0.f, 2.f,
+      "%.2f",
+      "Bounds how much the Natural and Cinematic styles may darken bright"
+      " highlights (up to half a stop, which can read as 'no neural rendering"
+      " there').  0.00 is the previous math; 2.00 disables the bound."
+      "  Mid-tones and shadows are untouched.");
   ToggleSetting(
       text, kSetNeuralFloorGuard,
       text.Pick("Neural-floor chroma guard", "Near-black colour guard"),
@@ -16613,6 +20440,13 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
         text, kSetNormRelease, text.governor_release, 0.05f, 16.f, "%.2f",
         "How fast the divisor may relax when the frame gets darker.  Slow"
         " by design: a darker proxy is harmless, a pumping one is not.");
+    ToggleSetting(
+        text, kSetNormCutAware, "Hold through black, re-prime on cuts",
+        "Stable only.  A black frame (a loading screen, the end of a fade)"
+        " keeps the current scale instead of relaxing toward it, so the"
+        " scene after it does not come back overloading NR's input, and the"
+        " game's own scene-cut signal re-primes the scale.  Off is the"
+        " previous behaviour.");
   } else if (norm_governor.load() != 0u) {
     SliderSetting(
         text, kSetNormSlew, text.Pick("Governor slew (stops/frame)", "Slew (stops/frame)"),
@@ -16654,56 +20488,25 @@ inline void DrawSectionGuideOverrides(const ui::PanelText& text) {
   ToggleSetting(
       text, kSetChainedHistory, text.Pick("Chained temporal history", "Chained history"),
       "ON (default): every stacked pass keeps its own temporal history"
-      " (reset only on scene cuts/contract changes). OFF: legacy diagnostic"
+      " (reset only on scene cuts/contract changes).  OFF: legacy diagnostic"
       " mode - passes 2+ are stateless (Reset every frame).  NVIDIA documents"
       " Reset-per-frame as a flicker/aliasing risk; only turn chained OFF to"
       " A/B a suspected ghosting compounding.");
 }
 
 // i18n: end
-// The alpha44 counters, verbatim: the classic Guides & Diagnostics body and
-// the modern Diagnostics' Raw details.
-// i18n: begin - eligible decline explanations
-inline constexpr const char* kSkipReasonText[] = {
-    nullptr,
-    "The game's DLSS call lacked its output, depth or motion",
-    "The game's DLSS output has a size or layout NR cannot use",
-    "The game's image before upscaling has a size or layout NR cannot use",
-    "Streamline did not hand over every image NR needs",
-    "Streamline's images were in a state NR cannot use",
-    "The NR runtime was not ready for Streamline",
-    "The frame was already enhanced (the game ran DLSS twice)",
-    "The game's GPU state could not be restored safely",
-    "The game's GPU state could not be restored safely",
-    "NR could not set up its working images",
-    "Warm-up after a start or a settings change",
-    "Strength is 0 in every pass",
-    "Waiting to retry after a failure",
-    nullptr,
-    "The NR runtime is not available",
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    "The Direct3D 11 bridge was not running",
-    "This frame's images cannot cross the Direct3D 11 bridge",
-    "The Direct3D 11 bridge was still busy on the GPU",
-    "A Direct3D 11 bridge frame stalled and was released",
-    "The Direct3D 11 bridge was lost",
-    "The game ran DLSS on a deferred Direct3D 11 context",
-    nullptr,
-    "Waiting for a closed window's GPU work to finish",
-};
-// i18n: end
-static_assert(std::size(kSkipReasonText) == static_cast<size_t>(NrDeclineReason::kCount));
-
+// Why eligible frames kept the game's image: the three declines that ended
+// the most, with their frame counts.  `player`: the modern Diagnostics'
+// "Skipped because" row, which the partly-active card's fix names, in the
+// panel's language (kSkipReasonText); otherwise Raw details, in the log's
+// tag and English (kNrDeclineTags, kNrDeclineNames).  The same partition
+// the verdict's top_decline reads.
 inline void DrawSkippedReasons(bool player) {
   size_t order[static_cast<size_t>(NrDeclineReason::kCount)] = {};
   uint64_t counts[std::size(order)] = {};
   size_t listed = 0;
   for (size_t i = 0; i < std::size(order); ++i) {
-    if (kSkipReasonText[i] == nullptr) continue;
+    if (NrTerminalIsIneligible(i)) continue;
     counts[i] = nr_decline_counts[i].load(std::memory_order_relaxed);
     if (counts[i] != 0) order[listed++] = i;
   }
@@ -16723,33 +20526,11 @@ inline void DrawSkippedReasons(bool player) {
   ImGui::EndGroup();
 }
 
+// The alpha44 counters, verbatim: the classic Guides & Diagnostics body and
+// the modern Diagnostics' Raw details.
 inline void DrawSectionDiagnosticsRaw() {
-  ImGui::TextUnformatted("Skipped because:");
-  DrawSkippedReasons(false);
-  // Stacking spends N neural evaluates on the base rendered frame; with
-  // DLSSG active that competes directly with the frame-generation budget
-  // (field reports: MFG drops from 3x/4x to 2x, worst case device hangs).
-  {
-    bool dlssg_present = false;
-    {
-      RuntimeLock lock(runtime_mutex);
-      for (const auto& [_, created_id] : created_feature_ids) {
-        if (created_id == NVSDK_NGX_Feature_FrameGeneration) {
-          dlssg_present = true;
-          break;
-        }
-      }
-    }
-    if (dlssg_present && stack_passes.load() > 1) {
-      ImGui::TextColored(
-          ImVec4(1.f, 0.8f, 0.2f, 1.f),
-          "WARNING: Frame generation detected with NR stacking enabled. Each extra"
-          " stack pass costs a full neural evaluate on the base frame and can push"
-          " the game out of its frame-generation budget (MFG drops or hangs)."
-          " Consider fewer passes or a lower NR resolution.");
-    }
-  }
-
+  // The frame generation + stacking warning moved beside Stack passes
+  // (DrawSectionStackingResolution) in v8.0.3.
   uint32_t workset_count = 0;
   {
     RuntimeLock lock(runtime_mutex);
@@ -16761,17 +20542,23 @@ inline void DrawSectionDiagnosticsRaw() {
       : (res_scale >= 0.995f
              ? "native (100%)"
              : std::to_string(static_cast<int>(res_scale * 100.f + 0.5f)) + "%");
-  if (nr_before_upscale.load() && logged_pre_sr_rr.load()) {
+  // Present first, as the evaluate path decides (PresentHookServes, the
+  // log's active-path line): through v8.5.0-rc9 Present read "after".
+  if (PresentHookServes()) {
     ImGui::TextUnformatted(
-        "Active path: after - pre-SR is selected, but the game upscales with"
-        " Ray Reconstruction, whose input is still-noisy lighting; NR runs on"
-        " RR's finished output instead.  UI remains downstream.");
+        "Active path: Present - on the frame the game presents, after its own"
+        " post-processing and UI, before ReShade's effects.");
+  } else if (nr_before_upscale.load() && logged_pre_sr_rr.load()) {
+    ImGui::TextUnformatted(
+        "Active path: after - Render (pre-SR) is selected, but the game upscales"
+        " with Ray Reconstruction, whose input is still-noisy lighting; NR runs"
+        " on RR's finished output instead.  UI remains downstream.");
   } else if (nr_before_upscale.load()) {
     ImGui::TextUnformatted(
-        "Active path: pre-SR - before the game's NGX DLSS evaluate; NR runs"
-        " at the configured working resolution on the game's own depth/motion"
-        " guides and the game's DLSS upscales the enhanced color.  UI remains"
-        " downstream.");
+        "Active path: Render (pre-SR) - before the game's NGX DLSS evaluate; NR"
+        " runs at the configured working resolution on the game's own"
+        " depth/motion guides and the game's DLSS upscales the enhanced color."
+        "  UI remains downstream.");
   } else {
     ImGui::TextUnformatted(
         "Active path: after - immediately following the game's NGX DLSS"
@@ -16780,6 +20567,35 @@ inline void DrawSectionDiagnosticsRaw() {
   ImGui::Text("Working resolution: %s", res_text.c_str());
   ImGui::Text("Stack passes: %u", stack_passes.load());
   ImGui::Text("NR worksets: %u", workset_count);
+  ImGui::TextUnformatted("Skipped because:");
+  DrawSkippedReasons(false);
+  // The telemetry line's present[...] block, same names, once a present
+  // took the Present hook point.
+  if (const uint64_t present_seen = present_frames_seen.load(std::memory_order_relaxed);
+      present_seen != 0) {
+    ImGui::TextWrapped(
+        "Present: seen=%llu real=%llu neutral=%llu captures=%llu capture_busy=%llu"
+        " waits=%llu in_flight=%llu starved=%llu unusable=%llu ngx_busy=%llu"
+        " cadence=%.2f fg=%u fg_flips=%llu gaps=%llu slot_waits=%llu"
+        " slot_timeouts=%llu resets=%llu",
+        static_cast<unsigned long long>(present_seen),
+        static_cast<unsigned long long>(present_guides_real.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_guides_neutral.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_captures.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_capture_busy.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_guide_waits.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_guides_in_flight.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_starved_fallbacks.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_format_fallbacks.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(ngx_serial::present_busy.load(std::memory_order_relaxed)),
+        present_cadence.load(std::memory_order_relaxed),
+        present_fg_multiplier.load(std::memory_order_relaxed),
+        static_cast<unsigned long long>(present_fg_flips.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_gaps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_slot_waits.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_slot_timeouts.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_history_resets.load(std::memory_order_relaxed)));
+  }
   ImGui::Text(
       "Successful NR frames: %llu",
       static_cast<unsigned long long>(successful_evaluations.load()
@@ -16813,6 +20629,12 @@ inline void DrawSectionDiagnosticsRaw() {
         "Runtime sha256: %s%s",
         direct_runtime_sha256.c_str(),
         direct_runtime_reference_match ? " (reference match)" : " (custom build)");
+  } else if (direct_load_state == DirectLoadState::Ready) {
+    ImGui::TextUnformatted("Runtime sha256: unreadable (build unknown)");
+  }
+  if (!direct_runtime_requirements.file_version.empty()) {
+    ImGui::Text("Runtime file version: %s",
+                direct_runtime_requirements.file_version.c_str());
   }
   int ngx_hooked_count = 0;
   for (int s = 0; s < kMaxNgxSlots; ++s) if (ngx_slot_used[s]) ++ngx_hooked_count;
@@ -16863,7 +20685,19 @@ inline void DrawSectionDiagnosticsRaw() {
   if (ImGui::Checkbox("GPU stage timers (profiling)", &ui_gpu_timers)) {
     kSetGpuTimers.Commit(ui_gpu_timers ? 1.f : 0.f);
   }
+  bool ui_cost_meter = cost_meter_enabled.load();
+  if (ImGui::Checkbox("NR cost meter (one timed chain every 250 ms)", &ui_cost_meter)) {
+    kSetCostMeter.Commit(ui_cost_meter ? 1.f : 0.f);
+  }
+  ui::ItemTooltip(
+      "What the status card's NR cost line and the Faster options read.  Off,"
+      " the panel cannot say what NR costs.");
+  // The edit trace is D3D12-only (vulkan_path.hpp records none): in a Vulkan
+  // session the box is disabled with the reason, and an On it cannot show
+  // is named outside the disabled scope.
+  const bool trace_vulkan = vk::ngx_ever_hooked.load(std::memory_order_relaxed);
   bool ui_edit_trace = edit_trace_enabled.load();
+  ImGui::BeginDisabled(trace_vulkan);
   if (ImGui::Checkbox("NR edit trace (observe-only)", &ui_edit_trace)) {
     kSetEditTrace.Commit(ui_edit_trace ? 1.f : 0.f);
   }
@@ -16871,6 +20705,14 @@ inline void DrawSectionDiagnosticsRaw() {
       "Measures what Neural Rendering changes each frame, Look controls on or"
       " off, and writes a line a second to ReShade.log and"
       " RenoDX-DLSS5-edittrace.csv.  It changes nothing on screen.");
+  ImGui::EndDisabled();
+  if (trace_vulkan) {
+    ImGui::TextUnformatted(
+        ui_edit_trace
+            ? "  Not in Vulkan games: the edit trace is Direct3D 12 only, so this"
+              " On records nothing here."
+            : "  Not in Vulkan games: the edit trace is Direct3D 12 only.");
+  }
   {
     RuntimeLock lock(runtime_mutex);
     if (gpu_timers::stats.valid) {
@@ -17009,10 +20851,15 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     }
   }
 
+  constexpr const char* kCaptureSources[] = {"Auto", "Final presentation", "Evaluated model buffers"};
+  ChoiceSetting(text, kSetScreenshotSource, "Capture source", kCaptureSources,
+                "Auto captures the final frame, or model buffers when a separate helper window "
+                "is explicitly identified. Model diagnostics preserve the selected hook and "
+                "show the last evaluated pass before look, transfer, game tone mapping and UI.");
   constexpr const char* kFileFormats[] = {"PNG", "JPEG", "PNG + JPEG"};
   ChoiceSetting(text, kSetScreenshotFormat, "File format", kFileFormats,
-                "PNG is lossless. JPEG makes smaller files at full resolution. HDR uses "
-                "the same SDR preview as rc10.");
+                "PNG is lossless and large (HDR PNGs exceed Discord's 10 MB limit). JPEG is "
+                "sized for sharing on Discord at full resolution; in HDR it stays HDR.");
   constexpr const char* kLayouts[] = {"Pair", "Pair + side by side"};
   ChoiceSetting(text, kSetScreenshotLayout, "Comparison layout", kLayouts,
                 "Side by side adds one file showing NR off (left) and NR on (right), "
@@ -17024,11 +20871,11 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     SliderSetting(text, kSetScreenshotMaxMB, "JPEG size limit (MB)", 0.f, 50.f, "%.0f",
                   "10 is Discord's upload limit without Nitro. 0 turns the limit off.");
   }
+  const bool model_diagnostic = screenshot::ResolveSource(
+      screenshot::source_mode.load(), screenshot::separate_presentation.load())
+      == screenshot::SourceMode::kEvaluatedBuffer;
   const std::string capture_key = VirtualKeyName(screenshot_hotkey.load());
-  const char* const status = screenshot::HasPending()
-      ? "waiting for GPU completion"
-      : screenshot::IsArmed() ? "armed, waiting for a successful evaluation"
-                              : "idle";
+  const char* const status = screenshot::StatusText();
   if (text.modern) {
     ui::RowLabel("Capture");
     if (ImGui::Button(ui::Tr("Take a screenshot now"), ImVec2(ImGui::CalcItemWidth(), 0.f))) {
@@ -17036,12 +20883,18 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     }
     ui::RowLabel("Screenshot status");
     ImGui::TextWrapped("%s", ui::Tr(status));
+    ImGui::TextWrapped("%s", ui::Tr(model_diagnostic
+        ? "Captures model input/output previews from the last evaluated pass. These exclude look, transfer, game tone mapping and UI; they are not the displayed game frame."
+        : "Captures the same final game frame before and after NR at On Present. HDR stays HDR. Your hook setting is restored automatically."));
     return;
   }
   if (ImGui::Button(("Capture Screenshot (" + capture_key + ")").c_str())) {  // i18n: skip (Developer view)
     screenshot::RequestCapture();
   }
   ImGui::Text("Screenshot (%s): %s", capture_key.c_str(), status);  // i18n: skip (Developer view)
+  ImGui::TextWrapped("%s", model_diagnostic
+      ? "Model input/output previews; exclude look, transfer, game tone mapping and UI. Not a displayed NR-off/on comparison."
+      : "Same final game frame, before/after NR at Present; HDR files keep PQ/BT.2020 (PNG cICP, JPEG ICC cicp). ReShade effects and overlay are excluded.");  // i18n: skip (Developer view)
 }
 
 // Developer view: the classic layout, persisted as UiMode.  Drawn at the
@@ -17082,6 +20935,25 @@ inline void DrawSectionLanguage(const ui::PanelText& text) {
   if (text.modern && choice != 0
       && ui::ResetButton("ui_language_reset", ui::text::kLanguageAuto)) {
     StoreUiLanguage(0);
+  }
+}
+
+// UiIssueNotice (rc11): the HUD's corner note when a health ledger warning
+// starts.  The issues under the status card are listed either way.
+inline void DrawSectionIssueNotice(const ui::PanelText& text) {
+  bool on = health_notice_enabled.load(std::memory_order_relaxed);
+  bool changed = false;
+  if (text.modern) {
+    ui::RowLabel(ui::text::kIssueNotices, ui::text::kIssueNoticesTip);
+    changed = ui::Switch("##issue_notice", &on);
+  } else {
+    changed = ImGui::Checkbox(ui::text::kIssueNotices, &on);
+  }
+  ui::ItemTooltip("%s", text.Tr(ui::text::kIssueNoticesTip));
+  if (changed) {
+    health_notice_enabled = on;
+    if (!on) health_notice_until_ns = 0;
+    reshade::set_config_value(nullptr, kConfigSection, "UiIssueNotice", on);
   }
 }
 
@@ -17128,6 +21000,14 @@ inline const std::string& GameExeName() {
   return name;
 }
 
+// The footer's runtime: the loaded nvngx_dlssnr.dll's file version, as Raw
+// details and the support report state it.
+inline const char* NrRuntimeVersionText() {
+  return direct_runtime_requirements.file_version.empty()
+             ? "not loaded"
+             : direct_runtime_requirements.file_version.c_str();
+}
+
 // What a support thread asks a reporter for, in one paste: the version, the
 // NR-VERDICT and NR-CARD lines exactly as the log states them (so
 // log_verdict.py scores a report like a log), the card's title, the settings
@@ -17135,11 +21015,6 @@ inline const std::string& GameExeName() {
 // Redacted by construction - the game's file name, no path, no hardware id.
 // Atomics and the telemetry line's own lock only: no runtime_mutex, no loader
 // call, so the button is safe from any frame.
-inline const char* NrRuntimeVersionText() {
-  const auto& loader = NgxLoaderView();
-  return loader.nr_file_version.empty() ? "not loaded" : loader.nr_file_version.c_str();
-}
-
 inline std::string BuildSupportReport() {
   const NrVerdict verdict = ComputeNrVerdict(CollectFunnelInputs());
   char verdict_line[512];
@@ -17152,6 +21027,19 @@ inline std::string BuildSupportReport() {
       ui::ComputeStatusCard(CollectCardInputs(verdict, SteadyNowNs()));
   char card_line[128];
   ui::FormatCardLine(card_line, sizeof(card_line), card, "report");
+  // English, like the rest of the report; the issue count is the one title
+  // with a number in it.
+  char card_title[160];
+  std::snprintf(card_title, sizeof(card_title), "%s", card.title);
+  if (card.id == ui::CardId::kActiveWithIssues) {
+    std::snprintf(card_title, sizeof(card_title), card.title, card.issues);
+  }
+  // The ledger's summary line, verbatim, so log_verdict.py reads the report's
+  // warnings as it reads a log's.
+  char warn_line[1280];
+  health::FormatSummaryLine(warn_line, sizeof(warn_line),
+                            health_active_mask.load(std::memory_order_relaxed),
+                            health_entered.load(std::memory_order_relaxed));
   std::string telemetry;
   {
     std::lock_guard<std::mutex> lock(last_telemetry_mutex);
@@ -17164,16 +21052,25 @@ inline std::string BuildSupportReport() {
   report << "RenoDX DLSS5 Generic support report v1\n"
          << "version: " << kAddonVersion << "\n"
          << "game: " << GameExeName() << "\n"
-         << "card: " << card.title << "\n"
+         << "card: " << card_title << "\n"
          << verdict_line << "\n"
          << card_line << "\n"
+         << warn_line << "\n"
          << "hint: " << dlss_user_hint.load() << "\n"
          << "runtime: "
-         << (direct_runtime_sha256.empty()
-                 ? std::string("not loaded")
-                 : "sha256 " + direct_runtime_sha256
+         << (!direct_runtime_sha256.empty()
+                 ? "sha256 " + direct_runtime_sha256
                        + (direct_runtime_reference_match ? " (reference match)"
-                                                         : " (custom build)"))
+                                                         : " (custom build)")
+             : direct_load_state == DirectLoadState::Ready
+                 ? std::string("sha256 unreadable (build unknown)")
+                 : std::string("not loaded"))
+         << (direct_runtime_requirements.file_version.empty()
+                 ? std::string()
+                 : ", file version " + direct_runtime_requirements.file_version)
+         << (nr_gpu_older.load(std::memory_order_relaxed)
+                 ? ", GPU older than the runtime's declared architecture"
+                 : "")
          << "\n"
          << "settings: NeuralUplift=" << enabled.load()
          << " NRIntensity=" << intensity.load()
@@ -17182,11 +21079,6 @@ inline std::string BuildSupportReport() {
          << " NRCodecMode=" << codec_mode.load()
          << " NRFollowInputRes=" << nr_follow_input_res.load()
          << " NRResolutionScale=" << nr_resolution_scale.load()
-         << " NRFoveation=" << nr_foveation.load()
-         << " NRFoveationWidth=" << nr_foveation_width.load()
-         << " NRFoveationHeight=" << nr_foveation_height.load()
-         << " NRFoveationFalloff=" << nr_foveation_falloff.load()
-         << " NRFoveationEdge=" << nr_foveation_edge.load()
          << " EnableHooks="
          << (!hooks_enabled.load() ? 0 : streamline_hooks_enabled.load() ? 1 : 2)
          << " DX11Source="
@@ -17216,12 +21108,12 @@ inline std::string BuildSupportReport() {
 // runs on a thread of its own - never under runtime_mutex, never inside the
 // overlay's present.  The thread holds a reference on this module and ends
 // through FreeLibraryAndExitThread, so an unload cannot pull the code out
-// from under it.  ReShade writes ReShade.log beside ReShade.ini, the folder
-// AddonDirectory() names (BackupConfigFile relies on the same).
+// from under it.  ReShade writes ReShade.log beside ReShade.ini, in its base
+// path - not the addon's folder when an AddonPath is set (ENV-12).
 inline DWORD WINAPI OpenLogFolderMain(void* module) {
   const HRESULT com =
       CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  ShellExecuteW(nullptr, L"open", AddonDirectory().c_str(), nullptr, nullptr,
+  ShellExecuteW(nullptr, L"open", ReShadeBaseDirectory().c_str(), nullptr, nullptr,
                 SW_SHOWNORMAL);
   if (SUCCEEDED(com)) CoUninitialize();
   FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
@@ -17249,6 +21141,16 @@ inline void DrawDiagnostics(const NrVerdict& verdict) {
   } else {
     ImGui::TextColored(ui::tokens::kBad, ui::Tr("failed (0x%08X)"), result);
   }
+  ui::RowLabel(ui::text::kNrCost, ui::text::kNrCostTip);
+  if (char cost[256]; ui::FormatNrCost(cost, sizeof(cost),
+                                       nr_cost_gpu_ms.load(std::memory_order_relaxed),
+                                       nr_cost_present_ms.load(std::memory_order_relaxed),
+                                       nr_cost_frame_ms.load(std::memory_order_relaxed), true)
+                      > 0) {
+    ImGui::TextWrapped("%s", cost);
+  } else {
+    ImGui::TextUnformatted(ui::Tr(ui::text::kNoneYet));
+  }
   // The values wrap inside the panel: a narrow panel ends them at its edge.
   ui::RowLabel(ui::text::kFramesThisSession);
   ImGui::TextWrapped(
@@ -17258,6 +21160,56 @@ inline void DrawDiagnostics(const NrVerdict& verdict) {
       static_cast<unsigned long long>(bypassed_evaluations.load()));
   ui::RowLabel(ui::text::kSkippedBecause, ui::text::kSkippedBecauseTip);
   DrawSkippedReasons(true);
+  // The Present hook point, from the counters the telemetry line's
+  // present[...] block states: frame generation (fg=, or cadence= without
+  // it), the presents NR ran on (with the game's guides or neutral ones),
+  // the ones it skipped, the cross-queue captures it passed over
+  // (in_flight=), and the stability counters (gaps=, slot_waits=,
+  // slot_timeouts=, resets=, fg_flips=).
+  if (const uint64_t present_seen = present_frames_seen.load(std::memory_order_relaxed);
+      present_seen != 0) {
+    const uint32_t multiplier = present_fg_multiplier.load(std::memory_order_relaxed);
+    const auto real = present_guides_real.load(std::memory_order_relaxed);
+    const auto neutral = present_guides_neutral.load(std::memory_order_relaxed);
+    const auto in_flight = present_guides_in_flight.load(std::memory_order_relaxed);
+    const auto declines = [](NrDeclineReason reason) {
+      return static_cast<unsigned long long>(
+          nr_decline_counts[static_cast<size_t>(reason)].load(std::memory_order_relaxed));
+    };
+    ui::RowLabel(ui::text::kAtPresent, ui::text::kAtPresentTip);
+    ImGui::BeginGroup();
+    if (multiplier > 1) {
+      ImGui::TextWrapped(ui::Tr(present_prefg_active.load() ? ui::text::kFrameGenBeforeFg
+                                : present_frames.load() == 0 ? ui::text::kFrameGenEvery
+                                                             : ui::text::kFrameGenGameFrames),
+                         multiplier);
+    } else {
+      ImGui::TextWrapped(ui::Tr(ui::text::kNoFrameGen),
+                         present_cadence.load(std::memory_order_relaxed));
+    }
+    ImGui::TextWrapped(ui::Tr(ui::text::kPresentStability),
+                       static_cast<unsigned long long>(present_gaps.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(
+                           present_slot_waits.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(
+                           present_slot_timeouts.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(
+                           present_history_resets.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(
+                           present_fg_flips.load(std::memory_order_relaxed)));
+    ImGui::TextWrapped(ui::Tr(ui::text::kPresentRuns),
+                       static_cast<unsigned long long>(real + neutral),
+                       static_cast<unsigned long long>(real),
+                       static_cast<unsigned long long>(neutral));
+    ImGui::TextWrapped(ui::Tr(ui::text::kPresentSkips), declines(NrDeclineReason::kPresentBusy),
+                       declines(NrDeclineReason::kPresentRepeat),
+                       declines(NrDeclineReason::kPresentNoGuides));
+    if (in_flight != 0) {
+      ImGui::TextWrapped(ui::Tr(ui::text::kPresentInFlight),
+                         static_cast<unsigned long long>(in_flight));
+    }
+    ImGui::EndGroup();
+  }
   ui::RowLabel(ui::text::kWorkingResolution);
   if (last_input_width.load() != 0) {
     ImGui::TextWrapped("%ux%u -> %ux%u", last_input_width.load(), last_input_height.load(),
@@ -17277,6 +21229,10 @@ inline void DrawDiagnostics(const NrVerdict& verdict) {
                                   : "Direct3D 12, after upscaling")
              : std::strcmp(verdict.path, "foreign") == 0
                  ? "Direct3D 12, from a DX11 bridge tool"
+             : std::strcmp(verdict.path, "present") == 0
+                 ? (std::strcmp(verdict.api, "d3d11") == 0
+                        ? "Direct3D 11 bridge, at the present"
+                        : "Direct3D 12, at the present")
                  : "not running"));
 
   static int64_t copied_ns = 0;
@@ -17302,7 +21258,9 @@ inline void DrawDiagnostics(const NrVerdict& verdict) {
   if (copied_ns != 0 && SteadyNowNs() - copied_ns < 4'000'000'000LL) {
     ImGui::TextColored(ui::tokens::kGood, "%s", ui::Tr(ui::text::kReportCopied));
   }
-  // Raw details stays English: it is what a support thread reads.
+  // Raw details stays English: it is what a support thread reads.  It holds
+  // the Diagnostics settings, so it opens once when one differs from its
+  // default, like the Look's Limits fold: a value is never hidden.
   if (AnyModified({kDiagnosticsSettings})) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
   if (ImGui::TreeNodeEx("raw_details", 0, "%s", ui::Tr(ui::text::kRawDetails))) {
     DrawSectionDiagnosticsRaw();
@@ -17325,11 +21283,15 @@ inline constexpr ResolutionPreset kResolutionPresets[] = {
 static_assert(std::size(kResolutionPresets) == std::size(ui::text::kResolutionLabels));
 
 // i18n: end
+// The issue report (rc11): BeginIssueReport and the panel's steps.
 #include "report_flow.hpp"
 
 // The alpha44 layout, verbatim: Developer view (UiMode=classic).
 inline void DrawClassicLayout(reshade::api::effect_runtime* runtime) {
   const ui::PanelText& text = ui::kClassicText;
+  // The hook point above every section: which insertion point the sections
+  // steer is the first thing this view answers.
+  DrawSectionHookPoint(text);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_DefaultOpen;
   if (ImGui::CollapsingHeader("Neural Rendering", kSectionFlags)) {
@@ -17359,6 +21321,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime) {
   }
   ImGui::Separator();
   DrawSectionLanguage(text);
+  DrawSectionIssueNotice(text);
   DrawSectionLayoutToggle();
 }
 
@@ -17374,12 +21337,19 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
                              const NrVerdict& verdict) {
   const ui::PanelText& text = ui::kModernText;
   // U5: under the status card until dismissed; the Developer view has none.
+  // Its body says whether DLSS is needed: always on Upscaled and Render, at
+  // the Present hook point only with Depth and motion: Required (v8.0.3).
   if (!ui_welcomed.load()) {
+    static_assert(kPresentGuidesOptional == 0 && kPresentGuidesRequired == 1
+                  && kPresentGuidesNever == 2);  // kWelcomeBodyPresent's order
+    const uint32_t guides = present_guides.load(std::memory_order_relaxed);
     ImGui::PushID("welcome");  // DrawStatusCard's child id is fixed
     if (ui::DrawStatusCard({.tone = ui::CardTone::kIdle,
                             .glyph = ui::CardGlyph::kInfo,
                             .title = ui::text::kWelcomeTitle,
-                            .body = ui::text::kWelcomeBody,
+                            .body = PresentHookServes() && guides < std::size(ui::text::kWelcomeBodyPresent)
+                                        ? ui::text::kWelcomeBodyPresent[guides]
+                                        : ui::text::kWelcomeBody,
                             .fix = {ui::text::kWelcomeSteps[0],
                                     ui::text::kWelcomeSteps[1],
                                     ui::text::kWelcomeSteps[2]},
@@ -17392,6 +21362,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     ui::SectionGap();
   }
   DrawSectionNrCore(text);
+  // Where NR runs, directly under the switch that turns it on and the
+  // intensity that scales it - the two other controls every section below
+  // depends on.  Through rc2 it sat inside Performance, below the Look.
+  DrawSectionHookPoint(text);
 
   const bool follow = nr_follow_input_res.load();
   const float scale = nr_resolution_scale.load();
@@ -17479,19 +21453,185 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
 
   ui::SectionGap();
   DrawSectionLanguage(text);
+  DrawSectionIssueNotice(text);
   ImGui::Separator();
   {
     ui::StyleScope footer;
     footer.FontSize(ui::SmallFontSize())
         .Color(ImGuiCol_Text, ui::tokens::kTextSecondary);
     ImGui::PushTextWrapPos(0.f);
-    ImGui::Text(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(), GameExeName().c_str());
+    ImGui::Text(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(),
+                GameExeName().c_str());
     ImGui::PopTextWrapPos();
   }
   DrawSectionRestoreDefaults(runtime, text);
   ui::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x
                      + ImGui::CalcTextSize(ui::Tr(ui::text::kDeveloperView)).x);
   DrawSectionLayoutToggle();
+}
+
+// ---- Faster (rc11): NR's cheaper settings, one click each ------------------
+// A player measured 57 fps with another NR add-on and 38 with this one, and
+// the difference was where and at what size NR ran: settings they could not
+// see the price of.  The status card now states the price (FormatNrCost), and
+// these put the cheaper settings one click away.
+
+// Where NR runs and at what size: the settings a Faster option moves.
+struct NrPlacement {
+  uint32_t hook = kHookUpscaled;  // NRHookPoint
+  bool follow = false;  // NRFollowInputRes (Match game)
+  float scale = 1.f;    // NRResolutionScale
+};
+
+// NR's working pixels at a placement, from the last evaluate's sizes
+// (ComputeNrWorkingResolution's rule): the render resolution before
+// upscaling or under Match game, the DLSS output after it, times the scale
+// squared.  `now_pre`: the path that last ran, whose reference last_output_*
+// is.  0 while a size is unknown (the render share needs one evaluate after
+// upscaling).
+inline double NrWorkingPixels(const NrPlacement& at, bool now_pre) {
+  const double reference = static_cast<double>(last_output_width.load(std::memory_order_relaxed))
+                           * last_output_height.load(std::memory_order_relaxed);
+  const double share = dlss_render_share.load(std::memory_order_relaxed);
+  const double render = now_pre ? reference : reference * share;
+  const double output = now_pre ? (share > 0.0 ? reference / share : 0.0) : reference;
+  const double scale = std::clamp(at.scale, 0.33f, 1.f);
+  return at.follow ? render : (at.hook == kHookRender ? render : output) * scale * scale;
+}
+
+// NR's GPU time at another working size, scaled from the measured time by a
+// fixed part plus a per-pixel part fitted to NR 310.8 at one pass on an RTX
+// 5090: 7.71-7.82 ms at 3840x2160 and 2.84 ms at 1920x1080 give 1.20 ms +
+// 0.79 ms per million pixels.  The ratio carries it to other GPUs and pass
+// counts.  On the same GPU it models pre-SR from 2560x1440 at 4.1 ms (the
+// frame moved 3.9 ms) and 50 % at 4K at 2.8 ms (3.02 measured, the
+// upsampling included): an estimate, and the panel says so.
+inline float EstimateNrMs(float measured_ms, double now_pixels, double target_pixels) {
+  constexpr double kFixedMs = 1.20;
+  constexpr double kMsPerPixel = 0.79e-6;
+  return static_cast<float>(measured_ms * (kFixedMs + kMsPerPixel * target_pixels)
+                            / (kFixedMs + kMsPerPixel * now_pixels));
+}
+
+// A Faster option, or its Undo: the insertion point and the working
+// resolution as the panel's own controls set them, applied at once.
+inline void ApplyNrPlacement(const NrPlacement& to) {
+  if (to.hook != hook_point.load()) kSetHookPoint.Commit(static_cast<float>(to.hook));
+  if (to.follow != nr_follow_input_res.load()
+      || std::abs(to.scale - nr_resolution_scale.load()) >= 0.005f) {
+    nr_follow_input_res = to.follow;
+    nr_resolution_scale = to.scale;
+    CommitResolutionMode(to.follow ? 1 : to.scale < 0.999f ? 2 : 0);
+  }
+}
+
+// The Faster options, under the status card: before upscaling, resolution
+// 50 %, both, each with NR's
+// estimated GPU time per frame after it.  An option is drawn only when it
+// changes something and saves time, and nothing is applied by itself; Undo
+// puts back the settings from before the first click.  Every click is
+// logged.  Overlay thread: published atomics only.
+inline void DrawFasterPresets() {
+  static NrPlacement undo;
+  static bool undo_armed = false;
+  const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
+  const NrPlacement now{hook_point.load(), nr_follow_input_res.load(),
+                        nr_resolution_scale.load()};
+  // Ray Reconstruction keeps NR after upscaling (PreSrTakes).
+  const bool pre_possible = !logged_pre_sr_rr.load(std::memory_order_relaxed);
+  const bool now_pre = now.hook == kHookRender && pre_possible;
+  const double now_pixels = NrWorkingPixels(now, now_pre);
+  const NrPlacement options[] = {
+      {kHookRender, now.follow, now.scale}, {now.hook, false, 0.5f}, {kHookRender, false, 0.5f}};
+  static_assert(std::size(options) == std::size(ui::text::kFasterOptions));
+  double drawn[std::size(options)] = {};
+  size_t drawn_count = 0;
+  for (size_t i = 0; i < std::size(options); ++i) {
+    const NrPlacement& to = options[i];
+    if (gpu_ms <= 0.f || now_pixels <= 0.0 || (to.hook == kHookRender && !pre_possible)) continue;
+    const double to_pixels = NrWorkingPixels(to, now_pre);
+    // The same placement, no saving, an unknown size, or the same as an
+    // option already drawn (Both, once one half is set): not an option.
+    if (to_pixels <= 0.0 || to_pixels >= 0.95 * now_pixels
+        || std::any_of(drawn, drawn + drawn_count,
+                       [to_pixels](double pixels) { return std::abs(pixels - to_pixels) < 0.01 * to_pixels; })) {
+      continue;
+    }
+    if (drawn_count == 0) {
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(ui::Tr(ui::text::kFaster));
+    }
+    drawn[drawn_count++] = to_pixels;
+    const float to_ms = EstimateNrMs(gpu_ms, now_pixels, to_pixels);
+    char label[160];
+    std::snprintf(label, sizeof(label), ui::Tr(ui::text::kFasterOptions[i]), to_ms);
+    ui::SameLineIfFits(ImGui::CalcTextSize(label).x + 2.f * ImGui::GetStyle().FramePadding.x);
+    if (ImGui::Button((std::string(label) + "###faster" + std::to_string(i)).c_str())) {
+      if (!undo_armed) {
+        undo = now;
+        undo_armed = true;
+      }
+      char english[160];
+      std::snprintf(english, sizeof(english), ui::text::kFasterOptions[i], to_ms);
+      char line[400];
+      std::snprintf(line, sizeof(line),
+                    "NR Faster option: %s chosen at %.2f ms of NR GPU time per frame (was"  // i18n: skip
+                    " NRHookPoint=%u NRFollowInputRes=%d NRResolutionScale=%.2f); Undo"
+                    " restores NRHookPoint=%u NRFollowInputRes=%d NRResolutionScale=%.2f",
+                    english, gpu_ms, now.hook, now.follow, now.scale, undo.hook, undo.follow,
+                    undo.scale);
+      Log(reshade::log::level::info, line);
+      ApplyNrPlacement(to);
+    }
+    ui::ItemTooltip("%s", ui::Tr(ui::text::kFasterTips[i]));
+  }
+  if (!undo_armed) return;
+  if (drawn_count != 0) {
+    ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr(ui::text::kFasterUndo)).x
+                       + 2.f * ImGui::GetStyle().FramePadding.x);
+  }
+  if (ImGui::Button(ui::Tr(ui::text::kFasterUndo))) {
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "NR Faster option undone: NRHookPoint=%u NRFollowInputRes=%d"  // i18n: skip
+                  " NRResolutionScale=%.2f",
+                  undo.hook, undo.follow, undo.scale);
+    Log(reshade::log::level::info, line);
+    ApplyNrPlacement(undo);
+    undo_armed = false;
+  }
+}
+
+// The health ledger's active rows under the status card (rc11), one card
+// each with the row's own fix: warnings amber, a game's limits gray, in table
+// order.  Log-tone rows are the log's alone.  Published atomics and the ini
+// list's own lock only: no runtime_mutex from the overlay.
+inline void DrawHealthIssues() {
+  const uint64_t mask = health_active_mask.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < health::kRowCount; ++i) {
+    const health::Row& row = health::kRows[i];
+    if (((mask >> i) & 1u) == 0 || row.tone == health::Tone::kLog) continue;
+    char measure[192];
+    std::snprintf(measure, sizeof(measure), ui::Tr(row.measure),
+                  health_row_values[i].load(std::memory_order_relaxed) * row.measure_scale);
+    const std::string note =
+        std::string(ui::Tr(health::ActorLabel(row.actor))) + " | " + measure;
+    std::string body = ui::Tr(row.body);
+    if (std::strcmp(row.slug, "ini_value_invalid") == 0) {
+      std::lock_guard<std::mutex> lock(ini_issues_mutex);
+      for (const auto& [key, text] : ini_issues) body += "\n" + key + "=" + text;
+    }
+    const bool warn = row.tone == health::Tone::kWarn;
+    ImGui::PushID(static_cast<int>(i));  // DrawStatusCard's child id is fixed
+    ui::DrawStatusCard({.tone = warn ? ui::CardTone::kWarn : ui::CardTone::kIdle,
+                        .glyph = warn ? ui::CardGlyph::kWarning : ui::CardGlyph::kInfo,
+                        .title = row.title,
+                        .body = body.c_str(),
+                        .path_note = note.c_str(),
+                        .fix = {row.fix, row.fix2},
+                        .fix_count = static_cast<size_t>((row.fix != nullptr) + (row.fix2 != nullptr))});
+    ImGui::PopID();
+  }
 }
 
 inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
@@ -17516,12 +21656,16 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
       if (card.action == ui::CardAction::kTurnOn) SetNrEnabledFromUi(true);
       if (card.action == ui::CardAction::kOpenDiagnostics) ui_open_diagnostics = true;
     }
+    // The Faster options sit with the cost line.
+    DrawFasterPresets();
+    DrawHealthIssues();
     DrawIssueReport();
     if (classic) {
       ui::StyleScope footer;
       footer.FontSize(ui::SmallFontSize())
           .Color(ImGuiCol_Text, ui::tokens::kTextSecondary);
-      ImGui::Text(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(), GameExeName().c_str());
+      ImGui::Text(ui::text::kFooter, kAddonVersion, NrRuntimeVersionText(),
+                  GameExeName().c_str());
     }
     if (streamline_hooks_enabled.load() && hooks_enabled.load()) {
       ImGui::PushTextWrapPos(0.f);
@@ -17568,6 +21712,10 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
         .Var(ImGuiStyleVar_CellPadding, ImVec2(0.f, 0.f));
     if (ImGui::BeginChild("##nr_panel", ImVec2(0.f, 0.f),
                           ImGuiChildFlags_AlwaysUseWindowPadding)) {
+      // Every line of text wraps at the column's (the classic layout: the
+      // panel's) edge.  Through v8.5.0-rc9 only some blocks did: a readout
+      // after a row label, a translated hint and most Developer-view lines
+      // were cut off mid-word there.
       ImGui::PushTextWrapPos(0.f);
       if (ui_classic_layout.load()) {
         DrawPanelBody(runtime);
@@ -17588,11 +21736,6 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
   }
   SettleSlider(false);
   if (!ui_capture_dir.empty()) {
-    if (ui_capture_tooltip) {
-      ImGui::SetNextWindowPos(ImVec2(ImGui::GetFontSize() * 38.f, ImGui::GetFontSize() * 8.f));
-      ui::force_next_tooltip = true;
-      ui::ItemTooltip("%s", ui::Tr(ui::text::kTransferTip));
-    }
     ui_panel_draws.fetch_add(1, std::memory_order_relaxed);
     ui_panel_ns.fetch_add(static_cast<uint64_t>(SteadyNowNs() - started),
                           std::memory_order_relaxed);
@@ -17642,10 +21785,6 @@ inline bool InitUiCapture() {
   std::error_code error;
   std::filesystem::create_directories(dir, error);
   ui_capture_dir = dir;
-  length = 0;
-  ui_capture_tooltip =
-      getenv_s(&length, buffer, sizeof(buffer), "RENODX_NR_TEST_UI_TOOLTIP") == 0
-      && std::strcmp(buffer, "1") == 0;
   length = 0;
   ui_capture_defaults_view =
       getenv_s(&length, buffer, sizeof(buffer), "RENODX_NR_TEST_UI_VIEW") == 0
@@ -17762,10 +21901,12 @@ inline void OnUiCapturePresent(reshade::api::effect_runtime* runtime) {
   }
 }
 
-// One timestamped backup beside this game's global ReShade.ini,
-// taken immediately before a config migration rewrites keys inside it.
-// Failures are silent by design: a missing/unreadable INI must not block
-// loading, and the migration itself stays correct without the backup.
+// One timestamped backup of the ReShade.ini this game runs with (in ReShade's
+// base path, not the addon's folder: ENV-12), taken immediately before a
+// config migration rewrites keys inside it.  A missing/unreadable INI must not
+// block loading, and the migration itself stays correct without the backup -
+// but a rollback the player counts on that does not exist must be said (red
+// team ENV site 13: every failure was silent), so each outcome is one line.
 inline void BackupConfigFile(const char* suffix) {
   try {
     const std::filesystem::path ini = ReShadeBaseDirectory() / "ReShade.ini";
@@ -17802,13 +21943,88 @@ inline void BackupConfigFile(const char* suffix) {
 // just does not re-announce itself.
 inline std::atomic_bool config_value_rejected_logged{false};
 
+inline std::string IniNumber(double value) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%g", value);
+  return text;
+}
+
+// ENV-01: every numeric key's raw text, before the typed reads below (which
+// take a partial parse for a success and a bool for an int).  A comma decimal
+// on a float key or a true/false word on a switch is what the player meant:
+// it is rewritten that way, so the typed read and every later save get it.
+// Anything else that is not a whole number goes on the ini_value_invalid list
+// with the text as written; LoadConfiguration adds the value in use.
+inline void ReadIniRawValues() {
+  using health::IniKind;
+  struct Key {
+    const char* key;
+    IniKind kind;
+  };
+  // Keys LoadConfiguration reads outside the Setting registry.
+  static constexpr Key kExtraKeys[] = {
+      {"ConfigVersion", IniKind::kUint},   {"EnableHooks", IniKind::kUint},
+      {"NRMaxWorksets", IniKind::kUint},   {"NRTelemetrySeconds", IniKind::kUint},
+      {"DedupeMode", IniKind::kUint},      {"ListStateMode", IniKind::kUint},
+      {"NRWorksetFreePolicy", IniKind::kUint},
+      {"NRShutdownQuiesce", IniKind::kBool},
+      {"NRVkStateRestore", IniKind::kUint},
+      {"NRPresentMVecUnits", IniKind::kUint},
+      {"NRPresentPreFgContract", IniKind::kUint},
+      {"NRAutoFgFallback", IniKind::kUint},
+      {"NRNormTrace", IniKind::kBool},     {"NRScreenshotPlanes", IniKind::kBool},
+      {"UiWelcomed", IniKind::kBool},      {"UiIssueNotice", IniKind::kBool},
+      {"NRGlobalTone", IniKind::kFloat},
+  };
+  const auto check = [](const char* key, IniKind kind) {
+    char raw[128] = {};
+    size_t size = sizeof(raw) - 1;
+    if (!reshade::get_config_value(nullptr, kConfigSection, key, raw, &size)) return;
+    const health::IniValue read = health::ReadIniValue(raw, size, kind);
+    if (read.read != health::IniRead::kRepaired && read.read != health::IniRead::kInvalid) {
+      return;
+    }
+    // As the player wrote it: ReShade split the line on its commas.
+    std::string written(raw, size);
+    std::replace(written.begin(), written.end(), '\0', ',');
+    while (!written.empty() && written.back() == ',') written.pop_back();
+    if (read.read == health::IniRead::kInvalid) {
+      NoteIniIssue(key, written);
+      return;
+    }
+    if (kind == IniKind::kFloat) {
+      reshade::set_config_value(nullptr, kConfigSection, key, static_cast<float>(read.value));
+    } else {
+      reshade::set_config_value(nullptr, kConfigSection, key, read.value != 0.0);
+    }
+    Log(reshade::log::level::info,
+        std::string("ReShade.ini [RenoDX.DLSS5] ") + key + "=" + written + " read as "
+            + IniNumber(read.value) + " and saved that way");
+  };
+  for (const SettingGroup& section : kSettingSections) {
+    for (const Setting* setting : section) {
+      check(setting->key, setting->f != nullptr   ? IniKind::kFloat
+                          : setting->u != nullptr ? IniKind::kUint
+                                                  : IniKind::kBool);
+    }
+  }
+  for (const Key& extra : kExtraKeys) check(extra.key, extra.kind);
+}
+
 inline float SanitizeFloatKey(
     float value,
     float fallback,
     float lo,
     float hi,
     const char* key) {
-  if (std::isfinite(value)) return std::clamp(value, lo, hi);
+  if (std::isfinite(value)) {
+    const float clamped = std::clamp(value, lo, hi);
+    if (clamped != value) {
+      NoteIniIssue(key, IniNumber(value) + " (using " + IniNumber(clamped) + ")");
+    }
+    return clamped;
+  }
+  NoteIniIssue(key, IniNumber(value) + " (using " + IniNumber(fallback) + ")");
   if (!config_value_rejected_logged.exchange(true)) {
     Log(reshade::log::level::warning,
         std::string("config key ") + key
@@ -17824,6 +22040,7 @@ inline uint32_t SanitizeEnumKey(
     uint32_t max_value,
     const char* key) {
   if (value >= min_value && value <= max_value) return value;
+  NoteIniIssue(key, std::to_string(value) + " (using " + std::to_string(fallback) + ")");
   if (!config_value_rejected_logged.exchange(true)) {
     Log(reshade::log::level::warning,
         std::string("config key ") + key + " has value "
@@ -17834,15 +22051,6 @@ inline uint32_t SanitizeEnumKey(
 }
 
 inline void LoadConfiguration() {
-  bool saved_crash_dump = false;
-  reshade::get_config_value(nullptr, kConfigSection, "NRCrashDump", saved_crash_dump);
-  lastgasp::dumps_on.store(saved_crash_dump, std::memory_order_relaxed);
-  char report_hosts[256]{};
-  size_t report_hosts_length = sizeof(report_hosts);
-  if (reshade::get_config_value(nullptr, kConfigSection, "NRReportHost", report_hosts, &report_hosts_length)) {
-    issue_report::host_setting = report_hosts;
-  }
-
   // Config schema marker (kConfigVersion at the top of this file).  v5.3
   // replaces the wholesale stale-config reset - the v5 failure mode that
   // silently erased user tuning - with TARGETED key-wise migration: reads are
@@ -17851,6 +22059,7 @@ inline void LoadConfiguration() {
   // future-version file is read tolerantly and never rewritten.
   // EnableHooks stays exempt - it is a per-game support knob, not a user
   // setting, and a migration must never flip a game's needed hook policy.
+  ReadIniRawValues();
   uint32_t stored_config_version = 0;
   const bool version_present = reshade::get_config_value(
       nullptr, kConfigSection, "ConfigVersion", stored_config_version);
@@ -17861,6 +22070,18 @@ inline void LoadConfiguration() {
   // nothing and the apply section below persists a fresh default state.
   bool saved_enabled = defaults::kEnabled;
   bool saved_pre_upscale = defaults::kPreSr;
+  uint32_t saved_present_guides = defaults::kPresentGuides;
+  uint32_t saved_present_encoding = defaults::kPresentEncoding;
+  float saved_present_white = defaults::kPresentWhiteNits;
+  uint32_t saved_present_white_source = defaults::kPresentWhiteSource;
+  bool saved_present_ui_correction = defaults::kPresentUiCorrection;
+  uint32_t saved_present_frames = defaults::kPresentFrames;
+  uint32_t saved_present_fg_source = defaults::kPresentFgSource;
+  uint32_t saved_present_pre_fg = defaults::kPresentPreFg;
+  uint32_t saved_present_pre_fg_contract = defaults::kPresentPreFgContract;
+  uint32_t saved_present_mvec_units = defaults::kPresentMvecUnits;
+  uint32_t saved_auto_fg_fallback = defaults::kAutoFgFallback;
+  uint32_t saved_vk_state_restore = defaults::kVkStateRestore;
   uint32_t saved_codec_mode = defaults::kCodecMode;
   float saved_anchor = defaults::kProxyAnchorNits;
   uint32_t saved_preset = defaults::kPreset;
@@ -17891,6 +22112,7 @@ inline void LoadConfiguration() {
   float saved_norm_slew = defaults::kNormSlewStops;
   float saved_norm_attack = defaults::kNormAttackStops;
   float saved_norm_release = defaults::kNormReleaseStops;
+  bool saved_norm_cut_aware = defaults::kNormCutAware;
   bool saved_chained_history = defaults::kChainedHistory;
   bool saved_neural_floor_guard = defaults::kNeuralFloorGuard;
   uint32_t saved_toggle_key = defaults::kToggleHotkey;
@@ -17906,11 +22128,14 @@ inline void LoadConfiguration() {
   bool saved_follow_input = defaults::kFollowInputRes;
   float saved_res_scale = defaults::kResolutionScale;
   bool saved_gpu_timers = defaults::kGpuTimers;
+  bool saved_crash_dump = defaults::kCrashDump;
+  bool saved_cost_meter = defaults::kCostMeter;
   bool saved_edit_trace = defaults::kEditTrace;
   // The look stage (PLAN_NR_LOOK_V71.md 3): every value starts at the
   // identity, so an ini without the keys loads a look that changes nothing.
   bool saved_look_mode = defaults::kLookMode;
   look::Settings saved_look = defaults::kLook;
+  uint32_t saved_detail_stability = defaults::kDetailStability;
   // Per-pass model steering (group G), passes 2 onward.
   struct SavedSteering {
     bool follow = defaults::kPassFollow;
@@ -17928,6 +22153,34 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NeuralUplift", saved_enabled);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRPreUpscale", saved_pre_upscale);
+  // NRHookPoint replaces NRPreUpscale; a config without it migrates from the
+  // older key, which stays readable (and is no longer written).
+  uint32_t saved_hook_point = saved_pre_upscale ? kHookRender : defaults::kHookPoint;
+  reshade::get_config_value(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentEncoding", saved_present_encoding);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentWhiteNits", saved_present_white);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentWhiteSource", saved_present_white_source);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentUICorrection", saved_present_ui_correction);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentFrames", saved_present_frames);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentFgSource", saved_present_fg_source);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentPreFg", saved_present_pre_fg);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentPreFgContract", saved_present_pre_fg_contract);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRPresentMVecUnits", saved_present_mvec_units);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRAutoFgFallback", saved_auto_fg_fallback);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRVkStateRestore", saved_vk_state_restore);
   const bool has_stored_codec = reshade::get_config_value(
       nullptr, kConfigSection, "NRCodecMode", saved_codec_mode);
   reshade::get_config_value(nullptr, kConfigSection, "NRProxyAnchor", saved_anchor);
@@ -17980,8 +22233,17 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRChromaClamp", saved_chroma_clamp);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRTransferMode", saved_transfer_mode);
+  float saved_style_guard = defaults::kStyleHighlightGuard;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRStyleHighlightGuard", saved_style_guard);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRDisplayPedestal", saved_display_pedestal);
+  uint32_t saved_sdr_black_restore = defaults::kSdrBlackRestore;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRSdrBlackRestore", saved_sdr_black_restore);
+  uint32_t saved_output_rect = defaults::kOutputRect;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NROutputRect", saved_output_rect);
   uint32_t saved_dedupe_mode = defaults::kDedupeMode;
   reshade::get_config_value(
       nullptr, kConfigSection, "DedupeMode", saved_dedupe_mode);
@@ -17997,6 +22259,8 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRNormAttackStops", saved_norm_attack);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRNormReleaseStops", saved_norm_release);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRNormCutAware", saved_norm_cut_aware);
   const bool has_stored_chained = reshade::get_config_value(
       nullptr, kConfigSection, "NRChainedHistory", saved_chained_history);
   reshade::get_config_value(
@@ -18006,29 +22270,23 @@ inline void LoadConfiguration() {
   reshade::get_config_value(nullptr, kConfigSection, "NRToggleKey", saved_toggle_key);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRScreenshotKey", saved_screenshot_key);
-  uint32_t saved_screenshot_format = 0;
-  reshade::get_config_value(
-      nullptr, kConfigSection, "NRScreenshotFormat", saved_screenshot_format);
-  screenshot::file_format =
-      SanitizeEnumKey(saved_screenshot_format, 0u, 0u, 2u, "NRScreenshotFormat");
-  uint32_t saved_screenshot_layout = 0;
-  reshade::get_config_value(
-      nullptr, kConfigSection, "NRScreenshotLayout", saved_screenshot_layout);
-  screenshot::layout =
-      SanitizeEnumKey(saved_screenshot_layout, 0u, 0u, 1u, "NRScreenshotLayout");
-  uint32_t saved_jpeg_quality = 95;
-  reshade::get_config_value(
-      nullptr, kConfigSection, "NRScreenshotJpegQuality", saved_jpeg_quality);
-  screenshot::jpeg_quality =
-      SanitizeEnumKey(saved_jpeg_quality, 95u, 80u, 100u, "NRScreenshotJpegQuality");
-  uint32_t saved_max_megabytes = 10;
-  reshade::get_config_value(
-      nullptr, kConfigSection, "NRScreenshotMaxMB", saved_max_megabytes);
-  screenshot::max_megabytes =
-      SanitizeEnumKey(saved_max_megabytes, 10u, 0u, 500u, "NRScreenshotMaxMB");
   uint32_t saved_worksets_read = saved_worksets;
   reshade::get_config_value(nullptr, kConfigSection, "NRMaxWorksets", saved_worksets_read);
   saved_worksets = saved_worksets_read;
+  // v8.0.1 stability keys (ini-only, like NRMaxWorksets): the NR memory
+  // release policy and the game-is-leaving latch's kill switch.  Both are
+  // applied in the sanitize block below, beside NRMaxWorksets.
+  uint32_t saved_free_policy = kDefaultWorksetFreePolicy;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRWorksetFreePolicy", saved_free_policy);
+  uint32_t saved_disable_release = kDefaultDisableRelease;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRDisableRelease", saved_disable_release);
+  bool saved_shutdown_quiesce = true;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRShutdownQuiesce", saved_shutdown_quiesce);
+  shutdown_quiesce_enabled.store(
+      saved_shutdown_quiesce, std::memory_order_relaxed);
   // v5 stacking + NR resolution.
   uint32_t saved_passes_read = saved_passes;
   reshade::get_config_value(nullptr, kConfigSection, "NRPasses", saved_passes_read);
@@ -18066,6 +22324,8 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRResolutionScale", saved_res_scale);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRGpuTimers", saved_gpu_timers);
+  reshade::get_config_value(nullptr, kConfigSection, "NRCrashDump", saved_crash_dump);
+  reshade::get_config_value(nullptr, kConfigSection, "NRCostMeter", saved_cost_meter);
   reshade::get_config_value(nullptr, kConfigSection, "NREditTrace", saved_edit_trace);
   reshade::get_config_value(nullptr, kConfigSection, "NRLookMode", saved_look_mode);
   reshade::get_config_value(nullptr, kConfigSection, "NRLookStrength", saved_look.strength);
@@ -18089,12 +22349,16 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRLookDetailRadius", saved_look.detail_radius);
   reshade::get_config_value(nullptr, kConfigSection, "NRLookHalo", saved_look.halo);
   reshade::get_config_value(
+      nullptr, kConfigSection, "NRLookHaloBrightSide", saved_look.halo_bright);
+  reshade::get_config_value(
       nullptr, kConfigSection, "NRLookStabilize", saved_look.stabilize);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRLookStabilizeMs", saved_look.stabilize_ms);
   reshade::get_config_value(
       nullptr, kConfigSection, "NRLookStabilizeDetail", saved_look.stabilize_detail);
   reshade::get_config_value(nullptr, kConfigSection, "NRLookUpsample", saved_look.upsample);
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRDetailStability", saved_detail_stability);
   // Diagnostics, read-only from the ini (never persisted): the telemetry line
   // interval (0 = off) and the per-frame normalization trace.
   uint32_t saved_telemetry_seconds = telemetry_seconds.load();
@@ -18105,16 +22369,44 @@ inline void LoadConfiguration() {
   reshade::get_config_value(
       nullptr, kConfigSection, "NRNormTrace", saved_norm_trace);
   norm_trace_enabled = saved_norm_trace;
+  // Both trace CSVs go beside this game's ReShade.ini, never into a shared
+  // AddonPath folder where another game's run would truncate them (ENV-12).
   if (saved_norm_trace) {
-    norm_trace::Configure(AddonDirectory() / "RenoDX-DLSS5-normtrace.csv");
+    norm_trace::Configure(ReShadeBaseDirectory() / "RenoDX-DLSS5-normtrace.csv");
   }
   bool saved_screenshot_planes = false;
   reshade::get_config_value(
       nullptr, kConfigSection, "NRScreenshotPlanes", saved_screenshot_planes);
   screenshot::diagnostic_planes_enabled = saved_screenshot_planes;
+  uint32_t saved_screenshot_source = 0;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRScreenshotSource", saved_screenshot_source);
+  screenshot::source_mode =
+      SanitizeEnumKey(saved_screenshot_source, 0u, 0u, 2u, "NRScreenshotSource");
+  // Screenshot files (screenshot.hpp): format, layout, JPEG quality, size cap.
+  uint32_t saved_screenshot_format = 0;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRScreenshotFormat", saved_screenshot_format);
+  screenshot::file_format =
+      SanitizeEnumKey(saved_screenshot_format, 0u, 0u, 2u, "NRScreenshotFormat");
+  uint32_t saved_screenshot_layout = 0;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRScreenshotLayout", saved_screenshot_layout);
+  screenshot::layout =
+      SanitizeEnumKey(saved_screenshot_layout, 0u, 0u, 1u, "NRScreenshotLayout");
+  uint32_t saved_jpeg_quality = 95;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRScreenshotJpegQuality", saved_jpeg_quality);
+  screenshot::jpeg_quality =
+      SanitizeEnumKey(saved_jpeg_quality, 95u, 80u, 100u, "NRScreenshotJpegQuality");
+  uint32_t saved_max_megabytes = 10;
+  reshade::get_config_value(
+      nullptr, kConfigSection, "NRScreenshotMaxMB", saved_max_megabytes);
+  screenshot::max_megabytes =
+      SanitizeEnumKey(saved_max_megabytes, 10u, 0u, 500u, "NRScreenshotMaxMB");
   // NREditTrace can be switched on in the Developer view at any time, so its
   // CSV path is set whether or not it starts on.
-  edit_trace::Configure(AddonDirectory() / "RenoDX-DLSS5-edittrace.csv");
+  edit_trace::Configure(ReShadeBaseDirectory() / "RenoDX-DLSS5-edittrace.csv");
   // Read unconditionally: hook policy is a per-game support knob (see the
   // comment at the flag definitions) and must survive a config reset.
   // 0 = inert, 1 = NGX + Streamline, 2 = NGX only (default).  NGX-only keeps
@@ -18150,6 +22442,30 @@ inline void LoadConfiguration() {
     bool saved_welcomed = false;
     reshade::get_config_value(nullptr, kConfigSection, "UiWelcomed", saved_welcomed);
     ui_welcomed = saved_welcomed;
+  }
+  {
+    bool saved_notice = true;
+    reshade::get_config_value(nullptr, kConfigSection, "UiIssueNotice", saved_notice);
+    health_notice_enabled = saved_notice;
+  }
+  // NRReportHost (rc11, ini-only): the issue report's upload hosts, tried in
+  // order; "none" saves the zip only.  ReShade splits the value on its
+  // commas and joins the parts with '\0', which ParseHosts reads too.
+  {
+    char saved_hosts[128] = {};
+    size_t saved_hosts_length = sizeof(saved_hosts) - 1;
+    std::string hosts = report::kDefaultHosts;
+    if (reshade::get_config_value(nullptr, kConfigSection, "NRReportHost", saved_hosts,
+                                  &saved_hosts_length)) {
+      hosts.assign(saved_hosts, (std::min)(saved_hosts_length, sizeof(saved_hosts) - 1));
+    }
+    std::string unknown;
+    report::ParseHosts(hosts, &unknown);
+    if (!unknown.empty()) {
+      NoteIniIssue("NRReportHost", unknown + " (unknown host; known: litterbox, tempsh, none)");
+    }
+    std::lock_guard lock(issue_report::mutex);
+    issue_report::host_setting = hosts;
   }
   // UiLanguage (v7.0.0): a language code from ui::kLanguages; "auto", absent
   // or a code this build does not know follows ReShade's language.
@@ -18238,43 +22554,6 @@ inline void LoadConfiguration() {
       Log(reshade::log::level::info, dx11_line.str());
     }
   }
-  // Motion transport is an ini-only bridge compatibility selector. This
-  // function runs at DLL_PROCESS_ATTACH; changing the key requires an addon
-  // reload, which tears down and rebuilds its bridge surface sets. Auto
-  // preserves direct sharing first, then tries the lossless RGBA32F route and
-  // the explicit FP16 precision fallback for exact R32G32_FLOAT inputs.
-  {
-    char saved_motion_transport[32] = {};
-    size_t saved_motion_transport_length = sizeof(saved_motion_transport) - 1;
-    const bool stored_value = reshade::get_config_value(
-        nullptr, kConfigSection, "DX11MotionTransport", saved_motion_transport,
-        &saved_motion_transport_length);
-    BridgeMotionTransportPreference effective =
-        BridgeMotionTransportPreference::kAuto;
-    const char* origin = stored_value ? "stored" : "default";
-    std::string stored(saved_motion_transport);
-    for (char& c : stored) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (stored_value) {
-      if (stored == "direct") {
-        effective = BridgeMotionTransportPreference::kDirect;
-      } else if (stored == "lossless") {
-        effective = BridgeMotionTransportPreference::kLossless;
-      } else if (stored == "fp16") {
-        effective = BridgeMotionTransportPreference::kFp16;
-      } else if (stored != "auto") {
-        origin = "fallback";
-      }
-    }
-    bridge_motion_transport_preference.store(
-        static_cast<uint32_t>(effective), std::memory_order_relaxed);
-    Log(reshade::log::level::info,
-        std::string("DX11MotionTransport=")
-            + BridgeMotionPreferenceName(effective) + " (" + origin
-            + "): applies to R32G32_FLOAT motion; auto tries direct, lossless"
-              " RGBA32F, then FP16 RGBA16F; fp16 rounds through binary16");
-  }
   // ForeignNr (ini only): yield (default, and any unknown value) stands the
   // addon down once another producer creates a feature-18 instance; observe
   // keeps NR running and only logs it (see foreign_nr_seen).
@@ -18287,17 +22566,13 @@ inline void LoadConfiguration() {
                          && _stricmp(saved_foreign_nr, "observe") == 0);
   }
 
-  uint32_t retired_hook = saved_pre_upscale ? 1u : 0u;
-  const bool has_retired_hook = reshade::get_config_value(
-      nullptr, kConfigSection, "NRHookPoint", retired_hook);
-
   // Targeted migration (v4 schema).  Exactly the two inherited defaults the
   // handoff names, applied once, after a timestamped file backup; everything
   // else the user stored loads untouched.  A stored false/anchored value was
   // written by PersistConfig echoing the OLD defaults - it is inherited, not
   // chosen - so it migrates; the backup preserves it for rollback, and a
   // later explicit user write (post-v4 marker) is always honored.
-  if (migrate_config && (has_stored_uplift || version_present || has_retired_hook)) {
+  if (migrate_config && (has_stored_uplift || version_present)) {
     BackupConfigFile(
         (stored_config_version < 4
              ? std::string("pre-v4-migration")
@@ -18321,7 +22596,7 @@ inline void LoadConfiguration() {
           "config schema v" + std::to_string(stored_config_version)
               + " migrated key-wise to v" + std::to_string(kConfigVersion)
               + " (inherited NRCodecMode/NRChainedHistory defaults adopted;"
-                " the original ReShade.ini was backed up beside the game config)");
+                " the original ReShade.ini was backed up next to the addon)");
     }
     if (stored_config_version < 5) {
       // NRPQCalibration changed meaning with the v6 codec math: 2.5375 was
@@ -18354,60 +22629,54 @@ inline void LoadConfiguration() {
               + " (inherited NRNormGovernor=1 adopts the Stable governor;"
                 " set NRNormGovernor=1 to return to Slew)");
     }
-  }
-
-  if (stored_config_version < 8u) {
-    // rc10 has the original before/after-SR paths. Present is not a v7.5 mode.
-    if (has_retired_hook) {
-      saved_pre_upscale = retired_hook == 1u;
+    if (stored_config_version < 7 && saved_disable_release == 1u) {
+      saved_disable_release = kDefaultDisableRelease;
       Log(reshade::log::level::info,
-          "NRHookPoint migrated to NRPreUpscale; Present maps to Upscaled in v7.5");
+          "config schema v" + std::to_string(stored_config_version)
+              + " migrated key-wise to v" + std::to_string(kConfigVersion)
+              + " (inherited NRDisableRelease=1 adopts v7's bypass-only F6;"
+                " set NRDisableRelease=1 to release NR's memory while NR is off)");
     }
-    // Explicit Edge-aware has the same meaning in both schemas. New v8
-    // upsampling modes and SDR pedestal modes fall back to rc10's defaults.
-    if (saved_look.upsample != 1u) saved_look.upsample = 0u;
-    if (saved_display_pedestal > 1u) saved_display_pedestal = 0u;
-  }
-  std::string ignored_keys;
-  for (const char* key : {"NRAutoFgFallback", "NRScreenshotSource", "NROutputRect",
-                          "NRDetailStability", "NRLookHaloBrightSide",
-                          "NRSdrBlackRestore", "NRStyleHighlightGuard"}) {
-    char value[256]{};
-    size_t size = sizeof(value);
-    if (reshade::get_config_value(nullptr, kConfigSection, key, value, &size)) {
-      if (!ignored_keys.empty()) ignored_keys += ", ";
-      ignored_keys += key;
-    }
-  }
-  if (!ignored_keys.empty()) {
-    Log(reshade::log::level::info, "v7.5 ignores v8-only settings: " + ignored_keys);
   }
 
   max_worksets = SanitizeEnumKey(
       saved_worksets, kDefaultMaxWorksets, 1u, 8u, "NRMaxWorksets");
+  // v8.0.1 stability keys; sanitized here so a corrupted line logs like any
+  // other (the reads above only moved the raw values).  The latch switch is a
+  // bool: absent, corrupted or non-true all load as the default (on).
+  workset_free_policy.store(
+      SanitizeEnumKey(saved_free_policy, kDefaultWorksetFreePolicy, 0u, 1u,
+                      "NRWorksetFreePolicy"),
+      std::memory_order_relaxed);
+  disable_release_mode.store(
+      SanitizeEnumKey(saved_disable_release, kDefaultDisableRelease, 0u, 1u,
+                      "NRDisableRelease"),
+      std::memory_order_relaxed);
   stack_passes = SanitizeEnumKey(
       saved_passes, defaults::kStackPasses, 1u, kMaxNrPasses, "NRPasses");
+  // Each pass's own key, so a clamp names the line the player wrote.
   for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
     pass_intensity[pass - 1] = SanitizeFloatKey(
         saved_pass_values[pass - 1][0], defaults::kPassStrength, 0.f, 2.f,
-        "NRPassIntensity");
+        kSetPassIntensity[pass - 1].key);
     pass_transfer_strength[pass - 1] = SanitizeFloatKey(
         saved_pass_values[pass - 1][1], defaults::kTransferStrength, 0.f, 1.f,
-        "NRPassTransfer");
+        kSetPassTransfer[pass - 1].key);
     pass_color_strength[pass - 1] = SanitizeFloatKey(
         saved_pass_values[pass - 1][2], defaults::kColorStrength, 0.f, 1.f,
-        "NRPassColor");
+        kSetPassColor[pass - 1].key);
     // The per-pass steering takes its pass-1 counterpart's range.
     const SavedSteering& steering = saved_steering[pass - 1];
     pass_follow[pass - 1] = steering.follow;
-    pass_style[pass - 1] =
-        SanitizeEnumKey(steering.style, defaults::kStyle, 0u, 2u, "NRPassStyle");
+    pass_style[pass - 1] = SanitizeEnumKey(steering.style, defaults::kStyle, 0u, 2u,
+                                           kSetPassStyle[pass - 1].key);
     pass_local_tone[pass - 1] = SanitizeFloatKey(
-        steering.local_tone, defaults::kLocalTone, 0.f, 2.f, "NRPassLocalTone");
+        steering.local_tone, defaults::kLocalTone, 0.f, 2.f, kSetPassLocalTone[pass - 1].key);
     pass_local_structure[pass - 1] = SanitizeFloatKey(
-        steering.structure, defaults::kLocalStructure, 0.f, 2.f, "NRPassStructure");
+        steering.structure, defaults::kLocalStructure, 0.f, 2.f,
+        kSetPassStructure[pass - 1].key);
     pass_skin_structure[pass - 1] = SanitizeFloatKey(
-        steering.skin, defaults::kSkinStructure, -1.f, 1.f, "NRPassSkin");
+        steering.skin, defaults::kSkinStructure, -1.f, 1.f, kSetPassSkin[pass - 1].key);
     pass_auto_mask[pass - 1] = steering.auto_mask;
     pass_ui_correction[pass - 1] = steering.ui_correction;
   }
@@ -18415,35 +22684,9 @@ inline void LoadConfiguration() {
   nr_resolution_scale = SanitizeFloatKey(
       saved_res_scale, defaults::kResolutionScale, 0.33f, 1.f,
       "NRResolutionScale");
-  {
-    // Foveated NR (foveation.hpp).
-    bool saved_foveation = defaults::kFoveation;
-    uint32_t saved_width = defaults::kFoveationWidth;
-    uint32_t saved_height = defaults::kFoveationHeight;
-    uint32_t saved_falloff = defaults::kFoveationFalloff;
-    float saved_edge = defaults::kFoveationEdge;
-    reshade::get_config_value(nullptr, kConfigSection, "NRFoveation", saved_foveation);
-    reshade::get_config_value(nullptr, kConfigSection, "NRFoveationWidth", saved_width);
-    reshade::get_config_value(nullptr, kConfigSection, "NRFoveationHeight", saved_height);
-    reshade::get_config_value(nullptr, kConfigSection, "NRFoveationFalloff", saved_falloff);
-    reshade::get_config_value(nullptr, kConfigSection, "NRFoveationEdge", saved_edge);
-    nr_foveation = saved_foveation;
-    // Pixel values are only bounded here; the output resolution clamps them
-    // every frame (foveation::MakeAxis), so one setting serves any display.
-    nr_foveation_width = SanitizeEnumKey(
-        saved_width, defaults::kFoveationWidth, 0u, defaults::kFoveationMaxPixels,
-        "NRFoveationWidth");
-    nr_foveation_height = SanitizeEnumKey(
-        saved_height, defaults::kFoveationHeight, 0u, defaults::kFoveationMaxPixels,
-        "NRFoveationHeight");
-    nr_foveation_falloff = SanitizeEnumKey(
-        saved_falloff, defaults::kFoveationFalloff, 0u, defaults::kFoveationMaxPixels,
-        "NRFoveationFalloff");
-    nr_foveation_edge = SanitizeFloatKey(
-        saved_edge, defaults::kFoveationEdge, foveation::kMinEdge, foveation::kMaxEdge,
-        "NRFoveationEdge");
-  }
   gpu_timers_enabled = saved_gpu_timers;
+  lastgasp::dumps_on = saved_crash_dump;
+  cost_meter_enabled = saved_cost_meter;
   edit_trace_enabled = saved_edit_trace;
   look_mode = saved_look_mode;
   look_strength = SanitizeFloatKey(
@@ -18475,16 +22718,54 @@ inline void LoadConfiguration() {
       saved_look.detail_radius, defaults::kLook.detail_radius, 0.25f, 4.f,
       "NRLookDetailRadius");
   look_halo = SanitizeFloatKey(saved_look.halo, defaults::kLook.halo, 0.f, 1.f, "NRLookHalo");
+  look_halo_bright = SanitizeFloatKey(
+      saved_look.halo_bright, defaults::kLook.halo_bright, 0.f, 1.f,
+      "NRLookHaloBrightSide");
   look_stabilize = SanitizeEnumKey(
       saved_look.stabilize, defaults::kLook.stabilize, 0u, 2u, "NRLookStabilize");
   look_stabilize_ms = SanitizeFloatKey(
       saved_look.stabilize_ms, defaults::kLook.stabilize_ms, 10.f, 250.f,
       "NRLookStabilizeMs");
   look_stabilize_detail = saved_look.stabilize_detail;
+  // Keep saved choices: Auto 0 and Edge-aware 1 take the transport with v7's
+  // point input, Classic stays 2, and 3 explicitly selects v8.0.2's area
+  // input (look_stage.hpp kUpsample*).
   look_upsample = SanitizeEnumKey(
-      saved_look.upsample, defaults::kLook.upsample, 0u, 1u, "NRLookUpsample");
+      saved_look.upsample, defaults::kLook.upsample, look::kUpsampleAuto,
+      look::kUpsampleAreaInput, "NRLookUpsample");
+  detail_stability = SanitizeEnumKey(
+      saved_detail_stability, defaults::kDetailStability, 0u, 2u, "NRDetailStability");
   enabled = saved_enabled;
-  nr_before_upscale = saved_pre_upscale;
+  hook_point = SanitizeEnumKey(
+      saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
+  present_guides = SanitizeEnumKey(
+      saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
+  present_encoding = SanitizeEnumKey(
+      saved_present_encoding, defaults::kPresentEncoding, 0u, 3u, "NRPresentEncoding");
+  present_white_nits = SanitizeFloatKey(
+      saved_present_white, defaults::kPresentWhiteNits, 0.f, 10000.f,
+      "NRPresentWhiteNits");
+  present_white_source = SanitizeEnumKey(
+      saved_present_white_source, defaults::kPresentWhiteSource, 0u, 1u,
+      "NRPresentWhiteSource");
+  present_ui_correction = saved_present_ui_correction;
+  present_frames = SanitizeEnumKey(
+      saved_present_frames, defaults::kPresentFrames, 0u, 1u, "NRPresentFrames");
+  present_fg_source = SanitizeEnumKey(
+      saved_present_fg_source, defaults::kPresentFgSource, 0u, 2u, "NRPresentFgSource");
+  present_pre_fg = SanitizeEnumKey(
+      saved_present_pre_fg, defaults::kPresentPreFg, 0u, 3u, "NRPresentPreFg");
+  present_pre_fg_contract = SanitizeEnumKey(
+      saved_present_pre_fg_contract, defaults::kPresentPreFgContract, 0u, 1u,
+      "NRPresentPreFgContract");
+  present_mvec_units = SanitizeEnumKey(
+      saved_present_mvec_units, defaults::kPresentMvecUnits, 0u, 2u,
+      "NRPresentMVecUnits");
+  auto_fg_fallback = SanitizeEnumKey(
+      saved_auto_fg_fallback, defaults::kAutoFgFallback, 0u, 1u,
+      "NRAutoFgFallback");
+  vk::state_restore = SanitizeEnumKey(
+      saved_vk_state_restore, defaults::kVkStateRestore, 0u, 1u, "NRVkStateRestore");
   codec_mode = SanitizeEnumKey(
       saved_codec_mode, defaults::kCodecMode, 0u, 3u, "NRCodecMode");
   proxy_anchor_nits = SanitizeFloatKey(
@@ -18540,8 +22821,15 @@ inline void LoadConfiguration() {
       "NRChromaClamp");
   transfer_mode = SanitizeEnumKey(
       saved_transfer_mode, defaults::kTransferMode, 0u, 1u, "NRTransferMode");
+  style_highlight_guard = SanitizeFloatKey(
+      saved_style_guard, defaults::kStyleHighlightGuard, 0.f, 2.f,
+      "NRStyleHighlightGuard");
   display_pedestal = SanitizeEnumKey(
-      saved_display_pedestal, defaults::kDisplayPedestal, 0u, 1u, "NRDisplayPedestal");
+      saved_display_pedestal, defaults::kDisplayPedestal, 0u, 2u, "NRDisplayPedestal");
+  sdr_black_restore = SanitizeEnumKey(
+      saved_sdr_black_restore, defaults::kSdrBlackRestore, 0u, 2u, "NRSdrBlackRestore");
+  nr_output_rect = SanitizeEnumKey(
+      saved_output_rect, defaults::kOutputRect, 0u, 2u, "NROutputRect");
   dedupe_mode = SanitizeEnumKey(
       saved_dedupe_mode, defaults::kDedupeMode, 0u, 1u, "DedupeMode");
   list_state_mode.store(static_cast<int>(SanitizeEnumKey(
@@ -18561,6 +22849,7 @@ inline void LoadConfiguration() {
   norm_release_stops = SanitizeFloatKey(
       saved_norm_release, defaults::kNormReleaseStops, 0.05f, 16.f,
       "NRNormReleaseStops");
+  norm_cut_aware = saved_norm_cut_aware;
   chained_temporal_history = saved_chained_history;
   neural_floor_guard = saved_neural_floor_guard;
   toggle_hotkey =
@@ -18568,6 +22857,23 @@ inline void LoadConfiguration() {
   screenshot_hotkey = saved_screenshot_key >= 0x08 && saved_screenshot_key <= 0xFE
       ? saved_screenshot_key
       : VK_F5;
+  // ENV-01: every value that could not be used as written, with the one in
+  // use, once per load; the ini_value_invalid row shows the same list.
+  {
+    std::lock_guard<std::mutex> lock(ini_issues_mutex);
+    for (auto& [key, text] : ini_issues) {
+      if (text.find(" (using ") == std::string::npos) {
+        for (const SettingGroup& section : kSettingSections) {
+          for (const Setting* setting : section) {
+            if (key == setting->key) text += " (using " + IniNumber(setting->Get()) + ")";
+          }
+        }
+      }
+      Log(reshade::log::level::warning,
+          "ReShade.ini [RenoDX.DLSS5] " + key + "=" + text
+              + ": this value could not be used as written");
+    }
+  }
   // Stamp the schema marker.  A migrated config persists its (possibly
   // rewritten) values coherently with the new marker so a later incremental
   // widget save cannot resurrect pre-migration values around it.  A
@@ -18594,6 +22900,22 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (device == nullptr) return;
   destroy_device_events.fetch_add(1, std::memory_order_relaxed);
   const bool is_d3d12 = device->get_api() == reshade::api::device_api::d3d12;
+  // The Vulkan device whose DLSS evaluates the Vulkan hooks serve takes the
+  // D3D12 device's place below: a session that never armed NR states its
+  // final telemetry line and verdict on its teardown, and vk-host's lanes
+  // read both (without this a short Vulkan session printed neither).
+  const bool is_vulkan = device->get_api() == reshade::api::device_api::vulkan;
+  const auto vk_native = reinterpret_cast<VkDevice>(device->get_native());
+  const VkDevice vk_owner = vk::game_device.load(std::memory_order_relaxed);
+  const bool is_vk_game = is_vulkan && vk_native == vk_owner;
+  // v8.5 picks the owner at the first DLSS create or evaluate, so a session
+  // that never armed NR has none; its last Vulkan device alive speaks for
+  // it instead (an auxiliary device torn down earlier does not).
+  bool is_vk_session = is_vk_game;
+  if (is_vulkan && vk_owner == nullptr) {
+    std::lock_guard lock(vk::context_mutex);
+    is_vk_session = vk::api_devices.size() == 1 && vk::api_devices.contains(vk_native);
+  }
   if (is_d3d12) {
     destroy_device_d3d12_events.fetch_add(1, std::memory_order_relaxed);
   }
@@ -18609,12 +22931,19 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   if (!logged_first_destroy.exchange(true)) {
     std::ostringstream message;
     message << "first destroy_device observed: api="
-            << (is_d3d12 ? "d3d12" : "other") << " native=0x" << std::hex
+            << (is_d3d12 ? "d3d12" : is_vulkan ? "vulkan" : "other") << " native=0x" << std::hex
             << static_cast<uint64_t>(device->get_native()) << " tracked=0x"
             << tracked;
     Log(reshade::log::level::info, message.str());
   }
-  if (!is_d3d12) {
+  if (is_vk_game) {
+    RuntimeLock lock(runtime_mutex);
+    vk::OnDestroyGameDevice();
+  }
+  if (is_vulkan) {
+    vk::OnDestroyDeviceContext(device);
+  }
+  if (!is_d3d12 && !is_vk_session) {
     // NR's tracked device is always a D3D12 one, so a D3D11 device is never
     // compared with it (alpha45 did, and a D3D11 device born at a released
     // one's address "matched").  The D3D11 device that counts is the one the
@@ -18629,10 +22958,13 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       Log(reshade::log::level::info,
           "the D3D11 device the bridge serves is being destroyed; releasing NR"
           " state for re-arm (Direct3D 11 bridge)");
-      Shutdown();
+      const bool released = Shutdown();
       RuntimeLock lock(runtime_mutex);
-      screenshot::AbortPending();
+      if (released) screenshot::AbortPending();
+      // The game's D3D11 features died with it (see the D3D12 case below).
       created_feature_ids.clear();
+      uncreated_dlss_handles.clear();
+      block_classified_fg_handles.clear();
       create_contracts.clear();
     }
     return;
@@ -18657,7 +22989,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     // is for, and a game that spins up a D3D11 device for its launcher must
     // not spend the session's one final verdict on it.
     static std::atomic_bool emitted_final_verdict{false};
-    if (is_d3d12 && !emitted_final_verdict.exchange(true)) {
+    if ((is_d3d12 || is_vk_session) && !emitted_final_verdict.exchange(true)) {
       // Same flush as Shutdown()'s, for the sessions Shutdown() cannot
       // reach - which, as the comment above says, is exactly the set this
       // branch exists for.  The telemetry line carries everything the
@@ -18694,8 +23026,12 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   destroy_device_matches.fetch_add(1, std::memory_order_relaxed);
   {
+    // The game's features died with the device they were created on; a
+    // record left behind would classify a later handle at the same address.
     RuntimeLock lock(runtime_mutex);
     created_feature_ids.clear();
+    uncreated_dlss_handles.clear();
+    block_classified_fg_handles.clear();
     create_contracts.clear();
   }
   if (direct_device == nullptr) {
@@ -18709,9 +23045,10 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   Log(reshade::log::level::info,
       "tracked D3D12 device is being destroyed; releasing NR state for re-arm");
-  Shutdown();
-  RuntimeLock lock(runtime_mutex);
-  screenshot::AbortPending();
+  if (Shutdown()) {
+    RuntimeLock lock(runtime_mutex);
+    screenshot::AbortPending();
+  }
 }
 
 // The teardown trigger.
@@ -18743,11 +23080,13 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // pipelines: a GPU page fault, a TDR the driver could not recover from, a
 // PC that needed its power button.  Now the destroy only marks the teardown
 // pending, and the release runs when every recording carrying NR work was
-// submitted and has completed - at once when that is already true (a game
-// that idled the GPU first), otherwise on the next present or queue destroy.
-// An evaluate on the same device in between resumes NR on the state it has
-// (NrWaitsForTeardown).  Without the proof - no queue detour - the state is
-// kept, as v6 always did.
+// submitted, has completed and was closed (rc11, LIFE-08: a completed list
+// the game never Reset can be executed again) - at once when that is already
+// true (a game that idled the GPU first), otherwise on the next present or
+// queue destroy.  An evaluate on the same device in between resumes NR on
+// the state it has (NrWaitsForTeardown); one on another device lets a
+// replayable proof release (TeardownMayRelease).  Without the proof - no
+// queue detour - the state is kept, as v6 always did.
 //
 // Known limitation: NR is device-scoped, and so is the match here - a game
 // that destroys a SECOND swapchain on the same device tears NR down with it
@@ -18757,6 +23096,12 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (resize || swapchain == nullptr) return;
   if (shutting_down.load(std::memory_order_acquire)) return;
+  // The Present hook point's stream of this swapchain goes with it, through
+  // retirement (its recorded work can still be on the GPU).
+  GuardHook([&] {
+    RuntimeLock lock(runtime_mutex);
+    RetirePresentStream(swapchain);
+  });
   destroy_swapchain_events.fetch_add(1, std::memory_order_relaxed);
   // The bridge can hold its private device before NR itself ever
   // initialized on it (no evaluate reached the runtime yet).
@@ -18792,15 +23137,24 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       return;
     }
     destroy_swapchain_matches.fetch_add(1, std::memory_order_relaxed);
+    // A deferred last-feature teardown (TIME-12 b) runs here and now: the
+    // session it waited for a recreate in is ending.
+    const bool deferred =
+        foreign_teardown_due_ns.exchange(0, std::memory_order_acq_rel) != 0;
     Log(reshade::log::level::info,
         bridge_live
             ? "the D3D11 swapchain is being destroyed; releasing NR state for"
               " re-arm (Direct3D 11 bridge)"
+        : deferred
+            ? "the D3D11 swapchain is being destroyed while the foreign"
+              " session's last-feature teardown waits for a recreate; running"
+              " it now, releasing NR state for re-arm"
             : "the D3D11 swapchain is being destroyed; releasing NR state for"
               " re-arm (foreign D3D12 source)");
-    Shutdown();
-    RuntimeLock lock(runtime_mutex);
-    screenshot::AbortPending();
+    if (Shutdown()) {
+      RuntimeLock lock(runtime_mutex);
+      screenshot::AbortPending();
+    }
     return;
   }
   if (direct_device == nullptr) return;
@@ -18813,13 +23167,16 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (static_cast<uint64_t>(device->get_native()) != tracked) return;
   destroy_swapchain_matches.fetch_add(1, std::memory_order_relaxed);
   teardown_pending_since_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+  teardown_device_native.store(tracked, std::memory_order_relaxed);
+  teardown_other_device_waiting.store(false, std::memory_order_relaxed);
   teardown_pending.store(true, std::memory_order_release);
   if (ServicePendingTeardown()) return;
   Log(reshade::log::level::info,
       "the swapchain on the device NR was initialized on is being destroyed"
-      " while recorded NR work has not completed (a game thread can still"
-      " submit it); NR state is released once it has, and an evaluate on the"
-      " same device resumes NR instead");
+      " while recorded NR work has not completed or its list was never Reset"
+      " (a game thread can still submit it, or execute it again); NR state is"
+      " released once it is complete and closed, and an evaluate on the same"
+      " device resumes NR instead");
 }
 
 // Memory-ownership teardown shared by every detach flavor: remove the NGX
@@ -18831,29 +23188,21 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 // device rebuilds and come off in DetachLite only.
 inline void UnhookInstalledDetours() {
   UnhookNgx11Detours();
+  vk::Unhook();
+  // detour_guard takes each detour off only where it still heads its target,
+  // and passes another hooker's chain through our trampoline instead of
+  // overwriting it (Detours' own detach restores its saved bytes blindly).
   if (streamline_hooks_installed.load(std::memory_order_relaxed)) {
-    if (hooked_streamline_module != nullptr) {
-      renodx::utils::vtable::Unhook(hooked_streamline_module, kStreamlineHooks);
+    for (const detour_guard::Hook& hook : kStreamlineHooks) {
+      NoteDetourRemoval(detour_guard::Detach(hook));
     }
     streamline_hooks_installed.store(false, std::memory_order_relaxed);
-    hooked_streamline_module = nullptr;
-    real_streamline_evaluate = nullptr;
-    real_streamline_set_tag = nullptr;
-    real_streamline_set_tag_for_frame = nullptr;
   }
   if (ngx_any_hooked.load(std::memory_order_relaxed)) {
     for (int s = 0; s < kMaxNgxSlots; ++s) {
-      if (!ngx_slot_used[s]) continue;
-      auto items = MakeNgxHookItems(s);
-      renodx::utils::vtable::Unhook(ngx_slot_module[s], items);
+      if (ngx_slot_used[s]) ReleaseNgxSlot(kNgx12Slots, s);
     }
-    for (int s = 0; s < kMaxNgxSlots; ++s) {
-      ngx_slot_used[s] = false;
-      ngx_slot_module[s] = nullptr;
-      ngx_slot_real[s] = {};
-      ngx_slot_noncore[s].store(false, std::memory_order_relaxed);
-    }
-    ngx_hooked_modules.clear();
+    ngx_refused_modules.clear();
     ngx_failed_modules.clear();
     ngx_any_hooked.store(false, std::memory_order_relaxed);
     hooks_installed = false;
@@ -18899,7 +23248,9 @@ inline void DetachLite() {
 // callback drain below no new NR work can be recorded, so the proof is
 // checked again there, and a failed check - an evaluate that was in flight
 // when the caller looked, or one that resumed on the same device - lowers
-// `shutting_down` and releases nothing.  Returns whether it released.
+// `shutting_down` and releases nothing.  Every caller releases nothing when
+// the bounded waits for submitted work end without proving it complete (v8,
+// TIME-12; the state is kept, see below).  Returns whether it released.
 inline bool Shutdown(bool proof_gated) {
   // One teardown at a time.  A swapchain teardown that finds another one
   // running leaves it to that one (and the next present retries); any other
@@ -18924,9 +23275,9 @@ inline bool Shutdown(bool proof_gated) {
   // count of Sleep(1)s: at the default 15.6 ms timer resolution 500 of those
   // were 7.8 s, and a swapchain teardown runs under ReShade's lock on the
   // present queue.  A swapchain teardown that still sees a callback inside
-  // addon state releases nothing and is retried; any other caller proceeds
-  // under runtime_mutex, which still serializes against a slow callback,
-  // where an unbounded spin could hang the game at exit.
+  // addon state releases nothing and is retried. This applies to every
+  // caller: acquiring runtime_mutex later cannot make a queue-fence snapshot
+  // taken while a callback still records cover that callback's later work.
   shutting_down.store(true, std::memory_order_seq_cst);
   const int64_t drain_deadline_ns = SteadyNowNs() + 500 * 1000000LL;
   while (callbacks_in_flight.load(std::memory_order_seq_cst) != 0
@@ -18934,31 +23285,111 @@ inline bool Shutdown(bool proof_gated) {
     Sleep(1);
   }
   const bool drained = callbacks_in_flight.load(std::memory_order_seq_cst) == 0;
-  if (proof_gated
-      && (!drained || !teardown_pending.load(std::memory_order_acquire)
-          || !TeardownProofHolds())) {
+  if (!drained) {
+    if (teardown_unproven.fetch_add(1, std::memory_order_relaxed) + 1
+        <= kTeardownUnprovenLogCap) {
+      Log(reshade::log::level::warning,
+          "teardown: NR state is KEPT, not released: a hook callback was still"
+          " active after 500 ms; its recording can still reach NR resources"
+          " (counted as teardown[unproven_kept=])");
+    }
     shutting_down.store(false, std::memory_order_release);
     return false;
   }
-  if (!drained) {
-    Log(reshade::log::level::warning,
-        "a hook callback was still inside NR state 500 ms into the teardown;"
-        " releasing under the runtime lock");
+  const submission::RecordedWork proof =
+      proof_gated ? TeardownProof() : submission::RecordedWork::kComplete;
+  if (proof_gated
+      && (!teardown_pending.load(std::memory_order_acquire)
+          || !TeardownMayRelease(proof))) {
+    shutting_down.store(false, std::memory_order_release);
+    return false;
+  }
+  // Features and worksets are released below without a retirement proof, and
+  // a swapchain rebuilt on the SAME device (a fullscreen toggle done by
+  // recreate) keeps that GPU running.  So the work already submitted is
+  // waited for first, bounded: the D3D11 bridge's queue (no bridged evaluate
+  // can start now) and every tracked queue.  When a wait ends without that
+  // proof - a GPU shared with other processes, a deep backlog at destroy -
+  // NOTHING is released (v8, TIME-12): no feature, workset, pipeline, NGX
+  // runtime or bridge object, no NGX shutdown and no FreeLibrary; until then
+  // they were "released anyway" under work that could still run, a GPU
+  // use-after-free and a TDR.  The state is kept exactly as a refused
+  // swapchain teardown keeps it, hooks included: a later teardown, or the
+  // same device's next evaluate, proceeds from it, and a device that is gone
+  // for good keeps it until process exit - a leak, never a crash.
+  const bool bridge_drained = DrainBridgeQueue();
+  const bool queues_finished = WaitForTrackedQueues();
+  bool present_finished = false;
+  {
+    RuntimeLock lock(runtime_mutex);
+    present_finished = PresentRingComplete();
+  }
+  if (!bridge_drained || !queues_finished || !present_finished) {
+    const uint64_t kept =
+        teardown_unproven.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (kept <= kTeardownUnprovenLogCap) {
+      Log(reshade::log::level::warning,
+          std::string("teardown: NR state is KEPT, not released: ")
+              + (!bridge_drained ? "the D3D11 bridge's Direct3D 12 queue"
+                 : !present_finished ? "the Present command-list ring"
+                                     : "a tracked queue")
+              + " had not finished its submitted work, so NR's work is not"
+                " proven complete (counted as teardown[unproven_kept=]); a"
+                " later teardown or the next evaluate on this device goes on"
+                " from it"
+              + (kept == kTeardownUnprovenLogCap
+                     ? "; further occurrences are not logged"
+                     : ""));
+    }
+    shutting_down.store(false, std::memory_order_release);
+    return false;
   }
   if (teardown_pending.exchange(false, std::memory_order_acq_rel)
       && proof_gated) {
-    const int64_t waited_ms =
+    const std::string waited_ms = std::to_string(
         (SteadyNowNs()
          - teardown_pending_since_ns.load(std::memory_order_relaxed))
-        / 1000000;
-    Log(reshade::log::level::info,
-        "the swapchain on the device NR was initialized on was destroyed and"
-        " every recording that carries NR work has completed ("
-            + std::to_string(waited_ms)
-            + " ms after the destroy); releasing NR state for re-arm");
+        / 1000000);
+    // A replayable recording with no queue left to run it is as complete as
+    // a closed one; only the new-device releases give something up.
+    const bool replayable = proof == submission::RecordedWork::kReplayable;
+    const bool proven = proof == submission::RecordedWork::kComplete
+                        || (replayable && !AnyQueueTracked());
+    if (!proven) {
+      (replayable ? teardown_replayable_releases : teardown_abandoned_releases)
+          .fetch_add(1, std::memory_order_relaxed);
+    }
+    Log(proven ? reshade::log::level::info : reshade::log::level::warning,
+        std::string("the swapchain on the device NR was initialized on was"
+                    " destroyed and ")
+            + (proof == submission::RecordedWork::kComplete
+                   ? "every recording that carries NR work has completed"
+               : proven
+                   ? "every recording that carries NR work has completed, and"
+                     " with the game's last queue gone none can run again"
+               : replayable
+                   ? "the game now renders on another device; a recording"
+                     " that carries NR work completed but was never Reset, so"
+                     " the game could still execute it again on the old device"
+                   : "the game now renders on another device; a recording"
+                     " that carries NR work on the old device is still"
+                     " unsubmitted or unfinished, taken as abandoned")
+            + " (" + waited_ms
+            + " ms after the destroy); releasing NR state for re-arm"
+            + (proven ? ""
+               : replayable
+                   ? " so NR runs on the new device (counted as"
+                     " teardown[replayable_release=])"
+                   : " so NR runs on the new device (counted as"
+                     " teardown[abandoned_release=])"));
   }
-  if (lastgasp::dumps_on.load()) lastgasp::Phase("shutdown:begin", true);
+  // This release is the one a deferred foreign teardown waited to run.
+  foreign_teardown_due_ns.store(0, std::memory_order_release);
   debug::Mark("shutdown:begin");
+  // [phase] lines (lastgasp.hpp): the last one a dead session wrote says
+  // how far its teardown got (Onimusha v8.5.0-rc1 ended after the lock
+  // report with no crash record).
+  lastgasp::Phase("shutdown:begin", true);
   // BEFORE the shutdown verdict, not after: EmitTelemetry ends by stating
   // its own `trigger=interval` verdict, and the last verdict in the log has
   // to be the final one.
@@ -18975,6 +23406,7 @@ inline bool Shutdown(bool proof_gated) {
   // log said seen=197, because the run ended mid-interval - 43 frames that
   // no reader, and no test, could account for.
   EmitNrVerdict("shutdown");
+  EmitHealthSummary();
   // And the card that verdict shows, outside the rate limit: the lanes read
   // it as the session's last card.
   {
@@ -19004,24 +23436,6 @@ inline bool Shutdown(bool proof_gated) {
               + std::to_string(total));
     }
   }
-  if (const uint64_t unproven =
-          nr_runtime_reinit_unproven.load(std::memory_order_relaxed)) {
-    Log(reshade::log::level::warning,
-        "NR session re-initializations with recorded NR work not proven"
-        " complete x " + std::to_string(unproven));
-  }
-  // No bridged evaluate can start now, and the ones that ran are drained
-  // off the GPU before their worksets and features are released below.
-  DrainBridgeQueue();
-  // Features and worksets are released below without a retirement proof, and
-  // a swapchain rebuilt on the SAME device (a fullscreen toggle done by
-  // recreate) keeps that GPU running.  So the work already submitted on every
-  // tracked queue is waited for first, bounded per queue.
-  if (!WaitForTrackedQueues()) {
-    Log(reshade::log::level::warning,
-        "teardown: a tracked queue had not finished its submitted work"
-        " after 1 s; NR state is released anyway");
-  }
   // The runtime is unmapped AFTER this scope: FreeLibrary takes the Windows
   // loader lock, and runtime_mutex must not be held across it
   // (runtime_lock.hpp).  `shutting_down` stays raised until the unmap is
@@ -19030,10 +23444,13 @@ inline bool Shutdown(bool proof_gated) {
   {
     RuntimeLock lock(runtime_mutex);
     UnhookInstalledDetours();
-    // The queue detour stays installed; retirement falls back to the lease
-    // proof until the next present re-arms it (InstallQueueCompletionHooks).
+    // The queue detour stays installed; tracking is off while the state it
+    // proves is released here, and re-arms at the end of this function.
     queue_tracking_active.store(false, std::memory_order_release);
     ReleaseFeatureStates();
+    // After the tracked queues' wait above, which covers the present ring's
+    // own submissions.
+    ReleasePresentPath();
     // Captured before the teardown below clears direct_device.
     const bool runtime_was_initialized = direct_device != nullptr;
     // Device rebuild: the readbacks belong to the dying device, but the
@@ -19085,6 +23502,9 @@ inline bool Shutdown(bool proof_gated) {
     streamline_handle_keys.clear();
     direct_runtime_sha256.clear();
     direct_runtime_reference_match = false;
+    direct_runtime_requirements = {};
+    nr_gpu_older.store(false, std::memory_order_relaxed);
+    logged_nr_create_advice = false;
     // Fences last: every lease holder was flushed above, so nothing can query
     // them after this point.  Submission-use bookkeeping goes with them - the
     // device generation it described is gone, and stale pointers must not leak
@@ -19096,19 +23516,34 @@ inline bool Shutdown(bool proof_gated) {
   }
   // Outside runtime_mutex, still refusing new work: drop the resolved symbols
   // and unmap the runtime if this session owns the reference.
+  lastgasp::Phase("shutdown:unmap-runtime", true);
   ReleaseNgxLoaderSymbols(unload);
   // The bridge's private device goes after the NR runtime that was
   // initialized on it.
+  lastgasp::Phase("shutdown:release-bridge", true);
   ReleaseBridge();
   // The session's last word on lock order, AFTER the unmap - the one loader
   // call the periodic telemetry line can never cover, because it happens
   // during teardown.  Same fields, same owner, so the lane that parses the
   // telemetry line parses this one too.
   Log(reshade::log::level::info, LockOrderReport());
+  // The queue tracker re-arms now, not at the next present (TIME-09): the
+  // first evaluate after a teardown comes BEFORE that present, so the NR
+  // feature it creates sampled tracking off and retired on a lease for the
+  // rest of its life.  The detour stays inert until the next tracked use
+  // (the bookkeeping reset above), and no NR work records while
+  // `shutting_down` is raised, so nothing is signalled on the old queues.
+  {
+    std::lock_guard<std::mutex> lock(queue_hook_mutex);
+    if (queue_hook_installed) {
+      queue_tracking_active.store(true, std::memory_order_release);
+    }
+  }
   // A device-rebuild shutdown re-arms lazily (hooks reinstall on the next
   // present, the signed runtime reloads on the next evaluate); the process
   // itself is ended only by DetachLite, which never releases addon state.
   shutting_down.store(false, std::memory_order_release);
+  lastgasp::Phase("shutdown:end", false);
   return true;
 }
 
@@ -19123,16 +23558,11 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
   switch (reason) {
     case DLL_PROCESS_ATTACH:
       internal::addon_module = module;
+      internal::PublishAddonCopy(true);
       debug::Init(module);
       debug::Mark("attach:begin");
+      lastgasp::Mark("attach:begin");
       internal::LoadConfiguration();
-      if (lastgasp::dumps_on.load(std::memory_order_relaxed)) {
-        lastgasp::Install(module, internal::kAddonVersion);
-        lastgasp::Mark("attach:config-loaded");
-      }
-      if (internal::InitIssueReportTest()) {
-        reshade::register_event<reshade::addon_event::reshade_present>(internal::OnIssueReportTestPresent);
-      }
       debug::Mark("attach:config-loaded");
       internal::Log(
           reshade::log::level::info,
@@ -19170,12 +23600,18 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       internal::Log(
           reshade::log::level::info,
           "For support, share this ReShade.log and a screenshot of the addon's"
-          " overlay status text.");
+          " overlay status text. If the game itself crashes, also share"
+          " RenoDX-DLSS5-crash.log next to the game's exe: it names the"
+          " module that faulted.");
       reshade::register_event<reshade::addon_event::init_device>(internal::OnInitDevice);
       reshade::register_event<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
       reshade::register_event<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
+      reshade::register_event<reshade::addon_event::init_effect_runtime>(
+          internal::OnInitEffectRuntime);
+      reshade::register_event<reshade::addon_event::destroy_effect_runtime>(
+          internal::OnDestroyEffectRuntime);
       reshade::register_event<reshade::addon_event::destroy_command_list>(
           internal::OnDestroyCommandListEvent);
       reshade::register_event<reshade::addon_event::destroy_command_queue>(
@@ -19189,17 +23625,34 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
         reshade::register_event<reshade::addon_event::reshade_present>(
             internal::OnUiCapturePresent);
       }
+      if (internal::InitIssueReportTest()) {
+        reshade::register_event<reshade::addon_event::reshade_present>(
+            internal::OnIssueReportTestPresent);
+      }
+      // ReShade loads this add-on inside vkCreateInstance. Observe its Vulkan
+      // device creation before NGX can initialize, even if NGX loads later.
+      internal::vk::InstallContextHooks();
       internal::InstallHooks();
       debug::Mark("attach:hooks-installed");
+      lastgasp::MarkOnce("ngx:hooks-installed");
       break;
     case DLL_PROCESS_DETACH:
       debug::Mark("detach:begin");
+      lastgasp::Phase("detach:begin", true);
+      internal::PublishAddonCopy(false);
       debug::Shutdown();
       reshade::unregister_event<reshade::addon_event::init_device>(internal::OnInitDevice);
       reshade::unregister_event<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(internal::OnPresent);
+      reshade::unregister_event<reshade::addon_event::init_effect_runtime>(
+          internal::OnInitEffectRuntime);
+      reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(
+          internal::OnDestroyEffectRuntime);
+      reshade::unregister_event<reshade::addon_event::reset_command_list>(
+          internal::vk::OnResetCommandList);
+      internal::vk::UnregisterStateEvents();
       reshade::unregister_event<reshade::addon_event::destroy_command_list>(
           internal::OnDestroyCommandListEvent);
       reshade::unregister_event<reshade::addon_event::destroy_command_queue>(
@@ -19216,21 +23669,22 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
           internal::OnOverlayHotkeys);
       reshade::unregister_event<reshade::addon_event::reshade_overlay>(
           internal::OnDockOverlayWindow);
-      if (!internal::issue_report::test_reason.empty()) {
-        reshade::unregister_event<reshade::addon_event::reshade_present>(
-            internal::OnIssueReportTestPresent);
-      }
       if (!internal::ui_capture_dir.empty()) {
         reshade::unregister_event<reshade::addon_event::reshade_overlay>(
             internal::OnUiCaptureOverlay);
         reshade::unregister_event<reshade::addon_event::reshade_present>(
             internal::OnUiCapturePresent);
       }
+      if (!internal::issue_report::test_reason.empty()) {
+        reshade::unregister_event<reshade::addon_event::reshade_present>(
+            internal::OnIssueReportTestPresent);
+      }
       // Both detach flavors (FreeLibrary unload and process termination) run
       // under the loader lock; see DetachLite for why the full teardown must
       // never run here.  Device rebuilds go through OnDestroyDevice, which
       // has live threads and no loader lock and uses the full Shutdown.
       internal::DetachLite();
+      lastgasp::Phase("detach:end", true);
       // FreeLibrary unload only (process termination frees nothing): D3D12
       // must not keep pointers into this module's vtable, and the shadow's
       // references die with the module.

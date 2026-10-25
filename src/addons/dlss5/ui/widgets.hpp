@@ -24,20 +24,17 @@
 #include <string>
 
 #include "state_card.hpp"
+#include "strings.hpp"
 #include "theme.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 
-inline bool force_next_tooltip = false;  // UI capture only; never set by normal sessions
+// ImGui::SetItemTooltip, with the text wrapped at kTooltipEm.  The one way
+// the add-on shows a tooltip.
 inline void ItemTooltip(const char* fmt, ...) {
-  if (force_next_tooltip) {
-    force_next_tooltip = false;
-    ImGui::BeginTooltip();
-  } else if (!ImGui::BeginItemTooltip()) {
-    return;
-  }
+  if (!ImGui::BeginItemTooltip()) return;
   ImGui::PushTextWrapPos(ImGui::GetFontSize() * tokens::kTooltipEm);
   va_list args;
   va_start(args, fmt);
@@ -101,7 +98,9 @@ inline void CardHeading(const StatusCard& card) {
   ImGui::SameLine();
   StyleScope title;
   title.FontSize(TitleFontSize());
-  ImGui::TextUnformatted(Tr(card.title));
+  char text[256];
+  FormatCardTitle(text, sizeof(text), card);
+  ImGui::TextUnformatted(text);
 }
 
 // Draws the card; returns true on the frame its button was pressed.
@@ -132,11 +131,37 @@ inline bool DrawStatusCard(const StatusCard& card) {
     ImGui::TextUnformatted(Tr(card.body));
     char detail[160];
     const bool has_detail = FormatCardDetail(detail, sizeof(detail), card) > 0;
-    if (has_detail || card.path_note != nullptr) {
+    char cost[256];
+    const bool has_cost =
+        FormatNrCost(cost, sizeof(cost), card.nr_gpu_ms, card.nr_present_ms, card.frame_ms,
+                     true) > 0;
+    const bool frame_gen = card.frame_gen_multiplier > 1;
+    if (has_detail || card.path_note != nullptr || has_cost || frame_gen) {
       StyleScope secondary;
       secondary.FontSize(SmallFontSize()).Color(ImGuiCol_Text, kTextSecondary);
       if (has_detail) ImGui::TextUnformatted(detail);
       if (card.path_note != nullptr) ImGui::TextUnformatted(Tr(card.path_note));
+      // The Present hook point with frame generation: its multiplier, and
+      // whether the generated frames get NR too.
+      if (frame_gen) {
+        ImGui::Text(Tr(card.present_before_fg     ? text::kFrameGenBeforeFg
+                       : card.present_every_frame ? text::kFrameGenEvery
+                                                  : text::kFrameGenGameFrames),
+                    card.frame_gen_multiplier);
+      }
+      if (has_cost) {
+        ImGui::TextUnformatted(cost);
+        ItemTooltip("%s", Tr(text::kNrCostTip));
+      }
+    }
+    // The flicker at Present, in the warning colour with its most frequent
+    // reason: the one Present counter a player has to see.
+    if (card.present_gaps != 0) {
+      StyleScope warn;
+      warn.Color(ImGuiCol_Text, kWarn);
+      ImGui::Text(Tr(text::kPresentGapsCard),
+                  static_cast<unsigned long long>(card.present_gaps),
+                  card.gap_reason != nullptr ? Tr(card.gap_reason) : Tr(text::kNoneYet));
     }
     for (std::size_t step = 0; step < card.fix_count; ++step) {
       if (card.fix[step] == nullptr) continue;

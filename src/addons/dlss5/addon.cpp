@@ -15,6 +15,8 @@
 
 #include "dlssnr.hpp"
 
+#include "lastgasp.hpp"
+
 #if defined(RENODX_DLSS5_DEBUG)
 extern "C" __declspec(dllexport) constexpr const char* NAME =
     "DLSS 5 Neural Rendering (Debug)";
@@ -30,17 +32,27 @@ extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
-    if (!reshade::register_addon(module)) return FALSE;
+    // Before register_addon: the last-gasp reporter covers even a death in
+    // the registration path.  The CRT and static initializers are already up.
+    renodx::addons::dlss5::lastgasp::Install(
+        module, renodx::addons::dlss5::internal::kAddonVersion);
+    if (!reshade::register_addon(module)) {
+      // No ReShade to register with: the loader unmaps this image next, and
+      // the reporter's handlers must not outlive it.
+      renodx::addons::dlss5::lastgasp::Exit(false);
+      renodx::addons::dlss5::lastgasp::Uninstall();
+      return FALSE;
+    }
   }
 
   renodx::addons::dlss5::Use(reason, module, reserved);
 
   if (reason == DLL_PROCESS_DETACH) {
     reshade::unregister_addon(module);
-    if (renodx::addons::dlss5::lastgasp::dumps_on.load()) {
-      renodx::addons::dlss5::lastgasp::Exit(reserved != nullptr);
-      if (reserved == nullptr) renodx::addons::dlss5::lastgasp::Uninstall();
-    }
+    // `reserved` is null for FreeLibrary and non-null at process exit.
+    // [exit] (lastgasp.hpp): the session ended here, not in a silent death.
+    renodx::addons::dlss5::lastgasp::Exit(reserved != nullptr);
+    if (reserved == nullptr) renodx::addons::dlss5::lastgasp::Uninstall();
   }
   return TRUE;
 }

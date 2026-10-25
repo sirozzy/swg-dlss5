@@ -1,6 +1,6 @@
 #include "v6_common.hlsli"
 
-RWTexture2D<float4> BlockMean : register(u1);
+VK_BINDING(5) RWTexture2D<float4> BlockMean : register(u1);
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
@@ -21,9 +21,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const float untouched_mean =
       m00.y * (1.0 - f.x) * (1.0 - f.y) + m10.y * f.x * (1.0 - f.y)
       + m01.y * (1.0 - f.x) * f.y + m11.y * f.x * f.y;
-  // Bilinearly interpolated untouched block max: gating on the interpolated
-  // value (not the nearest block's) keeps the dark-gate boundary itself from
-  // becoming a step edge.
+  // Bilinearly interpolated untouched block max. The legacy hard gate on
+  // this value still steps at the cutoff; DarkGateMode 2 tapers inside the
+  // admitted dark range so crossing the gate cannot add a pedestal seam.
   const float untouched_max =
       m00.z * (1.0 - f.x) * (1.0 - f.y) + m10.z * f.x * (1.0 - f.y)
       + m01.z * (1.0 - f.x) * f.y + m11.z * f.x * f.y;
@@ -40,15 +40,24 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   // Gate on the block's brightest untouched pixel: a mean-only gate admits
   // mixed dark/bright blocks whose mean-lift estimate is contaminated by the
   // bright feature (the blobbing class; see v6_pedestal_reduce).
-  if (untouched_max <= DarkGate * unit) {
+  const float weight = BlackRestoreWeight(untouched_max, DarkGate * unit, DarkGateMode == 2u);
+  if (weight > 0.0) {
     const float pedestal =
         clamp(final_mean - untouched_mean, 0.0, PedestalCap * unit)
-        * TransferStrength * PedestalGate;
-    if (pedestal > 0.0) result = max(result - pedestal, 0.0);
+        * TransferStrength * PedestalGate * weight;
+    if (pedestal > 0.0) {
+      result -= pedestal;
+      // A BT.2020 source's BT.709 negatives are real colours (Encoding 4):
+      // its clamp waits for the conversion back below.
+      if (Encoding != 4u) result = max(result, 0.0);
+    }
   }
-  if (Encoding == 2u) {
-    Output[pixel] = float4(LinearToPQ(max(result, 0.0)), value.a);
+  if (Encoding == 4u) result = Bt709ToBt2020(result);
+  if (Encoding == 2u || Encoding == 4u) {
+    Output[VK_OUTPUT_PIXEL(pixel)] = float4(LinearToPQ(max(result, 0.0)), value.a);
+  } else if (Encoding == 3u) {
+    Output[VK_OUTPUT_PIXEL(pixel)] = float4(SrgbEncodeExtended(result), value.a);
   } else {
-    Output[pixel] = float4(result, value.a);
+    Output[VK_OUTPUT_PIXEL(pixel)] = float4(result, value.a);
   }
 }

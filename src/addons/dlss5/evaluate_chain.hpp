@@ -40,6 +40,12 @@ struct EvaluateChain {
   // stream, whatever this frame's outcome.  The Streamline fallback only
   // engages when no nested NGX evaluate could.
   bool ngx_owned = false;
+  // A hooked evaluate in this chain ran pre-FG (RunPresentPreFg) on a DLSS-G
+  // evaluate: a nested one - a plugin copy delegating to the core, both
+  // hooked - must not run it again on the stand-in the first put in the
+  // block.  v8.5.0-rc1 Resonance: prefg_fallbacks equal to mirror (807/807).
+  // Not a depth test: Streamline's evaluate hook encloses its NGX evaluates.
+  bool prefg_ran = false;
   uint32_t output_count = 0;
   const void* outputs[kMaxOutputs] = {};
 
@@ -68,6 +74,25 @@ struct EvaluateChainScope {
   }
   EvaluateChainScope(const EvaluateChainScope&) = delete;
   EvaluateChainScope& operator=(const EvaluateChainScope&) = delete;
+};
+
+// The same nesting for the calls that carry no output to mark: a plugin
+// copy's create forwarding into the core copy re-enters the detour on the
+// same thread, and only the outermost entry may record the call.  Recorded
+// twice, a D3D12 create found its own handle "still on record" from the
+// inner entry, warned that a release had been missed and counted
+// `over_live=1` in every multi-copy title (Code Vein II, KCD2, Forza
+// Horizon 6: `_nvngx.dll` + `nvngx_dlss.dll`, both detoured).
+struct NgxNesting {
+  explicit NgxNesting(uint32_t* depth) noexcept
+      : outermost((*depth)++ == 0), depth_(depth) {}
+  ~NgxNesting() noexcept { --*depth_; }
+  NgxNesting(const NgxNesting&) = delete;
+  NgxNesting& operator=(const NgxNesting&) = delete;
+  const bool outermost;
+
+ private:
+  uint32_t* depth_;
 };
 
 }  // namespace renodx::addons::dlss5

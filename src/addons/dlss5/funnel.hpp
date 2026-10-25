@@ -99,6 +99,8 @@ enum class SessionApi : std::uint8_t {
   kD3D12,
   kD3D11,
   kOther,
+  // v8.1: NR runs natively on the game's VkDevice (vulkan_path.hpp).
+  kVulkan,
 };
 
 inline const char* SessionApiName(SessionApi api) {
@@ -106,6 +108,7 @@ inline const char* SessionApiName(SessionApi api) {
     case SessionApi::kD3D12: return "d3d12";
     case SessionApi::kD3D11: return "d3d11";
     case SessionApi::kOther: return "other";
+    case SessionApi::kVulkan: return "vulkan";
     case SessionApi::kUnknown: break;
   }
   return "-";
@@ -203,6 +206,13 @@ struct FunnelInputs {
   // path is "bridge", and the d3d11_native rung no longer applies: this
   // build does serve the game's API.
   bool d3d11_bridge = false;
+  // rc11: NRHookPoint=2.  NR runs on the swapchain's back buffer at the
+  // present, on the addon's own command list, and `seen` counts the presents
+  // the Present path took beside the game's evaluates (which only lend their
+  // guides, the ineligible present_hook terminal).  The path is "present",
+  // and the rungs about the game's DLSS and the game's command lists do not
+  // gate it: a game without DLSS is served with dummy guides.
+  bool present_hook = false;
   // Terminals that did not name themselves.  Any value above zero means the
   // partition leaks and the ratio below cannot be trusted (T-SILENT).
   std::uint64_t unaccounted = 0;
@@ -266,7 +276,8 @@ struct NrVerdict {
   // "inline" (D3D12: NR on the game's own list), "foreign" (D3D11 game, a
   // third-party tool's D3D12 NGX work: Path A), "bridge" (D3D11 game, its
   // own D3D11 DLSS followed by NR through the Direct3D 11 bridge: Path B),
-  // "-" when no path applies.  Never null.
+  // "present" (either API: NR on the swapchain at the present, rc11), "-"
+  // when no path applies.  Never null.
   const char* api = "-";
   const char* path = "-";
 
@@ -301,7 +312,11 @@ inline NrVerdict ComputeNrVerdict(const FunnelInputs& in) {
   // foreign path when a tool's D3D12 NGX work reached the hooks (Path A);
   // with the addon inert by DX11Source=off it has none.
   out.api = SessionApiName(in.api);
-  if (in.api == SessionApi::kD3D12) {
+  if (in.present_hook
+      && (in.api == SessionApi::kD3D12 || in.api == SessionApi::kD3D11)) {
+    out.path = "present";
+  } else if (in.api == SessionApi::kD3D12 || in.api == SessionApi::kVulkan) {
+    // Vulkan runs inside the game's own evaluate, in its command buffer.
     out.path = "inline";
   } else if (in.api == SessionApi::kD3D11 && !in.dx11_source_off
              && in.d3d11_bridge) {
@@ -338,7 +353,7 @@ inline NrVerdict ComputeNrVerdict(const FunnelInputs& in) {
   // ladder; one with no NGX at all stops at ngx_hooked as before.  On the
   // bridge path the D3D11 exports ARE hooked, so "no DLSS create" is the
   // truth about the game and the ladder says it.
-  if (in.d3d11_only && in.ngx_hooked && !in.d3d11_bridge
+  if (in.d3d11_only && in.ngx_hooked && !in.d3d11_bridge && !in.present_hook
       && !in.dlss_feature_seen && in.seen == 0) {
     out.state = NrState::kUnavailable;
     out.stage = FunnelStage::kDlssFeatureSeen;
@@ -347,7 +362,18 @@ inline NrVerdict ComputeNrVerdict(const FunnelInputs& in) {
   }
 
   out.state = NrState::kNotEngaged;
-  if (!in.ngx_hooked) {
+  // The Present hook point needs neither the game's DLSS nor the game's
+  // command lists (its own list has no host state to restore), so it skips
+  // those four rungs: the ngx_hooked, dlss_feature_seen, list_hooks_live and
+  // gate_open that would blame a DLSS-less game for a path that serves it.
+  if (in.present_hook) {
+    out.stage = in.seen == 0            ? FunnelStage::kEvaluateSeen
+                : in.eligible == 0      ? FunnelStage::kEvaluateEligible
+                : !in.nr_feature_ready  ? FunnelStage::kNrFeatureReady
+                : in.injected == 0      ? FunnelStage::kInjected
+                                        : FunnelStage::kCount;
+    if (out.stage == FunnelStage::kCount) out.state = NrState::kEngaged;
+  } else if (!in.ngx_hooked) {
     out.stage = FunnelStage::kNgxHooked;
   } else if (!in.dlss_feature_seen) {
     out.stage = FunnelStage::kDlssFeatureSeen;

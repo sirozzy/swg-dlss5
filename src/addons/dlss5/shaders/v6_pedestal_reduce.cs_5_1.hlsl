@@ -1,6 +1,6 @@
 #include "v6_common.hlsli"
 
-RWTexture2D<float4> BlockMean : register(u0);
+VK_BINDING(4) RWTexture2D<float4> BlockMean : register(u0);
 
 groupshared float BlockSumFinal[256];
 groupshared float BlockSumUntouched[256];

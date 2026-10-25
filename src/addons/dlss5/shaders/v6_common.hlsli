@@ -1,10 +1,11 @@
-Texture2D<float4> Original : register(t0);
-Texture2D<float4> Proxy : register(t1);
-Texture2D<float4> Neural : register(t2);
-Texture2D<float4> OutputOriginal : register(t3);
-RWTexture2D<float4> Output : register(u0);
+#include "vk_binding.hlsli"
+VK_BINDING(0) Texture2D<float4> Original : register(t0);
+VK_BINDING(1) Texture2D<float4> Proxy : register(t1);
+VK_BINDING(2) Texture2D<float4> Neural : register(t2);
+VK_BINDING(3) Texture2D<float4> OutputOriginal : register(t3);
+VK_BINDING(4) RWTexture2D<float4> Output : register(u0);
 
-cbuffer CodecConstants : register(b0) {
+PUSH_CONSTANTS(CodecConstants) {
   uint2 Size;
   uint2 SourceSize;
   uint2 SourceBase;
@@ -47,14 +48,21 @@ cbuffer CodecConstants : register(b0) {
   // (the N/P gain alone), 1 = consistent (adds the curve-gain correction
   // below).  Only BindCodecV6's resolve dispatch reads it.
   uint TransferMode;
-  // Foveated working grid (foveation.hlsli), dwords 24..27: the per-axis
-  // packed warp and its host-computed G(1).  0 = uniform axis; every working
-  // <-> full mapping below is bit-identical to the uniform one then.
-  uint2 Foveation;
-  float2 FoveationGmax;
+  // Style highlight guard (NRStyleHighlightGuard, v8.0.1): the most negative
+  // luma edit, in stops, the resolve may apply where the proxy sits on the
+  // Display shoulder (above the 0.75 knee).  0 = off, the exact previous
+  // math.  The Natural/Cinematic model styles roll bright highlights off
+  // (measured: -0.44 st on a near-white field region, read by the player as
+  // "that area gets no neural rendering"); this bounds that darkening
+  // without touching mid-tone or shadow edits.  Dword 24; fxc rounds the
+  // declared cbuffer size up to 112 B, so the root signature carries 28
+  // dwords (a float[] pad here would 16-byte-stride past it - see
+  // legacy_common's Padding note).
+  float HighlightGuardStops;
+  // Dword 25: 2 tapers the commit's dark restore before its cutoff; 0/1
+  // retain the hard gate. The root/push-constant allocation stays 112 B.
+  uint DarkGateMode;
 };
-
-#include "foveation.hlsli"
 
 // Display proxy curve (the Curve == 1 branch of v6_encode) as a function of
 // the max channel m in proxy units: f = shoulder(toe(m)).  The encode scales
@@ -134,6 +142,45 @@ float3 PQToLinear(float3 pq) {
   float3 x = pow(pq, 1.0 / m2);
   float3 y = max(x - c1, 0.0) / (c2 - c3 * x);
   return pow(y, 1.0 / m1);
+}
+
+// Display-referred SDR in a float buffer (NRSourceEncoding=1, Encoding 3):
+// the sRGB transfer extended past [0, 1] by mirroring it through zero and
+// continuing the power segment (the scRGB convention), so a float buffer's
+// negative or over-white values survive the linearize -> commit round trip
+// that SrgbEncode / SrgbDecode, which clip for the proxy, would cut off.
+float3 SrgbDecodeExtended(float3 encoded) {
+  const float3 a = abs(encoded);
+  return sign(encoded) * (a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4));
+}
+
+float3 SrgbEncodeExtended(float3 lin) {
+  const float3 a = abs(lin);
+  return sign(lin) * (a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1.0 / 2.4) - 0.055);
+}
+
+// Encoding 4 (rc11, an HDR10 swapchain at the Present hook point): PQ with
+// BT.2020 primaries.  The whole v6 chain between linearize and commit is
+// BT.709 linear (the proxy is BT.709 display-referred), so the linearize
+// converts after the PQ decode and the commit converts back before the PQ
+// encode.  Colours outside BT.709 go negative in between, which ClampAp1
+// already carries (AP1 contains BT.2020); linear D65, ITU-R BT.2087.
+float3 Bt2020ToBt709(float3 color) {
+  const float3x3 m = {
+    1.6604910, -0.5876411, -0.0728499,
+    -0.1245505, 1.1328999, -0.0083494,
+    -0.0181508, -0.1005789, 1.1187297,
+  };
+  return mul(m, color);
+}
+
+float3 Bt709ToBt2020(float3 color) {
+  const float3x3 m = {
+    0.6274040, 0.3292820, 0.0433136,
+    0.0690970, 0.9195400, 0.0113612,
+    0.0163916, 0.0880132, 0.8955950,
+  };
+  return mul(m, color);
 }
 
 float3 CbrtSigned(float3 value) {
@@ -243,17 +290,12 @@ float3 DecodeProxyLinear(float3 encoded) {
   return SrgbDecode(encoded);
 }
 
-// Continuous texel position on a working-resolution surface (P or N) of the
-// full-grid pixel centre `pixel`, warped per axis on a foveated grid.
-float2 WorkPosFromFull(uint2 tex_size, uint2 pixel) {
-  return FovFullToWorkPos(pixel, Size, tex_size, Foveation, FoveationGmax);
-}
-
-float3 SampleProxyLinearBilinear(uint2 tex_size, uint2 pixel, float2 pos) {
+float3 SampleProxyLinearBilinear(uint2 tex_size, uint2 pixel) {
   float3 result;
   if (all(tex_size == Size)) {
     result = DecodeProxyLinear(Proxy.Load(int3(pixel, 0)).rgb);
   } else {
+  const float2 pos = ((float2(pixel) + 0.5) * float2(tex_size)) / float2(Size) - 0.5;
   const int2 max_coord = int2(tex_size) - int2(1, 1);
   const int2 b0 = clamp(int2(floor(pos)), int2(0, 0), max_coord);
   const int2 b1 = min(b0 + int2(1, 1), max_coord);
@@ -268,11 +310,12 @@ float3 SampleProxyLinearBilinear(uint2 tex_size, uint2 pixel, float2 pos) {
   return result;
 }
 
-float3 SampleNeuralLinearBilinear(uint2 tex_size, uint2 pixel, float2 pos) {
+float3 SampleNeuralLinearBilinear(uint2 tex_size, uint2 pixel) {
   float3 result;
   if (all(tex_size == Size)) {
     result = DecodeProxyLinear(Neural.Load(int3(pixel, 0)).rgb);
   } else {
+  const float2 pos = ((float2(pixel) + 0.5) * float2(tex_size)) / float2(Size) - 0.5;
   const int2 max_coord = int2(tex_size) - int2(1, 1);
   const int2 b0 = clamp(int2(floor(pos)), int2(0, 0), max_coord);
   const int2 b1 = min(b0 + int2(1, 1), max_coord);
@@ -291,15 +334,12 @@ float3 SampleNeuralLinearBilinear(uint2 tex_size, uint2 pixel, float2 pos) {
 // and v6_pedestal_reduce built with MEASURE_UNSHAPED (the pedestal measuring
 // NR's own lift while the look shapes).
 float3 ResolvePixel(uint2 pixel, float3 original) {
-  // One texel position per surface; P and N share it in the usual case of
-  // equal extents, so the (foveated) mapping runs once per pixel.
-  const uint2 proxy_size = max(ProxySize, uint2(1, 1));
-  const uint2 neural_size = max(NeuralSize, uint2(1, 1));
-  const float2 proxy_pos = WorkPosFromFull(proxy_size, pixel);
-  float2 neural_pos = proxy_pos;
-  [branch] if (any(neural_size != proxy_size)) neural_pos = WorkPosFromFull(neural_size, pixel);
-  const float3 proxy = SampleProxyLinearBilinear(proxy_size, pixel, proxy_pos);
-  const float3 neural = SampleNeuralLinearBilinear(neural_size, pixel, neural_pos);
+  // A game's non-finite pixel (Inf or NaN in its colour) passes through as
+  // the game made it: any gain turns Inf into NaN (Inf - Inf in the lerp),
+  // at every strength (rc11, DATA-09).
+  if (any((asuint(original) & 0x7F800000u) == 0x7F800000u)) return original;
+  const float3 proxy = SampleProxyLinearBilinear(max(ProxySize, uint2(1, 1)), pixel);
+  const float3 neural = SampleNeuralLinearBilinear(max(NeuralSize, uint2(1, 1)), pixel);
   float3 result;
   [branch]
   if (Curve == 1u) {
@@ -343,6 +383,16 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
       }
     }
     const float l = clamp(luma + correction, -2.0, 2.0);
+    // Style highlight guard: bound only the NEGATIVE luma edit, and only
+    // where the proxy is on the Display shoulder.  The bound eases in from
+    // the knee so no visible seam rides the 0.75 edge; at the default 0 the
+    // branch never runs, so the math is the previous one bit for bit.
+    float l_guarded = l;
+    if (HighlightGuardStops > 0.0 && l < 0.0) {
+      const float m = max(proxy.x, max(proxy.y, proxy.z));
+      const float w = smoothstep(kDisplayKnee, kDisplayKnee * 2.0, m);
+      l_guarded = max(l, lerp(-2.0, -HighlightGuardStops, w));
+    }
     const float3 c = clamp(chroma, -ChromaClampStops, ChromaClampStops);
     // The whole bounded gain rides the denominator-floor trust: the luma term
     // used to bypass it, so in the floor-dominated band of a very dark title
@@ -350,7 +400,7 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     // no reason to be temporally stable. Trust == 1 (well-lit pixels) keeps
     // the exact previous math.
     const float floor_trust = ProxyFloorTrust(proxy);
-    const float3 gain = exp2(floor_trust * (l + c));
+    const float3 gain = exp2(floor_trust * (l_guarded + c));
     result = lerp(original, original * gain, ColorStrength);
   } else {
     // Divisor family: UpgradeToneMap compares in proxy units (the encode
@@ -366,5 +416,12 @@ float3 ResolvePixel(uint2 pixel, float3 original) {
     const float3 luminance_only = original * ratio;
     result = lerp(luminance_only, upgraded, ColorStrength);
   }
+  // The work surfaces are R16G16B16A16_FLOAT (kWorkingFormat): a channel
+  // past 65504 is clipped on the write, per channel, which bends a bright
+  // colour toward white or a primary.  Scale the whole pixel down to the
+  // ceiling instead, keeping its hue (rc11, DATA-09).  Below the ceiling
+  // this is the identity.
+  const float peak = max(result.x, max(result.y, result.z));
+  if (peak > 65504.0) result *= 65504.0 / peak;
   return result;
 }

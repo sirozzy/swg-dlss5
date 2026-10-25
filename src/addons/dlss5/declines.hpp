@@ -123,6 +123,81 @@ enum class NrDeclineReason : uint8_t {
   // evaluate after the release re-arms; until then NR on the other device
   // would release it early.  An evaluate on the same device resumes instead.
   kTeardownPending,
+  // rc11 (NRHookPoint=2, the Present hook point; present_path.hpp).  The
+  // units are presents; the game's evaluates only lend their guides.
+  // INELIGIBLE:
+  //   present_hook      - a game DLSS evaluate: not a unit of NR work, NR
+  //                       runs at the present;
+  //   present_format    - a present whose back buffer cannot be served
+  //                       (colour space, format, or the present ring could
+  //                       not be built; v8.5.0-rc5: or frame generation that
+  //                       pre-FG cannot serve, present[prefg_upscaled=]); the
+  //                       evaluates then run the Upscaled hook point instead,
+  //                       so they are the units;
+  //   present_repeat    - NRPresentFrames=1 and this present repeats a game
+  //                       frame (frame generation): NR ran on the first.
+  // ELIGIBLE (the frame keeps the game's image):
+  //   present_busy      - every present submission in the ring is still on
+  //                       the GPU;
+  //   present_no_guides - NRPresentGuides=Required and no guide capture
+  //                       matches this present.
+  kPresentHook,
+  kPresentBusy,
+  kPresentFormat,
+  kPresentNoGuides,
+  kPresentRepeat,
+  // v8 (LIFE-12): NR's runtime is initialized on one device face, and this
+  // evaluate is recorded in another (EnsureDirectRuntime).  ELIGIBLE: the
+  // frame keeps the game's image and the next evaluate retries.
+  //   runtime_switch_pending   - a different device, or a face that has
+  //                              settled: re-initializing releases every
+  //                              feature and workset, so it waits until the
+  //                              work NR recorded on the old one is proven
+  //                              complete;
+  //   runtime_face_alternation - the other face of the same device, which
+  //                              has not yet been the only face for 8
+  //                              evaluates in a row (two paths alternating
+  //                              worlds never switch).
+  kRuntimeSwitchPending,
+  kRuntimeFaceAlternation,
+  // v8.0.0 hardening (P1): the after path's guide-dimension early-out.  The
+  // per-evaluate block, the create contract and the Color resource all left
+  // the guide dimensions unknown, so there is nothing to run NR at; the
+  // terminal set last_result and returned false with a one-shot warning but
+  // no counter, which is exactly the unaccounted remainder T-SILENT promises
+  // never to leak.  ELIGIBLE, like kNgxOutputGeometry: a real game DLSS frame
+  // this addon could have served (EnableHooks=1 is the usual fix).
+  kNoGuideDims,
+  // v8.0.4 (NRPresentPreFg, present_path.hpp RunPresentPreFg).  INELIGIBLE:
+  //   present_prefg - a present of a game frame NR already ran on before
+  //                   DLSS-G interpolated it; the unit is that game frame.
+  kPresentPreFg,
+  // v8.1 (vulkan_path.hpp): the game's VkDevice did not enable a device
+  // extension the NR runtime's GetFeatureDeviceExtensionRequirements names
+  // for feature 18.  An extension cannot be enabled after vkCreateDevice, so
+  // the session keeps the game's image; the log names the extension once.
+  // ELIGIBLE: a real DLSS frame NR could not serve.
+  kVkExtensionMissing,
+  // v8.1: a Vulkan DLSS evaluate arrived before the game's NGX Vulkan Init
+  // was observed, so the VkInstance and VkPhysicalDevice NR's runtime Init
+  // needs are unknown (ReShade's add-on API exposes neither); the frame
+  // keeps the game's image and the next evaluate retries.  ELIGIBLE, so a
+  // session whose Init predates the hooks reads NOT_ENGAGED with this tag,
+  // never a silent zero.
+  kVkNrPending,
+  // F5 temporarily reserves an untouched final frame while an inline hook
+  // is selected. These presents deliberately pass through until that
+  // request's presentation-queue proof exists (or the comparison is
+  // reported unavailable), so they are INELIGIBLE like NR-off frames.
+  // Normal Present admission failures retain their existing terminals.
+  kScreenshotWait,
+  // v8.5.0-rc2 (vulkan_path.hpp ProcessNr): a Vulkan DLSS evaluate recorded
+  // on a device other than the one NR's runtime, codec and readback belong
+  // to.  Continuing would bind the owner's pipelines and buffers in the
+  // other device's command buffer (illegal API use), so the frame keeps the
+  // game's image; ownership moves when the owner device is destroyed.
+  // ELIGIBLE: a real DLSS frame NR could not serve.
+  kVkOwnerMismatch,
   kCount,
 };
 inline std::atomic_uint64_t nr_decline_counts[
@@ -167,6 +242,33 @@ inline const char* const kNrDeclineNames[
     " stands down (ForeignNr=yield)",
     "NR is waiting for the destroyed swapchain's recorded work to finish"
     " before it releases and re-arms",
+    "Present hook point: NR runs on the swapchain at the present; this DLSS"
+    " evaluate only lent it its guides",
+    "every Present hook point submission is still on the GPU",
+    "the swapchain's back buffer cannot be served at the Present hook point"
+    " (colour space, format, the present ring, or frame generation NR cannot"
+    " reach before it interpolates); the DLSS evaluates run the Upscaled hook"
+    " point instead",
+    "NRPresentGuides=Required and no DLSS guide capture matches this present",
+    "NRPresentFrames=1: this present repeats a game frame (frame generation);"
+    " NR ran on the first present of the frame",
+    "NR's runtime waits to re-initialize for another device or device face"
+    " until the work it recorded on the old one is proven complete",
+    "the evaluate is recorded in the other face of NR's device (ReShade's"
+    " proxy or the native device); NR switches only after 8 evaluates in a"
+    " row there",
+    "the game's NGX contract names no guide (input) dimensions to run NR at"
+    " (set EnableHooks=1 if the game uses NVIDIA Streamline)",
+    "Present hook point: NR ran on this game frame before frame generation"
+    " interpolated it (NRPresentPreFg); its presents run none",
+    "the game's Vulkan device did not enable a device extension the NR"
+    " runtime needs for feature 18 (named once in the log)",
+    "a Vulkan DLSS evaluate arrived before the game's NGX Vulkan Init was"
+    " observed, so NR's runtime cannot start yet (retried every evaluate)",
+    "F5 comparison deliberately passed through this present while waiting"
+    " for an untouched final frame with a matching presentation-queue proof",
+    "a Vulkan DLSS evaluate on a second device; NR's runtime and codec belong"
+    " to the first device until it is destroyed",
 };
 // Short tags for the periodic telemetry line (same order).
 inline const char* const kNrDeclineTags[
@@ -177,7 +279,12 @@ inline const char* const kNrDeclineTags[
     "backoff", "mirror", "no_runtime", "nr_off", "game_failed",
     "malformed", "source_other", "implausible_arg", "bridge_down",
     "bridge_format", "bridge_busy", "bridge_timeout", "bridge_lost",
-    "d3d11_deferred", "foreign_nr", "teardown_pending",
+    "d3d11_deferred", "foreign_nr", "teardown_pending", "present_hook",
+    "present_busy", "present_format", "present_no_guides", "present_repeat",
+    "runtime_switch_pending", "runtime_face_alternation", "no_guide_dims",
+    "present_prefg",
+    "vk_extension_missing", "vk_nr_pending",
+    "screenshot_wait", "vk_owner_mismatch",
 };
 inline void CountNrDecline(NrDeclineReason reason) {
   nr_decline_counts[static_cast<size_t>(reason)].fetch_add(

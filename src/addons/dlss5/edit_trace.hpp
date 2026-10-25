@@ -14,17 +14,19 @@
 // look then reshapes it) at NR resolution into two surfaces, and this module
 // copies both into a readback ring:
 //   - the histogram, look::kTraceWords uint32: 128 bins of a over [-4, 4)
-//     stops at 1/16, then the pixel count, the |a| > 1 count and the halo
-//     count (darkened by over 0.1 stop, more than 2 stops below the block's
-//     brightest input);
+//     stops at 1/16, then the pixel count, the |a| > 1 count and the two halo
+//     counts (darkened by over 0.1 stop and more than 2 stops below the
+//     block's brightest input - the max-polarity halo - or above its darkest
+//     input, the min-polarity twin word 131 watches the bright-side skirt
+//     with);
 //   - the block surface, one RGBA32F texel per 32x32 NR block: mean a,
 //     mean I, mean |c_r|_w, mean |c_t|_w.
 // Once a completion proof lands it writes one CSV row per frame
 // (RenoDX-DLSS5-edittrace.csv) and, per (workset, pass), one summary line per
 // second: a's percentiles over the window's summed histogram, the |a| > 1 and
-// halo fractions, flicker, and the pixel-weighted mean chroma edits.  The
-// summary line is a frozen contract, pinned character for character in
-// tools/field/log_verdict.py (EDIT_TRACE_FORMAT).
+// halo fractions (both polarities), flicker, and the pixel-weighted mean
+// chroma edits.  The summary line is a frozen contract, pinned character for
+// character in tools/field/log_verdict.py (EDIT_TRACE_FORMAT).
 //
 // Flicker is the block-level approximation of the plan's "mean
 // |a_B,t - a_B,t-1| on static pixels": the mean |delta block-mean a| over the
@@ -93,6 +95,7 @@ constexpr uint64_t kSlotStride =
 constexpr uint32_t kWordPixels = look::kTraceBins;
 constexpr uint32_t kWordOver1 = look::kTraceBins + 1;
 constexpr uint32_t kWordHalo = look::kTraceBins + 2;
+constexpr uint32_t kWordHalo2 = look::kTraceBins + 3;
 // Written by the CPU over a slot's pixel-count word at Record; the copy
 // replaces it with the grid's pixel count, which an 8K grid keeps below 2^25.
 constexpr uint32_t kUnwritten = 0xFFFFFFFFu;
@@ -129,6 +132,7 @@ struct HistogramStats {
   float percentiles[3] = {0.f, 0.f, 0.f};  // kQuantiles, stops
   double over1_pct = 0.0;
   double halo_pct = 0.0;
+  double halo2_pct = 0.0;
 };
 
 // Accumulators for one (workset, pass) summary line.
@@ -150,6 +154,7 @@ struct Track {
   uint32_t previous_width = 0;
   uint32_t previous_height = 0;
   std::vector<float> previous;
+  int64_t last_ns = 0;  // the last publish, for the stale sweep in Publish
 };
 
 namespace internal {
@@ -174,6 +179,7 @@ inline std::filesystem::path csv_path;
 inline std::ofstream csv;
 inline int64_t csv_origin_ns = 0;
 inline int64_t last_flush_ns = 0;
+inline int64_t last_sweep_ns = 0;
 inline std::map<std::pair<uint32_t, uint32_t>, Track> tracks;
 
 inline void Log(reshade::log::level level, const std::string& message) {
@@ -246,7 +252,30 @@ inline HistogramStats Summarize(const uint64_t (&words)[look::kTraceWords]) {
   }
   stats.over1_pct = 100.0 * words[kWordOver1] / static_cast<double>(total);
   stats.halo_pct = 100.0 * words[kWordHalo] / static_cast<double>(total);
+  stats.halo2_pct = 100.0 * words[kWordHalo2] / static_cast<double>(total);
   return stats;
+}
+
+inline void EmitSummary(uint32_t workset, uint32_t pass, const Window& w) {
+  if (w.frames == 0) return;
+  const HistogramStats summary = Summarize(w.words);
+  char line[512];
+  std::snprintf(
+      line, sizeof(line),
+      "edit trace ws%u pass%u: frames=%llu a[p05=%.3f p50=%.3f p95=%.3f"
+      " over1=%.1f%%] halo=%.2f%% flicker=%.4fst c_r=%.4fst c_t=%.4fst"
+      " dropped=%llu halo2=%.2f%%",
+      workset, pass, static_cast<unsigned long long>(w.frames), summary.percentiles[0],
+      summary.percentiles[1], summary.percentiles[2], summary.over1_pct,
+      summary.halo_pct,
+      w.flicker_pairs != 0
+          ? w.flicker_sum / static_cast<double>(w.flicker_pairs)
+          : 0.0,
+      w.c_weight > 0.0 ? w.c_r_sum / w.c_weight : 0.0,
+      w.c_weight > 0.0 ? w.c_t_sum / w.c_weight : 0.0,
+      static_cast<unsigned long long>(dropped),
+      summary.halo2_pct);
+  Log(reshade::log::level::info, line);
 }
 
 // False for a slot the copy never reached (counted in `unexecuted`).
@@ -312,7 +341,14 @@ inline bool Publish(const Slot& slot) {
     if (csv.is_open()) {
       csv_origin_ns = slot.meta.time_ns;
       csv << "t_s,generation,workset,pass,nr_w,nr_h,pixels,p05,p50,p95,"
-             "over1_pct,halo_pct,c_r,c_t,flicker\n";
+             "over1_pct,halo_pct,halo2_pct,c_r,c_t,flicker\n";
+    } else {
+      // Said once, never retried per frame (ENV-12, as the norm trace).
+      const auto path = csv_path.u8string();
+      Log(reshade::log::level::warning,
+          "edit trace CSV could not be opened: "
+              + std::string(path.begin(), path.end()) + " - no CSV this session");
+      csv_path.clear();
     }
   }
   if (csv.is_open()) {
@@ -324,13 +360,13 @@ inline bool Publish(const Slot& slot) {
     char row[320];
     std::snprintf(
         row, sizeof(row),
-        "%.3f,%llu,%u,%u,%u,%u,%llu,%.5f,%.5f,%.5f,%.4f,%.4f,%.6f,%.6f,%s\n",
+        "%.3f,%llu,%u,%u,%u,%u,%llu,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.6f,%.6f,%s\n",
         (slot.meta.time_ns - csv_origin_ns) / 1e9,
         static_cast<unsigned long long>(slot.meta.generation),
         slot.meta.workset, slot.meta.pass, slot.meta.nr_width,
         slot.meta.nr_height, static_cast<unsigned long long>(words[kWordPixels]),
         stats.percentiles[0], stats.percentiles[1], stats.percentiles[2],
-        stats.over1_pct, stats.halo_pct,
+        stats.over1_pct, stats.halo_pct, stats.halo2_pct,
         c_weight > 0.0 ? c_r_sum / c_weight : 0.0,
         c_weight > 0.0 ? c_t_sum / c_weight : 0.0, flicker_text);
     csv << row;
@@ -352,26 +388,25 @@ inline bool Publish(const Slot& slot) {
     ++w.flicker_pairs;
   }
   if (slot.meta.time_ns - w.start_ns >= kSummaryNs) {
-    const HistogramStats summary = Summarize(w.words);
-    char line[512];
-    std::snprintf(
-        line, sizeof(line),
-        "edit trace ws%u pass%u: frames=%llu a[p05=%.3f p50=%.3f p95=%.3f"
-        " over1=%.1f%%] halo=%.2f%% flicker=%.4fst c_r=%.4fst c_t=%.4fst"
-        " dropped=%llu",
-        slot.meta.workset, slot.meta.pass,
-        static_cast<unsigned long long>(w.frames), summary.percentiles[0],
-        summary.percentiles[1], summary.percentiles[2], summary.over1_pct,
-        summary.halo_pct,
-        w.flicker_pairs != 0
-            ? w.flicker_sum / static_cast<double>(w.flicker_pairs)
-            : 0.0,
-        w.c_weight > 0.0 ? w.c_r_sum / w.c_weight : 0.0,
-        w.c_weight > 0.0 ? w.c_t_sum / w.c_weight : 0.0,
-        static_cast<unsigned long long>(dropped));
-    Log(reshade::log::level::info, line);
+    EmitSummary(slot.meta.workset, slot.meta.pass, w);
     // The previous frame's blocks stay with the track across windows.
     w = Window{};
+  }
+  track.last_ns = slot.meta.time_ns;
+  // Tracks of worksets that stopped publishing (retired, evicted, idle) are
+  // summarized and dropped with their block means: workset ids only grow, so
+  // a churning title traced for hours kept one per workset and pass it ever
+  // built (LIFE-14).
+  if (slot.meta.time_ns - last_sweep_ns >= kSummaryNs) {
+    last_sweep_ns = slot.meta.time_ns;
+    for (auto it = tracks.begin(); it != tracks.end();) {
+      if (slot.meta.time_ns - it->second.last_ns < 5 * kSummaryNs) {
+        ++it;
+        continue;
+      }
+      EmitSummary(it->first.first, it->first.second, it->second.window);
+      it = tracks.erase(it);
+    }
   }
   return true;
 }

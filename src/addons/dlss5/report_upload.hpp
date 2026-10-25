@@ -53,8 +53,9 @@
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "winhttp.lib")
-// Loaded on the first upload, with /DELAYLOAD:WINHTTP.dll on the CMake target.
+// Loaded on the first upload, not into every game at start.
 #pragma comment(lib, "delayimp.lib")
+#pragma comment(linker, "/DELAYLOAD:winhttp.dll")
 
 namespace renodx::addons::dlss5::report {
 

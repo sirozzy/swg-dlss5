@@ -50,6 +50,8 @@
 
 #include <cstdint>
 
+#include "ngx_serial.hpp"
+
 namespace renodx::addons::dlss5 {
 
 namespace direct_call {
@@ -86,8 +88,13 @@ class Scope {
 
 // The two names the addon uses.  `DirectCallScope guard;` at the top of the
 // smallest block that contains the runtime call, and InsideDirectCall()
-// wherever the old flag was read.
-using DirectCallScope = direct_call::Scope;
+// wherever the old flag was read.  The call also takes its NGX turn
+// (ngx_serial.hpp) before the fence goes up: the header says NGX is not
+// thread safe, and the addon's own calls are NGX calls too.
+struct DirectCallScope {
+  const ngx_serial::Call turn;
+  const direct_call::Scope fence;
+};
 
 inline bool InsideDirectCall() noexcept { return direct_call::State::Active(); }
 

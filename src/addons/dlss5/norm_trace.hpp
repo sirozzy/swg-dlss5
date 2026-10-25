@@ -19,11 +19,12 @@
 //     .x mean luminance of the resolved NR output (pre-pedestal) and .y mean
 //     luminance of the untouched linear source (work0).
 // Once a completion proof lands it writes one CSV row per frame
-// (RenoDX-DLSS5-normtrace.csv next to the game) and a 5 s summary line per
+// (RenoDX-DLSS5-normtrace.csv beside the game's ReShade.ini) and a 5 s summary line per
 // workset: divisor travel, candidate flips, and the frame-to-frame change of
 // the NR output/input luminance ratio - the model-side pumping measure.
 //
-// Diagnostic only and off by default: the copies ride the game's command
+// Diagnostic only and off by default (the feed guard probe below, one texel
+// every 8 presents, is always on): the copies ride the game's command
 // list, and a slot publishes on a completion proof polled from the lifecycle
 // tick: the exact one - the recording that carried the copies was submitted
 // and that submission completed (submission_tracker.hpp) - wherever the queue
@@ -117,10 +118,12 @@ struct Window {
   uint32_t snaps = 0;
   uint32_t flips = 0;
   uint32_t gate_frames = 0;
-  // Feed v2 rows: the feed, the raw exposure texel range, and frames that
-  // held (3) or defaulted (4) instead of reading a fresh scale.
+  // Feed v2 rows: the feed, the raw exposure texel range, frames that held
+  // (3) or defaulted (4) instead of reading a fresh scale, and frames the
+  // range guard gave v1's divisor (5).
   uint32_t feed = 0;
   uint32_t held_frames = 0;
+  uint32_t guard_frames = 0;
   float exposure_min = 0.f;
   float exposure_max = 0.f;
   float committed_first = 0.f;
@@ -140,6 +143,7 @@ struct Window {
   float previous_committed = 0.f;
   double previous_input_log = 0.0;
   double previous_ratio_log = 0.0;
+  int64_t last_ns = 0;  // the last publish, for the stale sweep in Publish
 };
 
 namespace internal {
@@ -164,6 +168,7 @@ inline std::filesystem::path csv_path;
 inline std::ofstream csv;
 inline int64_t csv_origin_ns = 0;
 inline int64_t last_flush_ns = 0;
+inline int64_t last_sweep_ns = 0;
 inline std::map<uint32_t, Window> windows;
 
 inline void Log(reshade::log::level level, const std::string& message) {
@@ -181,15 +186,15 @@ inline void Release() {
   tail = 0;
 }
 
-inline bool Ensure(ID3D12Device* device) {
-  IUnknown* const identity = renodx::utils::directx::NativeIdentity(device);
-  if (context_device == identity) return readback != nullptr;
-  Release();
+// A persistently mapped readback buffer in COPY_DEST: the trace's ring and
+// the guard probe's.
+inline bool CreateMappedReadback(
+    ID3D12Device* device, uint64_t bytes, ID3D12Resource** resource, uint8_t** data) {
   D3D12_HEAP_PROPERTIES heap{};
   heap.Type = D3D12_HEAP_TYPE_READBACK;
   D3D12_RESOURCE_DESC desc{};
   desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-  desc.Width = kSlotStride * kSlots;
+  desc.Width = bytes;
   desc.Height = 1;
   desc.DepthOrArraySize = 1;
   desc.MipLevels = 1;
@@ -197,17 +202,49 @@ inline bool Ensure(ID3D12Device* device) {
   desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   if (FAILED(device->CreateCommittedResource(
           &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
-          nullptr, IID_PPV_ARGS(&readback)))
-      || readback == nullptr) {
-    readback = nullptr;
+          nullptr, IID_PPV_ARGS(resource)))
+      || *resource == nullptr) {
+    *resource = nullptr;
     return false;
   }
-  if (FAILED(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
-    mapped = nullptr;
-    readback->Release();
-    readback = nullptr;
+  if (FAILED((*resource)->Map(0, nullptr, reinterpret_cast<void**>(data)))) {
+    *data = nullptr;
+    (*resource)->Release();
+    *resource = nullptr;
     return false;
   }
+  return true;
+}
+
+// Where the 1x1 R32G32B32A32 norm_scale texel lands in a readback buffer.
+inline D3D12_TEXTURE_COPY_LOCATION TexelFootprint(ID3D12Resource* buffer, uint64_t offset) {
+  D3D12_TEXTURE_COPY_LOCATION location{};
+  location.pResource = buffer;
+  location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  location.PlacedFootprint.Offset = offset;
+  location.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  location.PlacedFootprint.Footprint.Width = 1;
+  location.PlacedFootprint.Footprint.Height = 1;
+  location.PlacedFootprint.Footprint.Depth = 1;
+  location.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(kPitchAlign);
+  return location;
+}
+
+// A slot's completion proof: the submission tracker's exact one while the
+// queue hooks are live, else the every-queue lease, which one idle queue
+// starves (see the header).  `*lease` receives the lease's own state, so a
+// caller can count the frames only the exact proof could publish.
+inline GpuLeaseState SlotProof(const Slot& slot, bool exact_proofs, GpuLeaseState* lease) {
+  *lease = QueryGpuLease(slot.lease);
+  return exact_proofs && submission::ResourceReleasable(&slot) ? GpuLeaseState::kCompleted
+                                                               : *lease;
+}
+
+inline bool Ensure(ID3D12Device* device) {
+  IUnknown* const identity = renodx::utils::directx::NativeIdentity(device);
+  if (context_device == identity) return readback != nullptr;
+  Release();
+  if (!CreateMappedReadback(device, kSlotStride * kSlots, &readback, &mapped)) return false;
   context_device = identity;
   return true;
 }
@@ -234,9 +271,13 @@ inline void EmitSummary(uint32_t workset, const Window& w) {
     // Appended, so readers of the v1 grammar parse a v2 line unchanged.
     std::snprintf(
         line + written, sizeof(line) - written,
-        " feed=%s exposure[min=%.6g max=%.6g] held=%u",
+        " feed=%s exposure[min=%.6g max=%.6g] held=%u guard_v1=%u",
         w.feed == 2 ? "v2-fixed" : "v2-exposure", w.exposure_min,
-        w.exposure_max, w.held_frames);
+        w.exposure_max, w.held_frames, w.guard_frames);
+  } else if (w.held_frames != 0 && written > 0
+             && static_cast<size_t>(written) < sizeof(line)) {
+    // v1 frames the cut-aware governor held (unreadable; gate fraction < 0).
+    std::snprintf(line + written, sizeof(line) - written, " held=%u", w.held_frames);
   }
   Log(reshade::log::level::info, line);
 }
@@ -253,8 +294,9 @@ inline bool Publish(const Slot& slot) {
   const float committed = texel[0];
   const float candidate = texel[1];
   // v1 texel: .b error, .a gate fraction.  v2 texel: .b the raw exposure,
-  // .a the state (1 texture, 2 fixed, 3 held, 4 defaulted); its "error" is
-  // how far a fresh reading sits from the applied scale (0 unless held).
+  // .a the state (1 texture, 2 fixed, 3 held, 4 defaulted, 5 range guard:
+  // v1's divisor applied); its "error" is how far a fresh reading sits from
+  // the applied scale (0 unless held or guarded).
   const float exposure = v2 ? texel[2] : 0.f;
   const uint32_t state = v2 ? static_cast<uint32_t>(texel[3]) : 0u;
   const float error_stops = !v2 ? texel[2]
@@ -300,6 +342,14 @@ inline bool Publish(const Slot& slot) {
       csv << "t_ms,generation,workset,snap,committed,candidate,error_stops,"
              "gate_fraction,input_mean,output_mean,nr_ratio,nr_log_ratio,"
              "feed,exposure,feed_state\n";
+    } else {
+      // A folder the game cannot write (Program Files, a redirected OneDrive
+      // folder, ENV-12) is said once, and the open is not retried per frame.
+      const auto path = csv_path.u8string();
+      Log(reshade::log::level::warning,
+          "normalization trace CSV could not be opened: "
+              + std::string(path.begin(), path.end()) + " - no CSV this session");
+      csv_path.clear();
     }
   }
   if (csv.is_open()) {
@@ -334,7 +384,13 @@ inline bool Publish(const Slot& slot) {
   if (slot.meta.snap != 0) ++w.snaps;
   if (gate_fraction * 32.f >= 1.f) ++w.gate_frames;
   w.feed = slot.meta.feed;
-  if (state >= 3u) ++w.held_frames;
+  if (state == 5u) {
+    ++w.guard_frames;
+  } else if (state >= 3u || gate_fraction < 0.f) {
+    // v2's held/defaulted frames, or v1 frames the cut-aware governor held
+    // (unreadable; v1 rows report the gate fraction negated).
+    ++w.held_frames;
+  }
   w.exposure_min = std::min(w.exposure_min, exposure);
   w.exposure_max = std::max(w.exposure_max, exposure);
   w.committed_last = committed;
@@ -375,10 +431,206 @@ inline bool Publish(const Slot& slot) {
     w.previous_input_log = carry.previous_input_log;
     w.previous_ratio_log = carry.previous_ratio_log;
   }
+  w.last_ns = slot.meta.time_ns;
+  // Windows of worksets that stopped publishing (retired, evicted, idle) are
+  // summarized and dropped: workset ids only grow, so a churning title traced
+  // for hours kept one window per workset it ever built (LIFE-14).
+  if (slot.meta.time_ns - last_sweep_ns >= kSummaryNs) {
+    last_sweep_ns = slot.meta.time_ns;
+    for (auto it = windows.begin(); it != windows.end();) {
+      if (slot.meta.time_ns - it->second.last_ns < 2 * kSummaryNs) {
+        ++it;
+        continue;
+      }
+      EmitSummary(it->first, it->second);
+      it = windows.erase(it);
+    }
+  }
   return true;
 }
 
 }  // namespace internal
+
+// ---- The feed guard probe (always on, since v7.0.0-rc11) -------------------
+// Auto's v2 range guard decides on the GPU (v6_exposure_scale), so without
+// NRNormTrace a session that fed v1's divisor on every frame read exactly
+// like one that followed the game's exposure: feed[texture=] counts both.
+// The probe copies the norm_scale texel the trace reads (.r the divisor
+// applied, .g the divisor the game's texel implied, .b the raw texel, .a the
+// state, 5 = guarded) from one guarded evaluate every kEvery presents, never
+// more than one per present, into its own four-slot readback, and publishes
+// it on the trace's completion proof (SlotProof).  Counted for the telemetry
+// line's feed[] block: samples read (guard_sampled), samples the guard fed
+// v1's divisor (guard_v1), engage transitions (guard_engaged), and samples
+// lost (guard_lost: lapped, stale, never executed, or no readback) - a probe
+// that could not see is not a probe that saw nothing.  A workset's engage
+// and clear are one log line each, "NR feed guard: engaged|cleared on ws<N>",
+// at most kMaxLines per session.  Nothing read here feeds the image path.
+namespace guard_probe {
+
+constexpr uint32_t kSlots = 4;
+constexpr uint64_t kEvery = 8;
+constexpr uint32_t kMaxLines = 16;
+
+struct WorksetState {
+  bool guarded = false;
+  uint64_t run = 0;  // consecutive samples in this state
+};
+
+inline IUnknown* context_device = nullptr;
+inline ID3D12Resource* readback = nullptr;
+inline uint8_t* mapped = nullptr;
+inline Slot slots[kSlots];
+inline uint32_t head = 0;
+inline uint32_t tail = 0;
+inline uint64_t ticks = 0;
+inline uint64_t next_generation = 0;
+inline uint64_t sampled = 0;
+inline uint64_t guarded = 0;
+inline uint64_t engaged = 0;
+inline uint64_t lost = 0;
+inline uint32_t lines = 0;
+inline std::map<uint32_t, WorksetState> worksets;
+
+inline void Release() {
+  if (mapped != nullptr) readback->Unmap(0, nullptr);
+  mapped = nullptr;
+  if (readback != nullptr) readback->Release();
+  readback = nullptr;
+  context_device = nullptr;
+  for (Slot& slot : slots) slot = Slot{};
+  head = 0;
+  tail = 0;
+  worksets.clear();
+}
+
+// One read-back norm_scale texel of a guarded frame (API-agnostic: the
+// Vulkan path's readout publishes its guarded samples here too).
+inline void Publish(const float* texel, uint32_t workset) {
+  if (texel[0] == kUnwritten) {
+    ++lost;
+    return;
+  }
+  ++sampled;
+  const bool now = static_cast<uint32_t>(texel[3]) == 5u;
+  if (now) ++guarded;
+  WorksetState& ws = worksets[workset];
+  const bool changed = now != ws.guarded;
+  const uint64_t previous_run = ws.run;
+  ws.guarded = now;
+  ws.run = changed ? 1 : ws.run + 1;
+  if (!changed) return;
+  if (now) ++engaged;
+  if (lines > kMaxLines) return;
+  char line[400];
+  if (lines++ == kMaxLines) {
+    std::snprintf(line, sizeof(line),
+                  "NR feed guard: further engage/clear lines are not logged;"
+                  " the telemetry's feed[guard_engaged=] keeps counting");
+  } else if (now && texel[1] > 0.f) {
+    std::snprintf(
+        line, sizeof(line),
+        "NR feed guard: engaged on ws%u - the game's exposure texel %.6g sets"
+        " divisor %.6g, the frame's own meter %.6g (%.1f stops apart); NR uses"
+        " the meter until the texel fits the frame",
+        workset, texel[2], texel[1], texel[0],
+        texel[0] > 0.f ? std::fabs(std::log2(texel[1] / texel[0])) : 0.f);
+  } else if (now) {
+    std::snprintf(
+        line, sizeof(line),
+        "NR feed guard: engaged on ws%u - the game's exposure texel %.6g gives"
+        " no usable divisor; NR uses the frame's own meter (%.6g)",
+        workset, texel[2], texel[0]);
+  } else {
+    std::snprintf(
+        line, sizeof(line),
+        "NR feed guard: cleared on ws%u after %llu guarded sample%s - the game's"
+        " exposure texel %.6g (divisor %.6g) fits the frame again; NR follows"
+        " the game's exposure",
+        workset, static_cast<unsigned long long>(previous_run),
+        previous_run == 1 ? "" : "s", texel[2], texel[0]);
+  }
+  internal::Log(now ? reshade::log::level::warning : reshade::log::level::info, line);
+}
+
+// PrepareFrameScale, on a guarded frame, after v6_exposure_scale wrote the
+// texel: samples it if a sample is due at this present.
+inline void Record(
+    ID3D12GraphicsCommandList* list,
+    ID3D12Device* device,
+    ID3D12Resource* norm_scale,
+    D3D12_RESOURCE_STATES norm_scale_state,
+    uint32_t workset,
+    uint64_t generation) {
+  if (generation < next_generation || norm_scale == nullptr) return;
+  next_generation = generation + kEvery;
+  IUnknown* const identity = renodx::utils::directx::NativeIdentity(device);
+  if (context_device != identity) {
+    Release();
+    if (!internal::CreateMappedReadback(device, kSlots * kPlacementAlign, &readback, &mapped)) {
+      ++lost;
+      return;
+    }
+    context_device = identity;
+  }
+  Slot& slot = slots[head];
+  if (slot.recorded) {
+    // Lapping an unpublished sample: drop it rather than overwrite a region
+    // the GPU may still be copying into.
+    ++lost;
+    if (tail == head) tail = (tail + 1) % kSlots;
+  }
+  const uint64_t base = static_cast<uint64_t>(head) * kPlacementAlign;
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = norm_scale;
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  barrier.Transition.StateBefore = norm_scale_state;
+  barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  list->ResourceBarrier(1, &barrier);
+  const D3D12_TEXTURE_COPY_LOCATION destination = internal::TexelFootprint(readback, base);
+  D3D12_TEXTURE_COPY_LOCATION source{};
+  source.pResource = norm_scale;
+  source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+  std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  list->ResourceBarrier(1, &barrier);
+  // As in norm_trace::Record: the slot is its own tracked object, and the CPU
+  // stamp lands before this list can be submitted.
+  reinterpret_cast<float*>(mapped + base)[0] = kUnwritten;
+  submission::TrackUse(list, &slot);
+  slot.lease = AcquireGpuLease();
+  slot.tick = ticks;
+  slot.meta = Meta{};
+  slot.meta.generation = generation;
+  slot.meta.workset = workset;
+  slot.recorded = true;
+  head = (head + 1) % kSlots;
+}
+
+inline void Poll(bool exact_proofs) {
+  ++ticks;
+  uint32_t scanned = 0;
+  while (tail != head && scanned++ < kSlots) {
+    Slot& slot = slots[tail];
+    if (slot.recorded) {
+      GpuLeaseState lease = GpuLeaseState::kPending;
+      const GpuLeaseState state = internal::SlotProof(slot, exact_proofs, &lease);
+      if (state == GpuLeaseState::kPending && ticks - slot.tick < kStaleTicks) return;
+      if (state == GpuLeaseState::kCompleted) {
+        Publish(reinterpret_cast<const float*>(
+                    mapped + static_cast<uint64_t>(&slot - slots) * kPlacementAlign),
+                slot.meta.workset);
+      } else {
+        ++lost;
+      }
+      slot.recorded = false;
+    }
+    tail = (tail + 1) % kSlots;
+  }
+}
+
+}  // namespace guard_probe
 
 inline void Configure(const std::filesystem::path& csv_path) {
   internal::csv_path = csv_path;
@@ -436,16 +688,7 @@ inline void Record(
   barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   list->ResourceBarrier(2, barriers);
 
-  D3D12_TEXTURE_COPY_LOCATION destination{};
-  destination.pResource = internal::readback;
-  destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-  destination.PlacedFootprint.Offset = base;
-  destination.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-  destination.PlacedFootprint.Footprint.Width = 1;
-  destination.PlacedFootprint.Footprint.Height = 1;
-  destination.PlacedFootprint.Footprint.Depth = 1;
-  destination.PlacedFootprint.Footprint.RowPitch =
-      static_cast<UINT>(kPitchAlign);
+  D3D12_TEXTURE_COPY_LOCATION destination = internal::TexelFootprint(internal::readback, base);
   D3D12_TEXTURE_COPY_LOCATION source{};
   source.pResource = norm_scale;
   source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -479,8 +722,10 @@ inline void Record(
 // Lifecycle-tick side, after DrainRetiredResources pruned the tracker:
 // publishes slots whose completion proof landed, in order, and drops slots
 // whose proof can never land.  `exact_proofs`: the queue hooks are live, so
-// the tracker's release of a slot is the proof (queue_tracking_active).
+// the tracker's release of a slot is the proof (queue_tracking_active).  The
+// guard probe's ring is polled first, trace or no trace.
 inline void Poll(bool exact_proofs) {
+  guard_probe::Poll(exact_proofs);
   using internal::slots;
   ++internal::ticks;
   uint32_t scanned = 0;
@@ -490,9 +735,8 @@ inline void Poll(bool exact_proofs) {
       internal::tail = (internal::tail + 1) % kSlots;
       continue;
     }
-    const bool exact = exact_proofs && submission::ResourceReleasable(&slot);
-    const GpuLeaseState lease = QueryGpuLease(slot.lease);
-    const GpuLeaseState state = exact ? GpuLeaseState::kCompleted : lease;
+    GpuLeaseState lease = GpuLeaseState::kPending;
+    const GpuLeaseState state = internal::SlotProof(slot, exact_proofs, &lease);
     if (state == GpuLeaseState::kPending) {
       if (internal::ticks - slot.tick < kStaleTicks) return;
       ++internal::dropped;
@@ -521,8 +765,10 @@ inline uint64_t Unexecuted() { return internal::unexecuted; }
 inline uint64_t LeaseStarved() { return internal::lease_starved; }
 
 // Device teardown / shutdown: pending slots are abandoned (their device is
-// going away) and the CSV is flushed.
+// going away) and the CSV is flushed.  The guard probe's counters are
+// session totals and survive.
 inline void ReleaseAll() {
+  guard_probe::Release();
   internal::Release();
   internal::windows.clear();
   if (internal::csv.is_open()) internal::csv.flush();

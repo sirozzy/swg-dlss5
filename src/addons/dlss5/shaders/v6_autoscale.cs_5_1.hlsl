@@ -28,7 +28,10 @@
 // exposure moves the buffer statistics under us (UE5 PreExposure: the gate
 // below then crosses 1/32 back and forth) is the case this exists for.
 //
-// The committed value lives in Commit (u1), a 1x1 UAV that never leaves
+// The committed value lives in Commit (u1: .r committed, .g this shader's
+// flags - 1 the hold bit below, 2 mode 3's pending re-prime - stored as
+// their sum; .b/.a are v6_exposure_scale's and pass through, as .r/.g pass
+// through it, so a guarded v2 frame keeps a pending re-prime), a 1x1 UAV that never leaves
 // UNORDERED_ACCESS, is never bound as an SRV, and is read-then-written by
 // exactly one thread of the single dispatched group - so the read-modify-
 // write needs no barrier beyond the cross-frame UAV barrier the host
@@ -58,9 +61,26 @@
 // can leave the applied divisor up to kEngageStops from a live candidate -
 // bounded, and re-evaluated from live pixels every frame, which is what
 // separates it from the v6.0 lock.
+//
+// Cut-aware Stable (GovernorMode 3, v7.0.0-rc11, NRNormCutAware): Stable
+// read a black frame as evidence.  No lattice sample above the shoulder
+// gives candidate 1, so the commit released at 0.5 st/s through every
+// loading screen and fade, and the scene after it came back that many stops
+// under-divided: measured 4.94 st low after 10 s of black on a divisor-32
+// scene, 1.2 s of over-range NR input at the 4 st/s attack.  Mode 3 holds
+// the commit on a frame the meter cannot read, which is fewer than
+// kReadableSamples lattice samples above the transfer's 1/1024 floor at the
+// committed divisor: a frame NR itself sees as black.  A dim scene still
+// reads (a night scene sits 4-7 stops under day, the floor is 8.3 under the
+// committed median), so it relaxes as before and NR's night look is
+// unchanged.  A snap asked for on an unreadable frame (the game's Reset on
+// a cut to black, or a first frame) waits in Commit.g (flag 2) for the
+// first readable one.  Modes 0-2 never take either path.
 static const float kEngageStops = 0.15;
 static const float kSettleStops = 0.02;
-RWTexture2D<float4> Commit : register(u1);
+static const float kReadableFloor = 1.0 / 1024.0;
+static const uint kReadableSamples = 36u;  // 1/64 of the 64x36 lattice
+VK_BINDING(5) RWTexture2D<float4> Commit : register(u1);
 
 groupshared uint Histogram[256];
 groupshared uint ValidCount;
@@ -147,13 +167,38 @@ void main(uint local : SV_GroupIndex) {
     // of nothing over hundreds of frames.
     const float4 carried = Commit[uint2(0, 0)];
     const float previous = carried.r;
-    const bool snap = SnapNow != 0.0 || SlewStops <= 0.0 || !(previous > 0.0);
+    const bool cut_aware = GovernorMode >= 3u;
+    // .g: 1 = hold bit, 2 = pending re-prime (modes 0-2 only ever store 0/1,
+    // which decode exactly as the `carried.g > 0.5` of rc10).
+    const uint flags = uint(clamp(carried.g, 0.0, 3.0) + 0.5);
+    const bool was_tracking = (flags & 1u) != 0u;
+    // Mode 3's limits come from the real dt and are 0 for two evaluates of
+    // one frame, so a zero limit there means "no step", not Off.
+    const bool requested = SnapNow != 0.0 || (cut_aware && (flags & 2u) != 0u);
+    const bool snap = requested || (!cut_aware && SlewStops <= 0.0)
+        || !(previous > 0.0);
+    bool readable = true;
+    if (cut_aware) {
+      const uint floor_bin = AutoScaleBin(previous * kReadableFloor);
+      uint lit = 0u;
+      [loop]
+      for (uint bin = floor_bin + 1u; bin < 256u; ++bin) lit += Histogram[bin];
+      readable = lit >= kReadableSamples;
+    }
     float committed = candidate;
     float tracking = 0.0;
-    if (!snap) {
+    float pending = 0.0;
+    if (!readable) {
+      // Hold, keeping the hysteresis state; an uninitialized texel takes the
+      // candidate and leaves the snap pending like a requested one.
+      if (previous > 0.0) {
+        committed = previous;
+        tracking = was_tracking ? 1.0 : 0.0;
+      }
+      pending = requested || !(previous > 0.0) ? 1.0 : 0.0;
+    } else if (!snap) {
       const float error = log2(candidate / previous);
       if (GovernorMode >= 2u) {
-        const bool was_tracking = carried.g > 0.5;
         tracking =
             abs(error) > (was_tracking ? kSettleStops : kEngageStops) ? 1.0 : 0.0;
         committed = tracking > 0.0
@@ -163,14 +208,19 @@ void main(uint local : SV_GroupIndex) {
         committed = previous * exp2(clamp(error, -SlewStops, SlewStops));
       }
     }
-    Commit[uint2(0, 0)] = float4(committed, tracking, 0.0, 1.0);
+    // .b/.a belong to v6_exposure_scale (its held divisor and range-guard
+    // state); on a guarded texture feed it runs right after this dispatch.
+    Commit[uint2(0, 0)] =
+        float4(committed, tracking + 2.0 * pending, carried.b, carried.a);
     // .r is the only channel the encode and resolve read (t3).  .g/.b/.a
     // carry the candidate, the tracking error in stops, and the shoulder-gate
     // fraction (engaged at >= 1/32) for diagnostic captures and the
     // NRNormTrace readback - the governor keeps no CPU-visible state, so
-    // those are the only places this can be observed per frame.
+    // those are the only places this can be observed per frame.  A held
+    // frame (mode 3) reports its gate fraction negated, -1 when it had no
+    // valid sample at all, so the trace can tell a hold from a quiet commit.
     Output[uint2(0, 0)] = float4(
         committed, candidate, abs(log2(candidate / max(committed, 1e-8))),
-        gate_fraction);
+        readable ? gate_fraction : -max(gate_fraction, ValidCount != 0u ? 1e-6 : 1.0));
   }
 }

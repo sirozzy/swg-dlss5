@@ -3,35 +3,50 @@
  * SPDX-License-Identifier: MIT
  */
 
-// One-shot NR screenshot pair (pre-NR DLSS output + final NR output).
+// One-shot NR screenshot pair of ONE final presentation image, copied before
+// and after its NR pass. Inline DLSS textures are not display screenshots:
+// the game's downstream exposure, tone map and UI cannot be reconstructed
+// from them. The present path temporarily supplies the comparison for F5.
+// A separate diagnostic mode copies an evaluated model input/output pair;
+// those files explicitly exclude the game's later processing and display UI.
 //
 // Design contract (v2.7 rewrite): the feature must be inert while idle. The
 // present path never touches D3D12 objects, user32 (beyond the one hotkey
 // poll), std::filesystem, or the heap on behalf of this feature until the user
 // arms it. Concretely:
 //   - No QueryInterface and no command queue anywhere in this file.  GPU
-//     completion is proven with a fence-completed lease (gpu_lease.hpp)
+//     completion is proven by the submission tracker (submission_tracker.hpp):
+//     every copy is a tracked use of its readback on the list that records
+//     it, and a capture settles once no recording holding one of its
+//     readbacks can still execute (rc11, TIME-01/03).  A present proves
+//     nothing: a generated frame presents between the evaluate and its
+//     submit, and an unrelated list completes first.  Only a session without
+//     the queue hook falls back to a fence-completed lease (gpu_lease.hpp)
 //     acquired once the capture frame has presented - a poll of
-//     ID3D12Fence::GetCompletedValue, never a CPU wait - with the
-//     present-generation delay (kSettlePresents) kept as the fallback for
-//     queues without a tracked fence.
+//     ID3D12Fence::GetCompletedValue, never a CPU wait - and to the
+//     present-generation delay (kSettlePresents) for queues without a
+//     tracked fence.
+//   - Every readback is stamped at creation (kUnwrittenStamp): a stamp still
+//     there when the worker reads it is a copy the GPU never ran, and the
+//     capture is refused (counted) instead of written as a black pair.
 //   - The render/evaluate thread only creates two addon-owned READBACK heap
 //     buffers (Prepare stage). No filesystem calls there either.
-//   - Readback mapping, RGBA conversion, PNG encoding, and file IO run on a
+//   - Readback mapping, display coding, PNG/JPEG encoding, and file IO run on a
 //     dedicated worker thread (created lazily on the first hand-off). The
 //     present thread only moves a finished capture into the worker's job slot.
 //   - runtime_mutex (dlssnr.hpp) is never held across any of that work. This
 //     module has its own state_mutex; the only legal ordering is
-//     runtime_mutex -> state_mutex -> job_mutex, and the worker takes
-//     job_mutex alone.
+//     runtime_mutex -> state_mutex -> job_mutex (state_mutex -> the
+//     submission tracker's mutex for TrackUse and ReadbacksReleasable), and
+//     the worker takes job_mutex alone.
 //   - The worker is detached and never joined: Shutdown runs under the DLL
 //     loader lock (DllMain PROCESS_DETACH), where joining any running thread
 //     deadlocks. Shutdown drains owned state and raises shutdown_requested;
 //     the worker exits on its own and the process reclaims it at exit.
 //
-// Compatibility notes (v4.1.5): the PNG is always written with opaque alpha -
-// HDR intermediates routinely carry alpha 0/NaN, and an alpha-respecting
-// viewer composites those to a fully black image.  The pair may be cropped to
+// Compatibility notes (v4.1.5): the files carry no alpha - HDR intermediates
+// routinely carry alpha 0/NaN, and an alpha-respecting viewer composites
+// those to a fully black image.  The pair may be cropped to
 // the engine-declared output subrect when the DLSS output resource is larger
 // than what the engine actually renders (black-margin titles).
 
@@ -56,21 +71,43 @@
 #include <vector>
 
 #include <d3d12.h>
-#include <wincodec.h>
-#include <wrl/client.h>
 
 #include <include/reshade.hpp>
 
 #include "../../utils/path.hpp"
 #include "../../utils/png.hpp"
 #include "gpu_lease.hpp"
+#include "submission_tracker.hpp"
 
 namespace renodx::addons::dlss5::screenshot {
+
+enum class SourceMode : uint32_t { kAuto = 0, kFinalPresent = 1, kEvaluatedBuffer = 2 };
+inline std::atomic_uint32_t source_mode = 0;
+// Set only by an explicit producer contract identifying a separate host
+// presentation window. An absent/unknown contract keeps the final frame.
+inline std::atomic_bool separate_presentation = false;
+
+// Output files (dlssnr.hpp persists them; frozen when a request arms).
+// NRScreenshotFormat: 0 PNG, 1 JPEG, 2 both.  NRScreenshotLayout: 0 the
+// pair, 1 the pair plus one side-by-side file (NR off | NR on) - one upload.
+// NRScreenshotJpegQuality 80-100; NRScreenshotMaxMB caps each JPEG
+// (0 = no cap; 10 is Discord's upload limit without Nitro).
 enum class FileFormat : uint32_t { kPng = 0, kJpeg = 1, kPngAndJpeg = 2 };
 inline std::atomic_uint32_t file_format = 0;
 inline std::atomic_uint32_t layout = 0;
 inline std::atomic_uint32_t jpeg_quality = 95;
 inline std::atomic_uint32_t max_megabytes = 10;
+
+inline constexpr bool HasSeparatePresentationContract(
+    uint32_t version, uint32_t provider, uint32_t host, uint32_t cadence) {
+  return version == 1u && provider == 0x444C3546u && host == 1u && cadence == 1u;
+}
+
+inline constexpr SourceMode ResolveSource(uint32_t mode, bool separate) {
+  return mode == static_cast<uint32_t>(SourceMode::kEvaluatedBuffer)
+                 || (mode == static_cast<uint32_t>(SourceMode::kAuto) && separate)
+      ? SourceMode::kEvaluatedBuffer : SourceMode::kFinalPresent;
+}
 
 namespace internal {
 
@@ -79,6 +116,17 @@ namespace internal {
 // mapped. Matches the retire-settle window the resource-release path uses;
 // with fences the lease replaces this age rule.
 constexpr uint64_t kSettlePresents = 4;
+// Presents a capture with exact proofs waits for them before it gives up on
+// delivery.  The proof needs the recording list submitted, completed AND
+// reset, and an engine resets a list only when its allocator comes round
+// again (2-3 frames, 4 presents each under 4x frame generation).  Giving up
+// cancels the files only: the buffers stay retained until their own proof.
+constexpr uint64_t kExactSettlePresents = 240;
+// Written into every readback at creation; the copy overwrites it (its first
+// row starts at offset 0).  Still there when the worker reads the buffer =
+// the GPU never ran the copy.  As float data these are NaN payloads; as
+// 8-bit data, four exact pixel values in sequence.
+constexpr uint32_t kUnwrittenStamp[4] = {0x7FC0DEADu, 0x7FC0BEEFu, 0x7FC0CAFEu, 0x7FC0F00Du};
 // Presents an armed capture may wait without a single DLSS evaluation before
 // it disarms itself (~10 s at 60 fps).  Without this, F5 pressed during a
 // loading screen or with NR off fires much later on the first evaluate -
@@ -106,9 +154,8 @@ struct OutputOptions {
   uint32_t max_megabytes = 10;
 };
 
-inline OutputOptions requested_output;
-
 struct PendingCapture {
+  bool model_diagnostic = false;
   OutputOptions output;
   ID3D12Resource* pre_nr_readback = nullptr;
   ID3D12Resource* nr_output_readback = nullptr;
@@ -126,26 +173,41 @@ struct PendingCapture {
   uint32_t height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint8_t hdr_mode = 0;  // 0 = SDR, 1 = linear HDR, 2 = PQ HDR
+  float linear_unit_nits = 80.f;  // scRGB: 1.0 is 80 nits, never scene exposure
   uint64_t timestamp_ms = 0;  // filename stem components; paths are only built
   uint64_t serial = 0;        // on the worker so Prepare never touches the fs
   uint64_t creation_generation = 0;  // present_generation when recorded
-  // Acquired at the capture frame's present (all submits carrying the copies
-  // are queued by then); empty until then or when no queue fence exists.
-  // lease_generation stamps when the lease was taken so a fence that never
+  // The proof is chosen once, at the capture frame's first present
+  // (`lease_taken`, stamped `lease_generation`): `exact` when the queue hook
+  // is live, which settles on the tracker alone; otherwise the lease, taken
+  // then and empty when no queue fence exists, and a fence that never
   // advances (present-starved session) settles on the bounded fallback.
   GpuLease lease;
   uint64_t lease_generation = 0;
   bool lease_taken = false;
+  bool exact = false;
   bool ready = false;                // both copies have been recorded
   bool aborted = false;
 };
 
+// Counted degraded outcomes (telemetry screenshot[...]): captures cancelled
+// on a timeout, captures refused because a copy never ran, and buffer sets
+// retained for want of a proof (superseded, cancelled or refused).
+inline std::atomic_uint64_t captures_cancelled = 0;
+inline std::atomic_uint64_t captures_unexecuted = 0;
+inline std::atomic_uint64_t retained_sets = 0;
+
 inline std::atomic_bool capture_requested = false;
+inline std::atomic<SourceMode> requested_source = SourceMode::kFinalPresent;
 inline std::atomic_uint32_t capture_serial = 0;
 inline std::atomic_bool shutdown_requested = false;
 inline std::atomic_bool hotkey_was_down = false;
 // Presents counted while armed without any evaluate having recorded a pair.
 inline std::atomic_uint32_t presents_while_armed = 0;
+inline std::atomic_bool requires_passthrough_frame = false;
+inline std::atomic_uint64_t request_id = 0;
+// The file settings as they stood when the request armed; state_mutex.
+inline OutputOptions requested_output;
 
 // pending is guarded by state_mutex; has_pending mirrors pending.has_value()
 // so the idle present path stays a single atomic load.
@@ -153,6 +215,12 @@ inline std::mutex state_mutex;
 inline std::optional<PendingCapture> pending;
 inline std::atomic_bool has_pending = false;
 
+// The last capture that ended, however it ended, and the files it wrote: the
+// issue report (report_flow.hpp) bundles exactly these and states why a
+// capture is missing.  `outcome`: "written", "write_failed", "aborted",
+// "not_ready", "gpu_unconfirmed" (a settle timeout cancelled it), "exception".
+// finished_serial is the serial of `finished` and rises monotonically.
+// Lock order: state_mutex -> finished_mutex; readers take finished_mutex alone.
 struct FinishedCapture {
   uint64_t serial = 0;
   const char* outcome = "none";
@@ -200,8 +268,9 @@ struct RetiredCaptureBuffers {
   }
 
   // Takes ownership of a cancelled PendingCapture's raw buffers for
-  // retention (unproven GPU completion: release happens behind the next
-  // proven settle or at teardown, never on a timeout).
+  // retention (unproven GPU completion: release happens on the set's own
+  // tracker proof, or without the queue hook behind the next proven settle,
+  // never on a timeout).
   void Take(PendingCapture&& capture) {
     pre_nr_readback = capture.pre_nr_readback;
     nr_output_readback = capture.nr_output_readback;
@@ -212,6 +281,23 @@ struct RetiredCaptureBuffers {
   }
 };
 inline std::vector<RetiredCaptureBuffers> retired_buffers;
+// Refused captures of a session without the queue hook: the GPU may still
+// run their copies, so they are never released (worker-owned).
+inline std::vector<RetiredCaptureBuffers> held_unexecuted;
+
+// True when no recording that copies into one of the set's readbacks can
+// still execute or replay (a PendingCapture or a RetiredCaptureBuffers).
+template <typename Buffers>
+inline bool ReadbacksReleasable(const Buffers& buffers) {
+  if (!submission::ResourceReleasable(buffers.pre_nr_readback)
+      || !submission::ResourceReleasable(buffers.nr_output_readback)) {
+    return false;
+  }
+  for (const DiagnosticPlane& plane : buffers.planes) {
+    if (!submission::ResourceReleasable(plane.readback)) return false;
+  }
+  return true;
+}
 
 // Worker hand-off slot. Guarded by job_mutex; the worker moves the job out
 // under the lock and processes it outside.
@@ -269,20 +355,46 @@ inline bool MakeReadbackBuffer(
   buffer.MipLevels = 1;
   buffer.SampleDesc.Count = 1;
   buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-  return SUCCEEDED(device->CreateCommittedResource(
-      &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
-      nullptr, IID_PPV_ARGS(result)));
+  if (FAILED(device->CreateCommittedResource(
+          &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+          nullptr, IID_PPV_ARGS(result)))) {
+    return false;
+  }
+  // kUnwrittenStamp.  A READBACK buffer maps for CPU writes too; nothing has
+  // been recorded against it yet.
+  const D3D12_RANGE nothing_read{0, 0};
+  void* mapped = nullptr;
+  if (SUCCEEDED((*result)->Map(0, &nothing_read, &mapped)) && mapped != nullptr) {
+    const D3D12_RANGE written{
+        0, static_cast<SIZE_T>(std::min<UINT64>(sizeof(kUnwrittenStamp), bytes))};
+    std::memcpy(mapped, kUnwrittenStamp, written.End);
+    (*result)->Unmap(0, &written);
+  }
+  return true;
+}
+
+// The stamp is intact: the copy into this mapped readback never ran.
+inline bool Unwritten(const void* mapped, UINT64 bytes) {
+  return std::memcmp(mapped, kUnwrittenStamp,
+                     static_cast<size_t>(std::min<UINT64>(sizeof(kUnwrittenStamp), bytes)))
+         == 0;
 }
 
 // ---------------------------------------------------------------------------
-// PNG encoding. Stored DEFLATE blocks are deliberate: captures are one-shot
-// diagnostics, so simplicity and exact byte ownership beat compression ratio.
+// PNG byte plumbing: chunks and a stored-block zlib stream.  WIC compresses
+// the image data (EncodeImageFiles); these write the chunks this module owns
+// byte for byte, the iCCP profile, and the fallback PNG when WIC is absent.
 
 inline void AppendPngBe32(std::vector<uint8_t>& bytes, uint32_t value) {
   bytes.push_back(static_cast<uint8_t>((value >> 24) & 0xff));
   bytes.push_back(static_cast<uint8_t>((value >> 16) & 0xff));
   bytes.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
   bytes.push_back(static_cast<uint8_t>(value & 0xff));
+}
+
+inline uint32_t ReadBe32(const uint8_t* bytes) {
+  return (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16)
+         | (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
 }
 
 inline uint32_t PngCrc32(const uint8_t* data, size_t size) {
@@ -316,6 +428,489 @@ inline void AppendPngChunk(
   AppendPngBe32(png, PngCrc32(png.data() + type_offset, 4 + payload.size()));
 }
 
+inline std::vector<uint8_t> ZlibStored(const uint8_t* data, size_t size) {
+  std::vector<uint8_t> zlib = {0x78, 0x01};
+  zlib.reserve(size + size / 65535 * 5 + 16);
+  size_t offset = 0;
+  do {
+    const size_t block_size = std::min<size_t>(65535, size - offset);
+    zlib.push_back(offset + block_size == size ? 1u : 0u);
+    const uint16_t length = static_cast<uint16_t>(block_size);
+    const uint16_t inverse = static_cast<uint16_t>(~length);
+    zlib.push_back(static_cast<uint8_t>(length & 0xff));
+    zlib.push_back(static_cast<uint8_t>(length >> 8));
+    zlib.push_back(static_cast<uint8_t>(inverse & 0xff));
+    zlib.push_back(static_cast<uint8_t>(inverse >> 8));
+    zlib.insert(zlib.end(), data + offset, data + offset + block_size);
+    offset += block_size;
+  } while (offset < size);
+  AppendPngBe32(zlib, PngAdler32(data, size));
+  return zlib;
+}
+
+// ---------------------------------------------------------------------------
+// Readback decoding.
+
+inline float HalfToFloat(uint16_t bits) {
+  const uint32_t sign = (bits & 0x8000u) << 16;
+  const uint32_t exponent = (bits >> 10) & 0x1fu;
+  const uint32_t mantissa = bits & 0x3ffu;
+  uint32_t value = 0;
+  if (exponent == 0) {
+    if (mantissa != 0) {
+      float result = std::ldexp(static_cast<float>(mantissa), -24);
+      return (sign != 0 ? -result : result);
+    }
+    value = sign;
+  } else if (exponent == 31) {
+    value = sign | 0x7f800000u | (mantissa << 13);
+  } else {
+    value = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
+  }
+  float result = 0.f;
+  std::memcpy(&result, &value, sizeof(result));
+  return result;
+}
+
+inline float DecodeUnsignedFloat(uint32_t bits, uint32_t mantissa_bits) {
+  const uint32_t mantissa_mask = (1u << mantissa_bits) - 1u;
+  const uint32_t mantissa = bits & mantissa_mask;
+  const uint32_t exponent = (bits >> mantissa_bits) & 0x1fu;
+  if (exponent == 0) {
+    return std::ldexp(static_cast<float>(mantissa), -14 - static_cast<int>(mantissa_bits));
+  }
+  if (exponent == 31) return std::numeric_limits<float>::infinity();
+  return std::ldexp(
+      1.f + static_cast<float>(mantissa) / static_cast<float>(1u << mantissa_bits),
+      static_cast<int>(exponent) - 15);
+}
+
+// ---------------------------------------------------------------------------
+// Display encoding. SDR is already sRGB-coded, independent of storage type.
+// HDR10 is already PQ/BT.2020 and is preserved, not decoded through an SDR
+// approximation. scRGB is BT.709 linear at 80 nits per unit; convert primaries
+// in linear light, then encode absolute nits to PQ. Do not normalize a capture
+// by its maximum: doing so gives the two halves different exposure.
+inline float LinearNitsToPq(float nits) {
+  const float p = std::pow(std::clamp(nits / 10000.f, 0.f, 1.f), 2610.f / 16384.f);
+  return std::pow((3424.f / 4096.f + (2413.f / 128.f) * p)
+                      / (1.f + (2392.f / 128.f) * p),
+                  2523.f / 32.f);
+}
+
+inline float PqToNits(float code) {
+  const float e = std::pow(std::clamp(code, 0.f, 1.f), 32.f / 2523.f);
+  return 10000.f
+         * std::pow(std::max(e - 3424.f / 4096.f, 0.f)
+                        / (2413.f / 128.f - (2392.f / 128.f) * e),
+                    16384.f / 2610.f);
+}
+
+// Display-coded RGB, 16 bits a channel, in the swapchain's own signal: sRGB
+// codes for SDR, PQ BT.2020 codes for HDR.  Every file derives from it, so
+// PNG and JPEG carry the same exposure by construction.
+struct CodedImage {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint16_t> rgb;  // row-major R, G, B
+};
+
+// Swapchain formats whose codes are exact at 8 bits: their 8-bit files need
+// no dither.
+inline bool EightBitFormat(DXGI_FORMAT format) {
+  return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+         || format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+inline bool ReadbackToCoded(
+    const PendingCapture& capture,
+    ID3D12Resource* readback,
+    CodedImage* image,
+    bool* any_nonzero,
+    bool* unwritten) {
+  if (readback == nullptr || capture.width == 0 || capture.height == 0
+      || capture.row_pitch == 0)
+    return false;
+  uint32_t bytes_per_pixel = 0;
+  switch (capture.format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+      bytes_per_pixel = 4;
+      break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      bytes_per_pixel = 8;
+      break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+      bytes_per_pixel = 16;
+      break;
+    default:
+      return false;
+  }
+  D3D12_RANGE range{0, static_cast<SIZE_T>(capture.total_bytes)};
+  void* mapped = nullptr;
+  if (FAILED(readback->Map(0, &range, &mapped)) || mapped == nullptr) return false;
+  *unwritten = Unwritten(mapped, capture.total_bytes);
+  if (*unwritten) {
+    readback->Unmap(0, nullptr);
+    return false;
+  }
+
+  bool saw_nonzero = false;
+  image->width = capture.width;
+  image->height = capture.height;
+  image->rgb.assign(static_cast<size_t>(capture.width) * capture.height * 3u, 0);
+  // Rows advance by the full-resource row pitch; the crop base lands once.
+  const uint8_t* base = static_cast<const uint8_t*>(mapped)
+      + static_cast<size_t>(capture.crop_y) * capture.row_pitch
+      + static_cast<size_t>(capture.crop_x) * bytes_per_pixel;
+  for (uint32_t y = 0; y < capture.height; ++y) {
+    const uint8_t* row = base + static_cast<size_t>(y) * capture.row_pitch;
+    for (uint32_t x = 0; x < capture.width; ++x) {
+      float r = 0.f, g = 0.f, b = 0.f;
+      switch (capture.format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+          r = row[x * 4u] / 255.f; g = row[x * 4u + 1] / 255.f;
+          b = row[x * 4u + 2] / 255.f;
+          break;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+          b = row[x * 4u] / 255.f; g = row[x * 4u + 1] / 255.f;
+          r = row[x * 4u + 2] / 255.f;
+          break;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: {
+          const uint32_t v = *reinterpret_cast<const uint32_t*>(row + x * 4u);
+          r = (v & 0x3ffu) / 1023.f; g = ((v >> 10) & 0x3ffu) / 1023.f;
+          b = ((v >> 20) & 0x3ffu) / 1023.f;
+          break;
+        }
+        case DXGI_FORMAT_R11G11B10_FLOAT: {
+          const uint32_t v = *reinterpret_cast<const uint32_t*>(row + x * 4u);
+          r = DecodeUnsignedFloat(v & 0x7ffu, 6);
+          g = DecodeUnsignedFloat((v >> 11) & 0x7ffu, 6);
+          b = DecodeUnsignedFloat((v >> 22) & 0x3ffu, 5);
+          break;
+        }
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+          const auto* q = reinterpret_cast<const uint16_t*>(row + x * 8u);
+          r = HalfToFloat(q[0]); g = HalfToFloat(q[1]);
+          b = HalfToFloat(q[2]);
+          break;
+        }
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: {
+          const auto* q = reinterpret_cast<const float*>(row + x * 16u);
+          r = q[0]; g = q[1]; b = q[2];
+          break;
+        }
+        default:
+          readback->Unmap(0, nullptr);
+          image->rgb.clear();
+          return false;
+      }
+
+      if (!std::isfinite(r)) r = 0.f;
+      if (!std::isfinite(g)) g = 0.f;
+      if (!std::isfinite(b)) b = 0.f;
+      if (capture.hdr_mode == 1) {
+        // Preserve scRGB's negative wide-gamut channels until after the
+        // BT.709 -> BT.2020 matrix. Clamp only at the PQ output boundary.
+        const float r2020 = 0.627404f * r + 0.329283f * g + 0.043313f * b;
+        const float g2020 = 0.069097f * r + 0.919540f * g + 0.011362f * b;
+        const float b2020 = 0.016391f * r + 0.088013f * g + 0.895595f * b;
+        r = LinearNitsToPq(r2020 * capture.linear_unit_nits);
+        g = LinearNitsToPq(g2020 * capture.linear_unit_nits);
+        b = LinearNitsToPq(b2020 * capture.linear_unit_nits);
+      }
+      // Game alpha does not describe screenshot transparency: no alpha.
+      uint16_t* dst = image->rgb.data()
+          + (static_cast<size_t>(y) * capture.width + x) * 3u;
+      dst[0] = static_cast<uint16_t>(std::lround(std::clamp(r, 0.f, 1.f) * 65535.f));
+      dst[1] = static_cast<uint16_t>(std::lround(std::clamp(g, 0.f, 1.f) * 65535.f));
+      dst[2] = static_cast<uint16_t>(std::lround(std::clamp(b, 0.f, 1.f) * 65535.f));
+      // Nonzero at 8 bits, the precision an SDR file keeps.
+      if (dst[0] >= 129 || dst[1] >= 129 || dst[2] >= 129) saw_nonzero = true;
+    }
+  }
+  readback->Unmap(0, nullptr);
+  if (any_nonzero != nullptr) *any_nonzero = saw_nonzero;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// HDR signaling for sharing.  Discord shows an upload through an 8-bit WebP
+// preview that keeps an ICC profile but has no native CICP, and Chromium
+// (Discord's client and every browser that opens the original) reads an ICC
+// cicp tag as the HDR signal (Chromium issue 40239687).  So the HDR files
+// carry the same PQ BT.2020 codes the game presented, plus this profile.
+//
+// ICC v4.4 display profile.  cicp = 9/16/0/1: BT.2020 primaries, ST 2084,
+// RGB, full range - the same tuple as the PNG cICP chunk.  A viewer that
+// ignores cicp uses the matrix/TRC: BT.2020 primaries (Bradford-adapted to
+// the D50 PCS) and PQ read against a 203-nit reference white with a soft
+// roll-off above 75 %.  That fallback only describes the pixels for an SDR
+// viewer; the pixels themselves are never tone mapped.
+inline const std::vector<uint8_t>& Bt2100PqIcc() {
+  static const std::vector<uint8_t> kProfile = [] {
+    const auto s15 = [](std::vector<uint8_t>& out, double value) {
+      AppendPngBe32(out, static_cast<uint32_t>(static_cast<int32_t>(std::lround(value * 65536.0))));
+    };
+    const auto signature = [](const char* name) {
+      return ReadBe32(reinterpret_cast<const uint8_t*>(name));
+    };
+    const auto element = [&](const char* type) {
+      std::vector<uint8_t> out;
+      AppendPngBe32(out, signature(type));
+      AppendPngBe32(out, 0);
+      return out;
+    };
+    const auto text = [&](const char* ascii) {
+      std::vector<uint8_t> out = element("mluc");
+      const size_t length = std::strlen(ascii);
+      AppendPngBe32(out, 1);   // one record
+      AppendPngBe32(out, 12);  // record size
+      out.insert(out.end(), {'e', 'n', 'U', 'S'});
+      AppendPngBe32(out, static_cast<uint32_t>(length * 2));
+      AppendPngBe32(out, 28);  // string offset from the element start
+      for (size_t i = 0; i < length; ++i) {
+        out.push_back(0);
+        out.push_back(static_cast<uint8_t>(ascii[i]));
+      }
+      return out;
+    };
+    const auto xyz = [&](double x, double y, double z) {
+      std::vector<uint8_t> out = element("XYZ ");
+      s15(out, x);
+      s15(out, y);
+      s15(out, z);
+      return out;
+    };
+    // Bradford D65 -> D50, and BT.2020 RGB -> XYZ (D65).
+    constexpr double kBradford[3][3] = {{1.0478112, 0.0228866, -0.0501270},
+                                        {0.0295424, 0.9904844, -0.0170491},
+                                        {-0.0092345, 0.0150436, 0.7521316}};
+    constexpr double kBt2020ToXyz[3][3] = {{0.6369580, 0.1446169, 0.1688810},
+                                           {0.2627002, 0.6779981, 0.0593017},
+                                           {0.0000000, 0.0280727, 1.0609851}};
+    double adapted[3][3] = {};
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 3; ++k) adapted[i][j] += kBradford[i][k] * kBt2020ToXyz[k][j];
+      }
+    }
+    std::vector<uint8_t> chad = element("sf32");
+    for (const auto& row : kBradford) {
+      for (const double value : row) s15(chad, value);
+    }
+    std::vector<uint8_t> curve = element("curv");
+    constexpr uint32_t kCurvePoints = 1024;
+    AppendPngBe32(curve, kCurvePoints);
+    for (uint32_t i = 0; i < kCurvePoints; ++i) {
+      const double relative =
+          PqToNits(static_cast<float>(i) / (kCurvePoints - 1)) / 203.0;
+      const double shown = relative <= 0.75
+          ? relative : 0.75 + 0.25 * (1.0 - std::exp(-(relative - 0.75) / 0.25));
+      const auto code = static_cast<uint16_t>(std::lround(std::clamp(shown, 0.0, 1.0) * 65535.0));
+      curve.push_back(static_cast<uint8_t>(code >> 8));
+      curve.push_back(static_cast<uint8_t>(code & 0xff));
+    }
+    std::vector<uint8_t> cicp = element("cicp");
+    cicp.insert(cicp.end(), {9, 16, 0, 1});
+    const std::vector<uint8_t> desc = text("BT.2100 PQ (RenoDX DLSS5 screenshot)");
+    const std::vector<uint8_t> cprt = text("No copyright, use freely");
+    const std::vector<uint8_t> wtpt = xyz(0.9642, 1.0, 0.8249);
+    const std::vector<uint8_t> red = xyz(adapted[0][0], adapted[1][0], adapted[2][0]);
+    const std::vector<uint8_t> green = xyz(adapted[0][1], adapted[1][1], adapted[2][1]);
+    const std::vector<uint8_t> blue = xyz(adapted[0][2], adapted[1][2], adapted[2][2]);
+    const std::pair<const char*, const std::vector<uint8_t>*> tags[] = {
+        {"desc", &desc}, {"cprt", &cprt}, {"wtpt", &wtpt},   {"chad", &chad},
+        {"rXYZ", &red},  {"gXYZ", &green}, {"bXYZ", &blue},  {"rTRC", &curve},
+        {"gTRC", &curve}, {"bTRC", &curve}, {"cicp", &cicp}};
+
+    std::vector<uint8_t> profile(128, 0);
+    profile[8] = 0x04;  // version 4.4
+    profile[9] = 0x40;
+    std::memcpy(&profile[12], "mntr", 4);
+    std::memcpy(&profile[16], "RGB ", 4);
+    std::memcpy(&profile[20], "XYZ ", 4);
+    const uint8_t created[12] = {0x07, 0xEA, 0, 9, 0, 26, 0, 0, 0, 0, 0, 0};
+    std::memcpy(&profile[24], created, sizeof(created));
+    std::memcpy(&profile[36], "acsp", 4);
+    const uint8_t d50[12] = {0, 0, 0xF6, 0xD6, 0, 1, 0, 0, 0, 0, 0xD3, 0x2D};
+    std::memcpy(&profile[68], d50, sizeof(d50));
+    AppendPngBe32(profile, static_cast<uint32_t>(std::size(tags)));
+    const size_t data_start = profile.size() + 12 * std::size(tags);
+    std::vector<uint8_t> data;
+    const std::vector<uint8_t>* previous = nullptr;
+    uint32_t offset = 0;
+    for (const auto& [name, element_data] : tags) {
+      if (element_data != previous) {  // the three TRCs share one element
+        while (data.size() % 4 != 0) data.push_back(0);
+        offset = static_cast<uint32_t>(data_start + data.size());
+        data.insert(data.end(), element_data->begin(), element_data->end());
+        previous = element_data;
+      }
+      AppendPngBe32(profile, signature(name));
+      AppendPngBe32(profile, offset);
+      AppendPngBe32(profile, static_cast<uint32_t>(element_data->size()));
+    }
+    while (data.size() % 4 != 0) data.push_back(0);
+    profile.insert(profile.end(), data.begin(), data.end());
+    const auto size = static_cast<uint32_t>(profile.size());
+    for (int i = 0; i < 4; ++i) profile[i] = static_cast<uint8_t>(size >> (24 - 8 * i));
+    return profile;
+  }();
+  return kProfile;
+}
+
+// CTA-861.3 MaxCLL and MaxFALL of one PQ image, in nits: the brightest
+// pixel's largest channel, and the frame average of each pixel's largest.
+// Written as PNG cLLi, so a viewer maps the capture to its own display from
+// what the frame holds instead of assuming a 10,000-nit master.
+struct ContentLight {
+  float max_cll = 0.f;
+  float max_fall = 0.f;
+};
+
+inline ContentLight MeasureContentLight(const CodedImage& image) {
+  static const std::vector<float> kNits = [] {
+    std::vector<float> nits(65536);
+    for (uint32_t code = 0; code < nits.size(); ++code) nits[code] = PqToNits(code / 65535.f);
+    return nits;
+  }();
+  ContentLight light;
+  double sum = 0.0;
+  for (size_t i = 0; i + 2 < image.rgb.size(); i += 3) {
+    const float nits = kNits[std::max({image.rgb[i], image.rgb[i + 1], image.rgb[i + 2]})];
+    light.max_cll = std::max(light.max_cll, nits);
+    sum += nits;
+  }
+  if (!image.rgb.empty()) light.max_fall = static_cast<float>(sum / (image.rgb.size() / 3));
+  return light;
+}
+
+// Rebuilds a PNG with this capture's colour chunks right after IHDR, and
+// without any colour chunk the encoder wrote.  Empty when the stream is
+// malformed.  SDR: sRGB.  HDR: cICP (which conforming decoders prefer),
+// iCCP with the same signal (for Discord's preview), cLLi.
+inline std::vector<uint8_t> WithColorChunks(
+    const std::vector<uint8_t>& png, bool hdr, const ContentLight& light) {
+  static constexpr uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  if (png.size() < 8 || std::memcmp(png.data(), kSignature, 8) != 0) return {};
+  std::vector<uint8_t> out(png.begin(), png.begin() + 8);
+  out.reserve(png.size() + Bt2100PqIcc().size() + 256);
+  bool placed = false;
+  size_t at = 8;
+  while (at + 12 <= png.size()) {
+    const uint32_t length = ReadBe32(png.data() + at);
+    if (length > png.size() - at - 12) return {};
+    const char* type = reinterpret_cast<const char*>(png.data() + at + 4);
+    const size_t end = at + 12 + length;
+    bool colour = false;
+    for (const char* owned : {"sRGB", "gAMA", "cHRM", "iCCP", "cICP", "cLLi", "mDCv"}) {
+      colour = colour || std::memcmp(type, owned, 4) == 0;
+    }
+    if (!colour) out.insert(out.end(), png.begin() + at, png.begin() + end);
+    at = end;
+    if (std::memcmp(type, "IHDR", 4) == 0 && !placed) {
+      placed = true;
+      if (!hdr) {
+        AppendPngChunk(out, "sRGB", {0});
+        continue;
+      }
+      AppendPngChunk(out, "cICP", {9, 16, 0, 1});
+      static constexpr char kName[] = "BT.2100 PQ";
+      std::vector<uint8_t> iccp(kName, kName + sizeof(kName));  // name + NUL
+      iccp.push_back(0);  // deflate
+      const std::vector<uint8_t> zlib = ZlibStored(Bt2100PqIcc().data(), Bt2100PqIcc().size());
+      iccp.insert(iccp.end(), zlib.begin(), zlib.end());
+      AppendPngChunk(out, "iCCP", iccp);
+      std::vector<uint8_t> clli;  // units of 0.0001 cd/m2
+      AppendPngBe32(clli, static_cast<uint32_t>(std::lround(light.max_cll * 10000.0)));
+      AppendPngBe32(clli, static_cast<uint32_t>(std::lround(light.max_fall * 10000.0)));
+      AppendPngChunk(out, "cLLi", clli);
+    }
+    if (std::memcmp(type, "IEND", 4) == 0) return placed ? out : std::vector<uint8_t>{};
+  }
+  return {};
+}
+
+// Adds the profile as an APP2 ICC_PROFILE segment after SOI and APP0 (JFIF).
+// Empty when the stream is not a JPEG.
+inline std::vector<uint8_t> WithIccSegment(const std::vector<uint8_t>& jpeg) {
+  const std::vector<uint8_t>& icc = Bt2100PqIcc();
+  if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return {};
+  size_t at = 2;
+  while (at + 4 <= jpeg.size() && jpeg[at] == 0xFF && jpeg[at + 1] == 0xE0) {
+    at += 2 + ((static_cast<size_t>(jpeg[at + 2]) << 8) | jpeg[at + 3]);
+  }
+  static constexpr char kMarker[] = "ICC_PROFILE";  // with its NUL
+  const size_t length = 2 + sizeof(kMarker) + 2 + icc.size();
+  if (at > jpeg.size() || length > 0xFFFF) return {};
+  std::vector<uint8_t> out(jpeg.begin(), jpeg.begin() + at);
+  out.reserve(jpeg.size() + length + 2);
+  out.insert(out.end(), {0xFF, 0xE2, static_cast<uint8_t>(length >> 8),
+                         static_cast<uint8_t>(length & 0xff)});
+  out.insert(out.end(), kMarker, kMarker + sizeof(kMarker));
+  out.insert(out.end(), {1, 1});  // chunk 1 of 1
+  out.insert(out.end(), icc.begin(), icc.end());
+  out.insert(out.end(), jpeg.begin() + at, jpeg.end());
+  return out;
+}
+
+// Triangular dither in (-1, 1) LSB from a hash of the position.
+inline float DitherOffset(uint32_t x, uint32_t y, uint32_t channel) {
+  uint32_t h = x * 0x8da6b343u ^ y * 0xd8163841u ^ (channel + 1u) * 0xcb1ab31fu;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return static_cast<float>((h & 0xffffu) + (h >> 16)) / 65535.f - 1.f;
+}
+
+// 8-bit BGR for WIC (every JPEG, the SDR PNG).  `dither` is for sources
+// finer than 8 bits: an 8-bit PQ step is visible in dark gradients and sky,
+// and the dither trades it for noise at the level JPEG's quantizer already
+// adds.  The position hash repeats every `period` columns, so both halves of
+// a side-by-side file carry identical noise.  8-bit sources are exact.
+inline std::vector<uint8_t> ToBgr8(const CodedImage& image, bool dither, uint32_t period) {
+  std::vector<uint8_t> bgr(image.rgb.size());
+  for (uint32_t y = 0; y < image.height; ++y) {
+    for (uint32_t x = 0; x < image.width; ++x) {
+      const size_t at = (static_cast<size_t>(y) * image.width + x) * 3u;
+      for (uint32_t channel = 0; channel < 3; ++channel) {
+        float value = image.rgb[at + channel] / 257.f;
+        if (dither) value += DitherOffset(x % period, y, channel);
+        bgr[at + 2u - channel] = static_cast<uint8_t>(std::clamp(std::lround(value), 0l, 255l));
+      }
+    }
+  }
+  return bgr;
+}
+
+inline CodedImage SideBySide(const CodedImage& left, const CodedImage& right) {
+  CodedImage both;
+  both.width = left.width + right.width;
+  both.height = std::min(left.height, right.height);
+  both.rgb.reserve(static_cast<size_t>(both.width) * both.height * 3u);
+  for (uint32_t y = 0; y < both.height; ++y) {
+    for (const CodedImage* half : {&left, &right}) {
+      const auto row = half->rgb.begin() + static_cast<ptrdiff_t>(y) * half->width * 3;
+      both.rgb.insert(both.rgb.end(), row, row + static_cast<ptrdiff_t>(half->width) * 3);
+    }
+  }
+  return both;
+}
+
+// One WIC encode into memory: JPEG from 24bpp BGR at `quality` (0-1, 4:4:4
+// chroma where the OS offers it - *chroma_444 says whether it did), or PNG
+// from 24bpp BGR or 48bpp RGB with adaptive filtering.  False on any
+// failure; the caller falls back.  4:2:0 would smear UI text and red/blue
+// edges, exactly what a comparison is looked at for.
 inline bool WicEncode(
     IWICImagingFactory* factory, bool jpeg, uint32_t width, uint32_t height,
     const void* pixels, bool sixteen, float quality, std::vector<uint8_t>* out,
@@ -382,6 +977,54 @@ inline bool WicEncode(
          && read == out->size();
 }
 
+// The PNG without WIC: stored deflate blocks, larger but never lost.
+inline std::vector<uint8_t> StoredPng(const CodedImage& image, const std::vector<uint8_t>* bgr8) {
+  const bool sixteen = bgr8 == nullptr;
+  std::vector<uint8_t> raw;
+  raw.reserve(static_cast<size_t>(image.height) * (1u + image.width * (sixteen ? 6u : 3u)));
+  for (uint32_t y = 0; y < image.height; ++y) {
+    raw.push_back(0);  // PNG filter: none
+    for (uint32_t x = 0; x < image.width; ++x) {
+      const size_t at = (static_cast<size_t>(y) * image.width + x) * 3u;
+      for (uint32_t channel = 0; channel < 3; ++channel) {
+        if (sixteen) {
+          raw.push_back(static_cast<uint8_t>(image.rgb[at + channel] >> 8));
+          raw.push_back(static_cast<uint8_t>(image.rgb[at + channel] & 0xff));
+        } else {
+          raw.push_back((*bgr8)[at + 2u - channel]);
+        }
+      }
+    }
+  }
+  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  std::vector<uint8_t> ihdr;
+  AppendPngBe32(ihdr, image.width);
+  AppendPngBe32(ihdr, image.height);
+  ihdr.insert(ihdr.end(), {static_cast<uint8_t>(sixteen ? 16 : 8), 2, 0, 0, 0});
+  AppendPngChunk(png, "IHDR", ihdr);
+  AppendPngChunk(png, "IDAT", ZlibStored(raw.data(), raw.size()));
+  AppendPngChunk(png, "IEND", {});
+  return png;
+}
+
+// A finished PNG: RGB16 PQ for HDR, RGB8 for SDR (from `bgr8`), WIC deflate
+// when WIC is available (*compressed), stored blocks otherwise, and this
+// capture's colour chunks either way.
+inline std::vector<uint8_t> EncodePng(
+    IWICImagingFactory* factory, const CodedImage& image, bool hdr,
+    const std::vector<uint8_t>& bgr8, const ContentLight& light, bool* compressed) {
+  std::vector<uint8_t> png;
+  *compressed = WicEncode(factory, false, image.width, image.height,
+                          hdr ? static_cast<const void*>(image.rgb.data()) : bgr8.data(),
+                          hdr, 0.f, &png);
+  if (*compressed) {
+    std::vector<uint8_t> tagged = WithColorChunks(png, hdr, light);
+    if (!tagged.empty()) return tagged;
+    *compressed = false;
+  }
+  return WithColorChunks(StoredPng(image, hdr ? nullptr : &bgr8), hdr, light);
+}
+
 inline bool WriteBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
   std::ofstream file(path, std::ios::binary | std::ios::trunc);
   if (!file) return false;
@@ -390,352 +1033,75 @@ inline bool WriteBytes(const std::filesystem::path& path, const std::vector<uint
   return file.good();
 }
 
-inline std::vector<uint8_t> EncodePngRgba8Stored(
-    uint32_t width,
-    uint32_t height,
-    const std::vector<uint8_t>& rgba) {
-  if (width == 0 || height == 0
-      || rgba.size() != static_cast<size_t>(width) * height * 4)
-    return {};
-
-  std::vector<uint8_t> raw;
-  raw.reserve(static_cast<size_t>(height) * (1u + width * 4u));
-  for (uint32_t y = 0; y < height; ++y) {
-    raw.push_back(0);  // PNG filter: none
-    const auto* row = rgba.data() + static_cast<size_t>(y) * width * 4u;
-    raw.insert(raw.end(), row, row + static_cast<size_t>(width) * 4u);
+// The panel's own UI captures (dlssnr.hpp): RGBA8 in, an sRGB RGB8 PNG out.
+inline bool WritePngRgba8(const std::filesystem::path& path,
+                          uint32_t width, uint32_t height,
+                          const std::vector<uint8_t>& rgba) {
+  if (width == 0 || height == 0 || rgba.size() != static_cast<size_t>(width) * height * 4u) {
+    return false;
   }
-
-  std::vector<uint8_t> zlib = {0x78, 0x01};
-  size_t offset = 0;
-  while (offset < raw.size()) {
-    const size_t block_size = std::min<size_t>(65535, raw.size() - offset);
-    const bool final_block = offset + block_size == raw.size();
-    zlib.push_back(final_block ? 1u : 0u);
-    const uint16_t length = static_cast<uint16_t>(block_size);
-    const uint16_t inverse = static_cast<uint16_t>(~length);
-    zlib.push_back(static_cast<uint8_t>(length & 0xff));
-    zlib.push_back(static_cast<uint8_t>(length >> 8));
-    zlib.push_back(static_cast<uint8_t>(inverse & 0xff));
-    zlib.push_back(static_cast<uint8_t>(inverse >> 8));
-    zlib.insert(zlib.end(), raw.begin() + offset, raw.begin() + offset + block_size);
-    offset += block_size;
-  }
-  AppendPngBe32(zlib, PngAdler32(raw.data(), raw.size()));
-
-  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-  std::vector<uint8_t> ihdr;
-  AppendPngBe32(ihdr, width);
-  AppendPngBe32(ihdr, height);
-  ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});  // RGBA8, no interlace
-  AppendPngChunk(png, "IHDR", ihdr);
-  AppendPngChunk(png, "IDAT", zlib);
-  AppendPngChunk(png, "IEND", {});
-
-  return png;
-}
-
-inline bool WritePngRgba8(const std::filesystem::path& path, uint32_t width,
-                          uint32_t height, const std::vector<uint8_t>& rgba) {
-  if (width == 0 || height == 0 || rgba.size() != static_cast<size_t>(width) * height * 4u) return false;
-  std::vector<uint8_t> bgr(rgba.size() / 4u * 3u);
-  for (size_t pixel = 0; pixel < rgba.size() / 4u; ++pixel) {
+  CodedImage image;
+  image.width = width;
+  image.height = height;
+  std::vector<uint8_t> bgr(static_cast<size_t>(width) * height * 3u);
+  for (size_t pixel = 0; pixel < bgr.size() / 3u; ++pixel) {
     bgr[pixel * 3u] = rgba[pixel * 4u + 2u];
     bgr[pixel * 3u + 1u] = rgba[pixel * 4u + 1u];
     bgr[pixel * 3u + 2u] = rgba[pixel * 4u];
   }
   renodx::utils::png::internal::ScopedComInitialization com;
-  const auto factory = com.IsUsable() ? renodx::utils::png::internal::CreateWicFactory() : nullptr;
-  std::vector<uint8_t> png;
-  if (!WicEncode(factory.Get(), false, width, height, bgr.data(), false, 1.f, &png)) {
-    png = EncodePngRgba8Stored(width, height, rgba);
-  }
-  return WriteBytes(path, png);
+  bool compressed = false;
+  return WriteBytes(path, EncodePng(com.IsUsable()
+                                        ? renodx::utils::png::internal::CreateWicFactory().Get()
+                                        : nullptr,
+                                    image, false, bgr, {}, &compressed));
 }
 
-// ---------------------------------------------------------------------------
-// Readback decoding.
 
-inline float HalfToFloat(uint16_t bits) {
-  const uint32_t sign = (bits & 0x8000u) << 16;
-  const uint32_t exponent = (bits >> 10) & 0x1fu;
-  const uint32_t mantissa = bits & 0x3ffu;
-  uint32_t value = 0;
-  if (exponent == 0) {
-    if (mantissa != 0) {
-      float result = std::ldexp(static_cast<float>(mantissa), -24);
-      return (sign != 0 ? -result : result);
-    }
-    value = sign;
-  } else if (exponent == 31) {
-    value = sign | 0x7f800000u | (mantissa << 13);
-  } else {
-    value = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
-  }
-  float result = 0.f;
-  std::memcpy(&result, &value, sizeof(result));
-  return result;
-}
-
-inline float DecodeUnsignedFloat(uint32_t bits, uint32_t mantissa_bits) {
-  const uint32_t mantissa_mask = (1u << mantissa_bits) - 1u;
-  const uint32_t mantissa = bits & mantissa_mask;
-  const uint32_t exponent = (bits >> mantissa_bits) & 0x1fu;
-  if (exponent == 0) {
-    return std::ldexp(static_cast<float>(mantissa), -14 - static_cast<int>(mantissa_bits));
-  }
-  if (exponent == 31) return std::numeric_limits<float>::infinity();
-  return std::ldexp(
-      1.f + static_cast<float>(mantissa) / static_cast<float>(1u << mantissa_bits),
-      static_cast<int>(exponent) - 15);
-}
-
-// ---------------------------------------------------------------------------
-// Color-space conversion. The capture records the game's DLSS color texture in
-// its native encoding; hdr_mode (0 = SDR, 1 = linear HDR, 2 = PQ HDR) selects
-// the correct decode -> tonemap -> sRGB path so the PNG matches what the
-// display shows instead of being washed out (the old code wrote PQ/linear
-// values raw, which is the classic F5 wash-out).
-
-// Shoulder knee (in 100-nit units, i.e. relative to SDR reference white):
-// pixels below 0.95 pass through untouched; above it a saturating exponential
-// rolls highlights towards 1.0.  The old hard threshold at 1.0 kept 100-nit
-// pixels at 1.0 but mapped 101-nit pixels to ~0.53 - a ~2x brightness cliff
-// that hit essentially every HDR highlight and read as wrong, washed-out
-// captures.  This curve is continuous (value AND slope) at the knee, monotone,
-// and bounded by 1.0.
-constexpr float kHdrShoulderStart = 0.95f;
-constexpr float kHdrShoulderTau = 1.5f;
-
-// sRGB OETF: linear scene value in [0,1] -> display-referred [0,1].
-inline float EncodeSrgb(float v) {
-  v = std::clamp(v, 0.f, 1.f);
-  return v <= 0.0031308f ? v * 12.92f
-                         : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
-}
-
-// ST 2084 (PQ) EOTF: code in [0,1] -> linear light normalized to 100 nits
-// (output of 1.0 == 100 cd/m^2). Used as the tonemap reference white.
-inline float PqToLinear100(float code) {
-  code = std::clamp(code, 0.f, 1.f);
-  if (code <= 0.f) return 0.f;
-  const float m1 = 0.1593017578125f;  // 2610 / 16384
-  const float m2 = 78.84375f;         // (2523 / 4096) * 128
-  const float c1 = 0.8359375f;        // 3424 / 4096
-  const float c2 = 18.8515625f;       // 2413 / 128
-  const float c3 = 18.6875f;          // 2392 / 128
-  const float cp = std::pow(code, 1.f / m2);
-  const float num = std::max(cp - c1, 0.f);
-  const float den = c2 - c3 * cp;
-  const float nits = std::pow(num / den, 1.f / m1);  // 0 .. 10000 nits
-  return nits / 100.f;
-}
-
-// Smooth HDR shoulder: identity below the knee, saturating exponential above
-// (see kHdrShoulderStart).  Linear in, linear out, in 100-nit units.
-inline float TonemapHdr(float x) {
-  if (x <= kHdrShoulderStart) return x;
-  return kHdrShoulderStart
-      + (1.f - kHdrShoulderStart)
-          * (1.f - std::exp(-(x - kHdrShoulderStart) / kHdrShoulderTau));
-}
-
-// Luma-preserving HDR->SDR for an RGB triple (linear, 100-nit normalized).
-// SDR-range content is left untouched so midtones stay correct; only HDR
-// highlights roll off smoothly towards display white.
-inline void TonemapHdrRgb(float& r, float& g, float& b) {
-  const float luma_in = std::max(
-      0.2126f * r + 0.7152f * g + 0.0722f * b, 0.f);
-  if (luma_in <= kHdrShoulderStart) return;
-  const float scale = TonemapHdr(luma_in) / luma_in;
-  r *= scale;
-  g *= scale;
-  b *= scale;
-}
-
-inline bool ReadbackToRgba8(
-    const PendingCapture& capture,
-    ID3D12Resource* readback,
-    std::vector<uint8_t>& rgba,
-    bool* any_nonzero = nullptr) {
-  if (readback == nullptr || capture.width == 0 || capture.height == 0
-      || capture.row_pitch == 0)
-    return false;
-  uint32_t bytes_per_pixel = 0;
-  switch (capture.format) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-      bytes_per_pixel = 4;
-      break;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-      bytes_per_pixel = 8;
-      break;
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-      bytes_per_pixel = 16;
-      break;
-    default:
-      return false;
-  }
-  D3D12_RANGE range{0, static_cast<SIZE_T>(capture.total_bytes)};
-  void* mapped = nullptr;
-  if (FAILED(readback->Map(0, &range, &mapped)) || mapped == nullptr) return false;
-
-  // HDR transfer modes only apply to formats that can actually hold HDR
-  // signal (float/R11G11B10/R10G10B10A2).  A game that sets the NGX IsHDR
-  // flag while writing an ordinary 8-bit UNORM buffer must not be tonemapped
-  // and re-sRGB-encoded a second time (its bytes are already display-coded).
-  const bool typed_linear =
-      capture.format == DXGI_FORMAT_R16G16B16A16_FLOAT
-      || capture.format == DXGI_FORMAT_R32G32B32A32_FLOAT
-      || capture.format == DXGI_FORMAT_R11G11B10_FLOAT;
-  const uint8_t mode =
-      (typed_linear || capture.format == DXGI_FORMAT_R10G10B10A2_UNORM)
-          ? capture.hdr_mode
-          : 0;
-
-  bool saw_nonzero = false;
-  rgba.assign(static_cast<size_t>(capture.width) * capture.height * 4u, 0);
-  // Rows advance by the full-resource row pitch; the crop base lands once.
-  const uint8_t* base = static_cast<const uint8_t*>(mapped)
-      + static_cast<size_t>(capture.crop_y) * capture.row_pitch
-      + static_cast<size_t>(capture.crop_x) * bytes_per_pixel;
-  for (uint32_t y = 0; y < capture.height; ++y) {
-    const uint8_t* row = base + static_cast<size_t>(y) * capture.row_pitch;
-    for (uint32_t x = 0; x < capture.width; ++x) {
-      float r = 0.f, g = 0.f, b = 0.f;
-      switch (capture.format) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-          r = row[x * 4u] / 255.f; g = row[x * 4u + 1] / 255.f;
-          b = row[x * 4u + 2] / 255.f;
-          break;
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-          b = row[x * 4u] / 255.f; g = row[x * 4u + 1] / 255.f;
-          r = row[x * 4u + 2] / 255.f;
-          break;
-        case DXGI_FORMAT_R10G10B10A2_UNORM: {
-          const uint32_t v = *reinterpret_cast<const uint32_t*>(row + x * 4u);
-          r = (v & 0x3ffu) / 1023.f; g = ((v >> 10) & 0x3ffu) / 1023.f;
-          b = ((v >> 20) & 0x3ffu) / 1023.f;
-          break;
-        }
-        case DXGI_FORMAT_R11G11B10_FLOAT: {
-          const uint32_t v = *reinterpret_cast<const uint32_t*>(row + x * 4u);
-          r = DecodeUnsignedFloat(v & 0x7ffu, 6);
-          g = DecodeUnsignedFloat((v >> 11) & 0x7ffu, 6);
-          b = DecodeUnsignedFloat((v >> 22) & 0x3ffu, 5);
-          break;
-        }
-        case DXGI_FORMAT_R16G16B16A16_FLOAT: {
-          const auto* q = reinterpret_cast<const uint16_t*>(row + x * 8u);
-          r = HalfToFloat(q[0]); g = HalfToFloat(q[1]);
-          b = HalfToFloat(q[2]);
-          break;
-        }
-        case DXGI_FORMAT_R32G32B32A32_FLOAT: {
-          const auto* q = reinterpret_cast<const float*>(row + x * 16u);
-          r = q[0]; g = q[1]; b = q[2];
-          break;
-        }
-        default:
-          readback->Unmap(0, nullptr);
-          rgba.clear();
-          return false;
-      }
-
-      if (!std::isfinite(r)) r = 0.f;
-      if (!std::isfinite(g)) g = 0.f;
-      if (!std::isfinite(b)) b = 0.f;
-      r = std::max(0.f, r);
-      g = std::max(0.f, g);
-      b = std::max(0.f, b);
-
-      // Decode -> tonemap -> sRGB per captured color space.
-      if (mode == 2) {
-        // PQ-encoded HDR: invert ST 2084, roll off, then sRGB-encode.
-        r = PqToLinear100(r);
-        g = PqToLinear100(g);
-        b = PqToLinear100(b);
-        TonemapHdrRgb(r, g, b);
-        r = EncodeSrgb(r);
-        g = EncodeSrgb(g);
-        b = EncodeSrgb(b);
-      } else if (mode == 1) {
-        // Linear-light HDR float: roll off highlights, then sRGB-encode.
-        TonemapHdrRgb(r, g, b);
-        r = EncodeSrgb(r);
-        g = EncodeSrgb(g);
-        b = EncodeSrgb(b);
-      } else {
-        // SDR: UNORM paths are already display-encoded (passthrough);
-        // typed-linear (float) paths need the sRGB OETF.
-        if (typed_linear) {
-          r = EncodeSrgb(r);
-          g = EncodeSrgb(g);
-          b = EncodeSrgb(b);
-        }
-      }
-
-      uint8_t* dst = rgba.data() + (static_cast<size_t>(y) * capture.width + x) * 4u;
-      dst[0] = static_cast<uint8_t>(std::lround(std::clamp(r, 0.f, 1.f) * 255.f));
-      dst[1] = static_cast<uint8_t>(std::lround(std::clamp(g, 0.f, 1.f) * 255.f));
-      dst[2] = static_cast<uint8_t>(std::lround(std::clamp(b, 0.f, 1.f) * 255.f));
-      // The PNG alpha is always opaque: HDR intermediates routinely carry an
-      // alpha of 0 or NaN, and alpha-respecting viewers composite that to a
-      // fully black image - the classic "black screenshot" report.
-      dst[3] = 255;
-      if (dst[0] != 0 || dst[1] != 0 || dst[2] != 0) saw_nonzero = true;
-    }
-  }
-  readback->Unmap(0, nullptr);
-  if (any_nonzero != nullptr) *any_nonzero = saw_nonzero;
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// Worker thread. Owns everything after the hand-off; must never throw across
-// its boundary.
-
-// File work only: rc10's capture, GPU lifetime and ReadbackToRgba8 stay intact.
+// Every file of one capture, encoded and written; true when the pair was.
+// The pair is all or nothing: a lone half is removed.  The side-by-side
+// file is extra, and its failure is logged, never a lost pair.  JPEGs share
+// one quality - the requested one, lowered in steps of 3 (to 85, or the
+// request when lower) until each file fits the size cap; the image is never
+// downscaled.  A pair at two qualities would bias the comparison.  Appends
+// what it did to *meta.
 inline bool WriteCaptureFiles(
-    const PendingCapture& work, const std::vector<uint8_t>& pre,
-    const std::vector<uint8_t>& post, const std::filesystem::path& base,
-    FinishedCapture* record, std::string* meta) {
+    const PendingCapture& work, const CodedImage& pre, const CodedImage& post,
+    const std::filesystem::path& base, FinishedCapture* record, std::string* meta) {
+  const bool hdr = work.hdr_mode != 0;
+  const bool dither = hdr || !EightBitFormat(work.format);
   renodx::utils::png::internal::ScopedComInitialization com;
   const Microsoft::WRL::ComPtr<IWICImagingFactory> factory =
       com.IsUsable() ? renodx::utils::png::internal::CreateWicFactory() : nullptr;
+  // JPEG needs WIC; without it the capture is still kept, as PNG.
   const bool want_jpeg = work.output.format != FileFormat::kPng && factory != nullptr;
   const bool want_png = work.output.format != FileFormat::kJpeg || !want_jpeg;
   if (work.output.format != FileFormat::kPng && !want_jpeg) {
     SafeLog(reshade::log::level::warning,
-            "NR screenshot: JPEG encoder unavailable; writing PNG instead");
+            "NR screenshot: JPEG needs the Windows Imaging Component, which did not load;"
+            " writing PNG instead");
   }
+
   struct Picture {
     const wchar_t* suffix;
-    const std::vector<uint8_t>* rgba;
-    uint32_t width;
+    const CodedImage* image;
     bool pair;
-    std::vector<uint8_t> bgr;
+    std::vector<uint8_t> bgr8;
+    ContentLight light;
   };
-  std::vector<uint8_t> both;
-  std::vector<Picture> pictures{
-      {L"_NR_OFF", &pre, work.width, true, {}},
-      {L"", &post, work.width, true, {}}};
+  CodedImage both;
+  std::vector<Picture> pictures;
+  pictures.push_back({work.model_diagnostic ? L"_MODEL_INPUT" : L"_NR_OFF", &pre, true, {}, {}});
+  pictures.push_back({work.model_diagnostic ? L"_MODEL_OUTPUT" : L"", &post, true, {}, {}});
   if (work.output.side_by_side) {
-    both.reserve(pre.size() + post.size());
-    for (uint32_t y = 0; y < work.height; ++y) {
-      for (const auto* half : {&pre, &post}) {
-        const auto row = half->begin() + static_cast<ptrdiff_t>(y) * work.width * 4;
-        both.insert(both.end(), row, row + static_cast<ptrdiff_t>(work.width) * 4);
-      }
-    }
-    pictures.push_back({L"_COMPARE", &both, work.width * 2u, false, {}});
+    both = SideBySide(pre, post);
+    pictures.push_back({work.model_diagnostic ? L"_MODEL_COMPARE" : L"_COMPARE", &both, false, {}, {}});
   }
+  for (Picture& picture : pictures) {
+    if (want_jpeg || !hdr) picture.bgr8 = ToBgr8(*picture.image, dither, pre.width);
+    if (hdr) picture.light = MeasureContentLight(*picture.image);
+  }
+
   struct File {
     std::filesystem::path path;
     std::vector<uint8_t> bytes;
@@ -743,21 +1109,13 @@ inline bool WriteCaptureFiles(
   };
   std::vector<File> files;
   bool compressed = true;
-  for (Picture& picture : pictures) {
-    picture.bgr.resize(picture.rgba->size() / 4u * 3u);
-    for (size_t pixel = 0; pixel < picture.rgba->size() / 4u; ++pixel) {
-      picture.bgr[pixel * 3u] = (*picture.rgba)[pixel * 4u + 2u];
-      picture.bgr[pixel * 3u + 1u] = (*picture.rgba)[pixel * 4u + 1u];
-      picture.bgr[pixel * 3u + 2u] = (*picture.rgba)[pixel * 4u];
-    }
-    if (want_png) {
-      std::vector<uint8_t> png;
-      if (!WicEncode(factory.Get(), false, picture.width, work.height,
-                     picture.bgr.data(), false, 1.f, &png)) {
-        png = EncodePngRgba8Stored(picture.width, work.height, *picture.rgba);
-        compressed = false;
-      }
-      files.push_back({base.wstring() + picture.suffix + L".png", std::move(png), picture.pair});
+  if (want_png) {
+    for (const Picture& picture : pictures) {
+      bool wic = false;
+      files.push_back({base.wstring() + picture.suffix + L".png",
+                       EncodePng(factory.Get(), *picture.image, hdr, picture.bgr8, picture.light, &wic),
+                       picture.pair});
+      compressed = compressed && wic;
     }
   }
   const uint32_t requested = std::clamp(work.output.jpeg_quality, 80u, 100u);
@@ -776,25 +1134,31 @@ inline bool WriteCaptureFiles(
         for (const Picture& picture : pictures) {
           if (picture.pair != pair) continue;
           std::vector<uint8_t> jpeg;
-          if (!WicEncode(factory.Get(), true, picture.width, work.height,
-                          picture.bgr.data(), false, quality / 100.f, &jpeg, &chroma_444)) {
-            encoded.clear();
+          if (WicEncode(factory.Get(), true, picture.image->width, picture.image->height,
+                        picture.bgr8.data(), false, quality / 100.f, &jpeg, &chroma_444)
+              && hdr) {
+            jpeg = WithIccSegment(jpeg);
+          }
+          if (jpeg.empty()) {
             SafeLog(reshade::log::level::error, "NR screenshot JPEG encode failed");
+            encoded.clear();
             break;
           }
           fits = fits && (budget == 0 || jpeg.size() <= budget);
           encoded.push_back({base.wstring() + picture.suffix + L".jpg", std::move(jpeg), pair});
         }
         if (encoded.empty() || fits || quality == lowest) {
-          (pair ? pair_quality : compare_quality) = encoded.empty() ? 0 : quality;
+          uint32_t& used = pair ? pair_quality : compare_quality;
+          used = encoded.empty() ? 0 : quality;
           over_budget = over_budget || (!encoded.empty() && !fits);
           break;
         }
       }
-      if (pair && encoded.empty() && !want_png) return false;
+      if (pair && encoded.empty() && !want_png) return false;  // nothing to write
       for (File& file : encoded) files.push_back(std::move(file));
     }
   }
+
   bool pair_ok = true;
   bool extra_ok = true;
   std::string names;
@@ -807,43 +1171,70 @@ inline bool WriteCaptureFiles(
     sizes += (sizes.empty() ? "" : ",") + name + ":" + std::to_string(file.bytes.size());
   }
   if (!pair_ok) {
+    // Never leave a lone A image without its B counterpart.
     for (const File& file : files) {
       std::error_code ignored;
       if (file.pair) std::filesystem::remove(file.path, ignored);
     }
     return false;
   }
-  if (!extra_ok) SafeLog(reshade::log::level::warning, "NR screenshot side-by-side write failed");
+  if (!extra_ok) {
+    SafeLog(reshade::log::level::warning, "NR screenshot side-by-side file could not be written");
+  }
+  // The report bundles the lossless pair when there is one.
   const std::wstring primary = want_png ? L".png" : L".jpg";
-  record->pre_image = base.wstring() + L"_NR_OFF" + primary;
-  record->post_image = base.wstring() + primary;
+  record->pre_image = base.wstring() + pictures[0].suffix + primary;
+  record->post_image = base.wstring() + pictures[1].suffix + primary;
   if (over_budget) {
     SafeLog(reshade::log::level::warning,
-            "NR screenshot JPEG exceeds the size limit at minimum quality; kept at full resolution");
+            "NR screenshot JPEG is larger than NRScreenshotMaxMB="
+                + std::to_string(work.output.max_megabytes) + " even at quality "
+                + std::to_string(lowest) + "; written anyway (the image is never downscaled)");
   }
-  SafeLog(reshade::log::level::info, "NR screenshot files: " + sizes + ", SDR sRGB");
-  *meta += std::string("file_format=")
+  SafeLog(reshade::log::level::info,
+          "NR screenshot files: " + sizes
+              + (want_jpeg ? ", JPEG quality " + std::to_string(pair_quality)
+                                 + (chroma_444 ? " 4:4:4" : " (encoder-default chroma)")
+                           : std::string())
+              + (hdr ? ", HDR PQ BT.2020 signalled by cICP and ICC cicp 9/16/0/1" : ", SDR sRGB"));
+
+  std::string lines = std::string("file_format=")
       + (want_png && want_jpeg ? "png+jpeg" : want_png ? "png" : "jpeg")
       + "\nlayout=" + (work.output.side_by_side ? "pair+side-by-side" : "pair")
       + "\nfiles=" + names + "\nbytes=" + sizes
-      + "\npng_bits=8\npng_encoder=" + (!want_png ? "none" : compressed ? "wic-deflate" : "stored")
-      + "\nsource=dlss-output\ncolour=srgb-preview\n";
+      + "\npng_bits=" + (hdr ? "16" : "8")
+      + "\npng_encoder=" + (!want_png ? "none" : compressed ? "wic-deflate" : "stored")
+      + "\ndither_8bit=" + (dither ? "1" : "0");
   if (want_jpeg) {
-    *meta += "jpeg_quality=" + std::to_string(pair_quality)
-        + "\njpeg_compare_quality=" + std::to_string(compare_quality)
-        + "\njpeg_requested_quality=" + std::to_string(requested)
-        + "\njpeg_budget_bytes=" + std::to_string(budget)
-        + "\njpeg_over_budget=" + (over_budget ? "1" : "0")
-        + "\njpeg_chroma=" + (chroma_444 ? "444" : "encoder-default") + "\n";
+    lines += "\njpeg_quality=" + std::to_string(pair_quality)
+             + "\njpeg_requested_quality=" + std::to_string(requested)
+             + "\njpeg_budget_bytes=" + std::to_string(budget)
+             + "\njpeg_over_budget=" + (over_budget ? "1" : "0")
+             + "\njpeg_chroma=" + (chroma_444 ? "444" : "encoder-default")
+             + "\njpeg_icc=" + (hdr ? "bt2100-pq-cicp-9-16-0-1" : "none-srgb");
+    if (work.output.side_by_side) lines += "\njpeg_compare_quality=" + std::to_string(compare_quality);
   }
+  if (hdr) {
+    char light[160];
+    std::snprintf(light, sizeof(light),
+                  "\nmax_cll_nits=%.1f,%.1f\nmax_fall_nits=%.1f,%.1f",
+                  pictures[0].light.max_cll, pictures[1].light.max_cll,
+                  pictures[0].light.max_fall, pictures[1].light.max_fall);
+    lines += light;
+  }
+  *meta += lines + "\n";
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Worker thread. Owns everything after the hand-off; must never throw across
+// its boundary.
 
 inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
   if (!work.has_value()) return;
   FinishedCapture record;
   record.serial = work->serial;
-  record.outcome = "exception";
+  record.model_diagnostic = work->model_diagnostic;
   try {
     if (work->aborted || !work->ready) {
       if (work->aborted) {
@@ -851,9 +1242,11 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
       } else {
         SafeLog(reshade::log::level::error, "NR screenshot not ready; no files written");
       }
+      // Settled on the same proof as a delivered capture (this path used to
+      // return without releasing them).
+      ReleaseReadbacks(*work);
       record.outcome = work->aborted ? "aborted" : "not_ready";
       PublishFinished(std::move(record));
-      ReleaseReadbacks(*work);
       return;
     }
 
@@ -871,34 +1264,75 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
 
     std::filesystem::path base = directory.empty()
         ? std::filesystem::path(
-              L"NR_CAPTURE_" + std::to_wstring(work->timestamp_ms) + L"_"
+              std::wstring(work->model_diagnostic ? L"NR_DIAGNOSTIC_" : L"NR_CAPTURE_")
+              + std::to_wstring(work->timestamp_ms) + L"_"
               + std::to_wstring(work->serial))
         : directory / std::filesystem::path(
-              L"NR_CAPTURE_" + std::to_wstring(work->timestamp_ms) + L"_"
+              std::wstring(work->model_diagnostic ? L"NR_DIAGNOSTIC_" : L"NR_CAPTURE_")
+              + std::to_wstring(work->timestamp_ms) + L"_"
               + std::to_wstring(work->serial));
-    std::vector<uint8_t> pre_pixels;
-    std::vector<uint8_t> post_pixels;
+    CodedImage pre_image;
+    CodedImage post_image;
     bool pre_nonzero = false;
     bool post_nonzero = false;
+    bool pre_unwritten = false;
+    bool post_unwritten = false;
     const bool read_ok =
-        ReadbackToRgba8(*work, work->pre_nr_readback, pre_pixels, &pre_nonzero)
-        && ReadbackToRgba8(*work, work->nr_output_readback, post_pixels, &post_nonzero);
+        ReadbackToCoded(*work, work->pre_nr_readback, &pre_image, &pre_nonzero,
+                        &pre_unwritten)
+        && ReadbackToCoded(*work, work->nr_output_readback, &post_image, &post_nonzero,
+                           &post_unwritten);
+    if (pre_unwritten || post_unwritten) {
+      captures_unexecuted.fetch_add(1, std::memory_order_relaxed);
+      SafeLog(
+          reshade::log::level::warning,
+          std::string("NR screenshot refused: the GPU had not run its copies when"
+                      " they were read")
+              + (work->exact
+                     ? " (the command list that recorded them was reset without"
+                       " being submitted)"
+                     : " (this session has no exact submission proof, so the"
+                       " buffers stay allocated)")
+              + "; no files written - take the screenshot again");
+      if (work->exact) {
+        ReleaseReadbacks(*work);
+      } else {
+        RetiredCaptureBuffers held;
+        held.Take(std::move(*work));
+        held_unexecuted.push_back(std::move(held));
+        retained_sets.fetch_add(1, std::memory_order_relaxed);
+      }
+      record.outcome = "unexecuted";
+      PublishFinished(std::move(record));
+      return;
+    }
     if (read_ok && (!pre_nonzero || !post_nonzero)) {
-      // Zero-filled readbacks mean the copies had not executed on the GPU when
-      // the buffers were mapped (or the scene really was black).  Say so
-      // instead of shipping a mysterious black PNG.
+      // The copies ran (the stamp is gone), so the frame itself was black.
+      // Said anyway, so a black PNG is never a mystery.
       SafeLog(
           reshade::log::level::warning,
           std::string("NR screenshot pair contains an entirely black image")
               + (!pre_nonzero ? " [pre-NR]" : "")
               + (!post_nonzero ? " [NR on]" : "")
-              + "; if the scene was not dark, the GPU copies had not finished"
-                " when the readback was mapped - take the screenshot again");
+              + "; the GPU ran the copies, so the captured frame itself was"
+                " black");
     }
-    const bool wrote = read_ok && WriteCaptureFiles(*work, pre_pixels, post_pixels, base, &record, &work->meta);
+    std::string meta = work->meta;
+    const bool wrote = read_ok
+        && WriteCaptureFiles(*work, pre_image, post_image, base, &record, &meta);
     record.outcome = wrote ? "written" : "write_failed";
-    if (!wrote) {
-      SafeLog(reshade::log::level::error, "NR screenshot readback or file write failed");
+    if (wrote) {
+      SafeLog(
+          reshade::log::level::info,
+          "NR screenshot pair written: " + PathToLogString(record.pre_image) + " and "
+              + PathToLogString(record.post_image));
+    } else {
+      SafeLog(
+          reshade::log::level::error,
+          "NR screenshot readback or image write failed; no pair written ("
+              + PathToLogString(directory)
+              + "). Check the folder exists and is writable, and that disk"
+                " space is available");
     }
     // Raw float planes + sidecar meta: the exposure/units evidence the PNGs
     // cannot carry.  Row-major float32 RGBA, no header; dims live in the meta.
@@ -915,6 +1349,7 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
         void* mapped = nullptr;
         if (SUCCEEDED(plane.readback->Map(0, nullptr, &mapped))
             && mapped != nullptr) {
+          plane_ok = !Unwritten(mapped, plane.total_bytes);  // copy never ran
           std::vector<float> row(static_cast<size_t>(plane.width) * 4u);
           const auto* base_row = static_cast<const uint8_t*>(mapped);
           for (uint32_t y = 0; y < plane.height && plane_ok; ++y) {
@@ -953,17 +1388,18 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
       meta_path += L".meta.txt";
       std::ofstream meta_out(meta_path, std::ios::trunc);
       if (meta_out.good()) {
-        meta_out << work->meta;
-        meta_out.flush();
-        if (meta_out.good()) record.meta = meta_path;
+        meta_out << meta;
+        record.meta = meta_path;
         SafeLog(
             reshade::log::level::info,
             "NR capture meta written: " + PathToLogString(meta_path));
       }
     }
   } catch (const std::exception& ex) {
+    record.outcome = "exception";
     SafeLog(reshade::log::level::error, std::string("NR screenshot exception: ") + ex.what());
   } catch (...) {
+    record.outcome = "exception";
     SafeLog(reshade::log::level::error, "NR screenshot unknown exception");
   }
   PublishFinished(std::move(record));
@@ -1049,6 +1485,33 @@ inline bool IsArmed() {
   return internal::capture_requested.load(std::memory_order_acquire);
 }
 
+inline bool WantsFinalPresent() {
+  return IsArmed() && internal::requested_source.load(std::memory_order_relaxed)
+      == SourceMode::kFinalPresent;
+}
+
+inline bool WantsEvaluatedBuffer() {
+  return IsArmed() && internal::requested_source.load(std::memory_order_relaxed)
+      == SourceMode::kEvaluatedBuffer;
+}
+
+// The request must precede the OUTER game evaluation. A request that arrives
+// after pre-SR NR already ran cannot claim that evaluation's later guide copy
+// is an untouched source. Nested NGX/Streamline forwards keep the outer stamp.
+inline thread_local uint32_t evaluation_depth = 0;
+inline thread_local uint64_t evaluation_request = 0;
+struct EvaluationScope {
+  EvaluationScope() {
+    if (evaluation_depth++ == 0) {
+      evaluation_request = IsArmed()
+          ? internal::request_id.load(std::memory_order_acquire) : 0;
+    }
+  }
+  ~EvaluationScope() {
+    if (--evaluation_depth == 0) evaluation_request = 0;
+  }
+};
+
 inline bool HasPending() {
   return internal::has_pending.load(std::memory_order_acquire);
 }
@@ -1061,11 +1524,16 @@ inline void Disarm() {
 // waiting for its GPU completion window.
 inline bool RequestCapture() {
   std::scoped_lock lock(internal::state_mutex);
-  bool expected = false;
-  if (!internal::capture_requested.compare_exchange_strong(
-          expected, true, std::memory_order_acq_rel)) {
+  if (internal::capture_requested.load(std::memory_order_acquire)
+      || internal::pending.has_value()) {
     return false;
   }
+  internal::requires_passthrough_frame.store(false, std::memory_order_relaxed);
+  internal::requested_source.store(
+      ResolveSource(source_mode.load(std::memory_order_relaxed),
+                    separate_presentation.load(std::memory_order_relaxed)),
+      std::memory_order_relaxed);
+  internal::request_id.fetch_add(1, std::memory_order_relaxed);
   const uint32_t format = file_format.load(std::memory_order_relaxed);
   internal::requested_output = {
       format <= 2u ? static_cast<FileFormat>(format) : FileFormat::kPng,
@@ -1073,10 +1541,54 @@ inline bool RequestCapture() {
       jpeg_quality.load(std::memory_order_relaxed),
       max_megabytes.load(std::memory_order_relaxed)};
   internal::presents_while_armed.store(0, std::memory_order_relaxed);
+  internal::capture_requested.store(true, std::memory_order_release);
   internal::SafeLog(
-      reshade::log::level::info, "NR screenshot armed for the next successful evaluation");
+      reshade::log::level::info,
+      WantsFinalPresent()
+          ? "NR screenshot armed: one final presentation image, before and after NR"
+            " (temporarily uses On Present; HDR stays HDR)"
+          : "NR diagnostic armed: evaluated model input/output from one pass;"
+            " excludes look, transfer, game tone mapping and UI");
   return true;
 }
+
+// Unsupported presentation APIs finish the request explicitly. They must not
+// substitute a pre-tonemap NGX texture and call it a displayed NR off/on pair.
+inline void FailRequest(const char* outcome, const char* explanation) {
+  std::scoped_lock lock(internal::state_mutex);
+  if (!internal::capture_requested.exchange(false, std::memory_order_acq_rel)) return;
+  if (internal::pending.has_value()) internal::pending->aborted = true;
+  internal::FinishedCapture record;
+  record.serial = internal::capture_serial.fetch_add(1) + 1;
+  record.outcome = outcome;
+  internal::PublishFinished(std::move(record));
+  internal::SafeLog(reshade::log::level::warning,
+                    std::string("NR screenshot unavailable: ") + explanation);
+}
+
+// English; the modern panel draws it through ui::Tr (the Developer view as
+// is).
+// i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
+inline const char* StatusText() {
+  if (HasPending()) return "waiting for GPU completion";
+  if (WantsFinalPresent()) return "armed, waiting for one final presentation frame";
+  if (IsArmed()) return "armed, waiting for an evaluated model buffer pair";
+  std::scoped_lock lock(internal::finished_mutex);
+  const char* outcome = internal::finished.outcome;
+  if (std::strcmp(outcome, "written") == 0) {
+    return internal::finished.model_diagnostic
+        ? "saved: model input/output diagnostic; not the displayed game frame"
+        : "saved: same frame before and after NR";
+  }
+  if (std::strcmp(outcome, "unsupported_present") == 0) return "unavailable on this presentation path";
+  if (std::strcmp(outcome, "unsupported_diagnostic") == 0) return "evaluated-buffer capture is unavailable on this API";
+  if (std::strcmp(outcome, "unproven_baseline") == 0) return "exact comparison unavailable with this frame-generation route; disable frame generation for the capture";
+  if (std::strcmp(outcome, "nr_disabled") == 0) return "enable NR before taking a comparison";
+  if (std::strcmp(outcome, "foreign_nr") == 0) return "unavailable: another NR implementation owns this frame";
+  if (std::strcmp(outcome, "none") == 0) return "idle";
+  return "capture failed; see the log for its cause";
+}
+// i18n: end
 
 // Edge-detected capture-hotkey poll, called once per present with the
 // configurable virtual-key code (owned by dlssnr.hpp) and whether the game
@@ -1119,7 +1631,9 @@ inline bool PrepareCapture(
     uint32_t height,
     DXGI_FORMAT format,
     uint8_t hdr_mode,
-    uint64_t generation) {
+    uint64_t generation,
+    float linear_unit_nits = 80.f,
+    bool model_diagnostic = false) {
   if (device == nullptr || source == nullptr || width == 0 || height == 0)
     return false;
   const D3D12_RESOURCE_DESC source_desc = source->GetDesc();
@@ -1142,6 +1656,7 @@ inline bool PrepareCapture(
   if (width == 0 || height == 0) return false;
 
   internal::PendingCapture capture;
+  capture.model_diagnostic = model_diagnostic;
   capture.width = width;
   capture.height = height;
   capture.crop_x = crop_x;
@@ -1151,6 +1666,7 @@ inline bool PrepareCapture(
   capture.row_pitch = footprint.Footprint.RowPitch;
   capture.format = format;
   capture.hdr_mode = hdr_mode;
+  capture.linear_unit_nits = linear_unit_nits;
   capture.timestamp_ms = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch())
@@ -1164,7 +1680,6 @@ inline bool PrepareCapture(
     return false;
   }
   std::scoped_lock lock(internal::state_mutex);
-  capture.output = internal::requested_output;
   if (internal::pending.has_value()) {
     // A prior evaluate in this same capture-frame already recorded a pair into
     // its own buffers. Retire that ENTIRE buffer set - the PNG pair and every
@@ -1176,7 +1691,9 @@ inline bool PrepareCapture(
     retired.nr_output_readback = internal::pending->nr_output_readback;
     retired.planes = std::move(internal::pending->planes);
     internal::retired_buffers.push_back(std::move(retired));
+    internal::retained_sets.fetch_add(1, std::memory_order_relaxed);
   }
+  capture.output = internal::requested_output;
   internal::pending = std::move(capture);
   internal::has_pending.store(true, std::memory_order_release);
   return true;
@@ -1199,6 +1716,7 @@ inline void RecordPreCopy(
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   src.SubresourceIndex = 0;
   command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  submission::TrackUse(command_list, dst.pResource);
 }
 
 // Records the post-NR copy and completes the pair: nr_source must hold the
@@ -1218,7 +1736,11 @@ inline void RecordPostCopy(
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   src.SubresourceIndex = 0;
   command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  submission::TrackUse(command_list, dst.pResource);
   internal::pending->ready = true;
+  // Freeze this exact pair immediately. Waiting for a later Present lets
+  // another swapchain or generated frame replace one the user requested.
+  internal::capture_requested.store(false, std::memory_order_release);
 }
 
 // The float planes are a developer's evidence, ini-only (NRScreenshotPlanes,
@@ -1280,6 +1802,7 @@ inline void RecordDiagnosticPlaneCopy(
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
     command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    submission::TrackUse(command_list, plane.readback);
     return;
   }
 }
@@ -1316,6 +1839,63 @@ inline void SetPendingDiagnosticMeta(std::string meta) {
   }
 }
 
+// A helper's presentation window is not the evaluated game image. Copy
+// only addon-owned model buffers, whose states and equal extents are known;
+// the game's pre-SR Color is merely shader-readable, with no copy-state
+// proof. Both PNGs are explicitly sRGB previews, not calibrated HDR or the
+// game's final NR-off/on result. Call after the full chain succeeds, while
+// the last evaluated pass's proxy/output still exist unmodified.
+inline void CaptureModelPair(
+    ID3D12Device* device, ID3D12GraphicsCommandList* command_list,
+    ID3D12Resource* proxy, D3D12_RESOURCE_STATES proxy_state,
+    ID3D12Resource* neural, D3D12_RESOURCE_STATES neural_state,
+    uint64_t generation, const char* path, uint32_t pass, uint32_t stack) {
+  if (!WantsEvaluatedBuffer() || HasPending()) return;
+  const D3D12_RESOURCE_DESC desc = proxy->GetDesc();
+  const D3D12_RESOURCE_DESC neural_desc = neural->GetDesc();
+  if (desc.Width != neural_desc.Width || desc.Height != neural_desc.Height
+      || desc.Format != neural_desc.Format) {
+    FailRequest("unsupported_diagnostic", "model input and output have different extents or formats");
+    return;
+  }
+  if (!PrepareCapture(device, proxy, 0, 0, static_cast<uint32_t>(desc.Width),
+                      desc.Height, desc.Format, 0, generation, 0.f, true)) {
+    FailRequest("allocation_failed", "model diagnostic readback buffers could not be allocated");
+    return;
+  }
+  SetPendingDiagnosticMeta(
+      std::string("path=") + path
+      + "\ncomparison=model-pass-input-output\ndisplay_reference=0"
+        "\nsource=model-proxy-and-neural-output\npng=rgb8-srgb-clipped-preview"
+        "\nencoding=srgb\nunits=model-proxy-relative"
+        "\nstage=before-look-transfer-and-game-tonemap"
+        "\nexcluded=look,transfer,pedestal,game-upscale,game-tonemap,UI"
+      + "\ninput_includes_previous_stack_passes=" + (pass != 0 ? "1" : "0")
+      + "\nstack_pass=" + std::to_string(pass + 1)
+      + "\nstack=" + std::to_string(stack)
+      + "\npresent_generation=" + std::to_string(generation)
+      + "\nwidth=" + std::to_string(desc.Width)
+      + "\nheight=" + std::to_string(desc.Height)
+      + "\nsource_format=" + std::to_string(static_cast<uint32_t>(desc.Format)) + "\n");
+  D3D12_RESOURCE_BARRIER barriers[2]{};
+  for (auto& barrier : barriers) {
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.Subresource = 0;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  }
+  barriers[0].Transition.pResource = proxy;
+  barriers[0].Transition.StateBefore = proxy_state;
+  barriers[1].Transition.pResource = neural;
+  barriers[1].Transition.StateBefore = neural_state;
+  command_list->ResourceBarrier(2, barriers);
+  RecordPreCopy(command_list, proxy);
+  RecordPostCopy(command_list, neural);
+  for (auto& barrier : barriers) {
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  }
+  command_list->ResourceBarrier(2, barriers);
+}
+
 // Marks an armed or in-flight capture as dead (device loss, NR evaluate
 // failure, new device). The buffers are released by the worker after the
 // settle window.
@@ -1325,27 +1905,36 @@ inline void AbortPending() {
   internal::capture_requested.store(false, std::memory_order_release);
 }
 
-// Called once per present with the new generation. Fast path when idle is a
-// single atomic load. Settled captures are moved to the worker; all heavy work
-// happens off this thread.
-inline void OnPresent(uint64_t generation) noexcept {
-  // Armed-timeout: an arm that never sees a DLSS evaluation (loading screen,
-  // NR off, no DLSS in this scene) would otherwise fire the capture on the
-  // first evaluate much later - typically a black frame.  Disarm it after
-  // ~10 s of presents and say so.
+// Called once per present with the new generation, and whether the queue
+// hook's exact submission proofs are live (dlssnr's queue_tracking_active).
+// Fast path when idle is a few atomic loads. Settled captures are moved to the
+// worker; all heavy work happens off this thread.
+inline void OnPresent(uint64_t generation, bool exact_proofs) noexcept {
+  // A request without an eligible final frame must not fire unexpectedly
+  // after a loading screen, long after the user pressed F5.
   if (internal::capture_requested.load(std::memory_order_acquire)
       && !internal::has_pending.load(std::memory_order_acquire)) {
     if (internal::presents_while_armed.fetch_add(1, std::memory_order_relaxed) + 1
         > internal::kArmTimeoutPresents) {
-      internal::capture_requested.store(false, std::memory_order_release);
       internal::presents_while_armed.store(0, std::memory_order_relaxed);
-      internal::SafeLog(
-          reshade::log::level::info,
-          "NR screenshot disarmed: no DLSS evaluation ran for about 10 seconds"
-          " (F5 needs an active NR evaluation during gameplay)");
+      FailRequest("no_nr_frame", "no eligible capture frame arrived within 600 presents");
     }
   } else {
     internal::presents_while_armed.store(0, std::memory_order_relaxed);
+  }
+  // With exact proofs every retained set - superseded in its frame, or
+  // cancelled - is released on its own proof, whatever the pending capture
+  // does (a starved or cancelled capture used to keep them until a later
+  // capture settled, or forever).
+  if (exact_proofs && internal::retained_sets.load(std::memory_order_relaxed) != 0) {
+    std::scoped_lock lock(internal::state_mutex);
+    std::erase_if(internal::retired_buffers,
+                  [](internal::RetiredCaptureBuffers& retired) {
+                    if (!internal::ReadbacksReleasable(retired)) return false;
+                    retired.Release();
+                    internal::retained_sets.fetch_sub(1, std::memory_order_relaxed);
+                    return true;
+                  });
   }
   if (!internal::has_pending.load(std::memory_order_acquire)) return;
   std::optional<internal::PendingCapture> work;
@@ -1355,6 +1944,30 @@ inline void OnPresent(uint64_t generation) noexcept {
       internal::has_pending.store(false, std::memory_order_release);
       return;
     }
+    // A timeout cancels delivery and reports failure - it never establishes
+    // GPU completion, so the buffers are not mapped and not released: they
+    // move to the retired set.  A frame count cannot prove a fence.
+    const auto cancel = [&](const std::string& why) {
+      internal::captures_cancelled.fetch_add(1, std::memory_order_relaxed);
+      static std::atomic_bool logged_cancel_timeout{false};
+      if (!logged_cancel_timeout.exchange(true)) {
+        internal::SafeLog(reshade::log::level::warning,
+                          std::string("NR screenshot cancelled: ") + why
+                              + " (buffers retained, no files written; counted"
+                                " as screenshot[cancelled=])");
+      }
+      // The issue report names why a capture is missing (report_flow.hpp).
+      internal::FinishedCapture cancelled;
+      cancelled.serial = internal::pending->serial;
+      cancelled.outcome = "gpu_unconfirmed";
+      internal::PublishFinished(std::move(cancelled));
+      internal::RetiredCaptureBuffers retained;
+      retained.Take(std::move(*internal::pending));
+      internal::pending.reset();
+      internal::has_pending.store(false, std::memory_order_release);
+      internal::retired_buffers.push_back(std::move(retained));
+      internal::retained_sets.fetch_add(1, std::memory_order_relaxed);
+    };
     // The capture-frame's present has occurred: no further evaluates for this
     // frame will run, so the pair already in `pending` is the LAST evaluate's
     // and is the one we keep. Stop arming further frames. (OnPresent bumps the
@@ -1368,63 +1981,66 @@ inline void OnPresent(uint64_t generation) noexcept {
         internal::pending->aborted = true;
       }
     }
-    // The frame presented, so the submissions carrying this frame's copies
-    // are queued: one lease over the tracked fences now proves the copies
-    // executed once completed.  Covers aborted captures too - their buffers
-    // may hold a recorded pre-copy.
+    // The proof is chosen at the capture frame's first present.  Covers
+    // aborted captures too - their buffers may hold a recorded pre-copy.
     if (generation > internal::pending->creation_generation
         && !internal::pending->lease_taken) {
       internal::pending->lease_taken = true;
       internal::pending->lease_generation = generation;
-      internal::pending->lease = AcquireGpuLease();
+      internal::pending->exact = exact_proofs;
+      if (!exact_proofs) internal::pending->lease = AcquireGpuLease();
     }
-    // A settle TIMEOUT cancels delivery and reports failure - it never
-    // establishes GPU completion, so the buffers are not mapped and not
-    // released: they move to the retired set (released behind the next
-    // proven settle or at teardown).  A frame count cannot prove a fence.
-    const bool empty_lease_timeout =
-        internal::pending->lease.empty()
-        && generation
-               >= internal::pending->creation_generation
-                      + internal::kSettlePresents;
-    const bool stalled_lease_timeout =
-        !internal::pending->lease.empty()
-        && !GpuLeaseCompleted(internal::pending->lease)
-        && generation
-               >= internal::pending->lease_generation
-                      + kCaptureLeaseFallbackTicks;
-    if (empty_lease_timeout || stalled_lease_timeout) {
-      static std::atomic_bool logged_cancel_timeout{false};
-      if (!logged_cancel_timeout.exchange(true)) {
-        internal::SafeLog(
-            reshade::log::level::warning,
-            internal::pending->lease.empty()
-                ? "NR screenshot cancelled: no tracked queue fence proved the"
-                  " copies executed before the timeout (buffers retained, no"
-                  " files written)"
-                : "NR screenshot cancelled: the tracked queue fence did not"
-                  " advance before the timeout (present-starved session?"
-                  " buffers retained, no files written)");
+    if (internal::pending->exact) {
+      // Every copy was tracked on the list that recorded it: settled once no
+      // recording holding a readback can still execute.  A present, or an
+      // unrelated submission completing, proves nothing about that list.
+      if (!internal::ReadbacksReleasable(*internal::pending)) {
+        if (generation >= internal::pending->lease_generation
+                              + internal::kExactSettlePresents) {
+          cancel("the command list carrying the copies was not submitted,"
+                 " completed and reset within "
+                 + std::to_string(internal::kExactSettlePresents) + " presents");
+        }
+        return;
       }
-      internal::RetiredCaptureBuffers retained;
-      retained.Take(std::move(*internal::pending));
-      internal::pending.reset();
-      internal::has_pending.store(false, std::memory_order_release);
-      internal::retired_buffers.push_back(std::move(retained));
-      return;
+    } else {
+      const bool empty_lease_timeout =
+          internal::pending->lease.empty()
+          && generation
+                 >= internal::pending->creation_generation
+                        + internal::kSettlePresents;
+      const bool stalled_lease_timeout =
+          !internal::pending->lease.empty()
+          && !GpuLeaseCompleted(internal::pending->lease)
+          && generation
+                 >= internal::pending->lease_generation
+                        + kCaptureLeaseFallbackTicks;
+      if (empty_lease_timeout || stalled_lease_timeout) {
+        cancel(internal::pending->lease.empty()
+                   ? "no tracked queue fence proved the copies executed before"
+                     " the timeout"
+                   : "a tracked queue's fence did not advance before the"
+                     " timeout (an idle queue, or a present-starved session)");
+        return;
+      }
+      if (internal::pending->lease.empty()) return;  // still waiting for fences
+      if (!GpuLeaseCompleted(internal::pending->lease)) return;
     }
-    if (internal::pending->lease.empty()) return;  // still waiting for fences
-    if (!GpuLeaseCompleted(internal::pending->lease)) return;
     if (!internal::pending->ready && !internal::pending->aborted) return;
     work = std::move(*internal::pending);
     internal::pending.reset();
     internal::has_pending.store(false, std::memory_order_release);
-    // Retired buffers from earlier evaluates in the same frame share the frame's
-    // command list and settle together with the final capture.
-    for (internal::RetiredCaptureBuffers& retired : internal::retired_buffers) {
-      retired.Release();
+    // Without exact proofs, retired buffers from earlier evaluates in the
+    // same frame share the frame's command list and settle together with the
+    // final capture.
+    if (!work->exact) {
+      internal::retained_sets.fetch_sub(internal::retired_buffers.size(),
+                                        std::memory_order_relaxed);
+      for (internal::RetiredCaptureBuffers& retired : internal::retired_buffers) {
+        retired.Release();
+      }
+      internal::retired_buffers.clear();
     }
-    internal::retired_buffers.clear();
   }
   internal::HandoffToWorker(std::move(work));
 }

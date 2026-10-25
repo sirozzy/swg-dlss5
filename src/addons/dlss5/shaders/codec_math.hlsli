@@ -21,6 +21,17 @@ float3 SrgbDecode(float3 color) {
       : pow((color + 0.055) / 1.055, 2.4);
 }
 
+// The restore's maximum gate is spatial data, so a hard comparison after
+// interpolation still makes a full-pedestal step when it crosses the gate.
+// Smooth mode tapers only inside the admitted dark range: full restoration
+// below half the gate, none at or above it. The previous hard gate remains
+// selectable for both codec families.
+float BlackRestoreWeight(float block_maximum, float dark_gate, bool smooth_gate) {
+  return smooth_gate && dark_gate > 0.0
+      ? 1.0 - smoothstep(0.5 * dark_gate, dark_gate, block_maximum)
+      : (block_maximum <= dark_gate ? 1.0 : 0.0);
+}
+
 // Per-pixel denominator-floor trust for the N/P ratio gain (luma and chroma):
 // where the proxy sits at the floor the ratio is noise and cannot support any
 // bounded correction. It is a mathematical bound, not a frame-health or

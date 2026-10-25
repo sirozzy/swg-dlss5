@@ -69,12 +69,19 @@
 //     queue for longer than that (2000 ms was the plan's first value and
 //     equals the default TdrDelay; BridgeWatchdogMain says why the clock
 //     starts at the input fence);
+//   - lock order: the game device's critical section before runtime_mutex
+//     (BridgeDeviceLock);
 //   - teardown drains the queue before NR state is released and releases the
 //     device after it (Shutdown).
 //
 // Every way a bridged evaluate can end without NR is a named decline
 // (declines.hpp: bridge_down, bridge_format, bridge_busy, bridge_timeout,
 // bridge_lost, d3d11_deferred), so T-SILENT holds on D3D11 as on D3D12.
+//
+// The Present hook point (NRHookPoint=2) drives the same run path from the
+// present (present_path.hpp RunPresentPath) with a parameter block of its
+// own whose Color and Output are the back buffer; the game's evaluates then
+// only copy their guides (CapturePresentGuides11).
 
 #pragma once
 
@@ -90,8 +97,12 @@ inline bool ngx11_slot_used[kMaxNgxSlots] = {};
 inline HMODULE ngx11_slot_module[kMaxNgxSlots] = {};
 inline std::unordered_map<HMODULE, NgxHookRetry> ngx11_failed_modules;
 // Candidate copies that export no D3D11 evaluate at all (the DLSS plugin
-// copies of some SDK versions): checked once, then skipped.
-inline std::unordered_set<HMODULE> ngx11_absent_modules;
+// copies of some SDK versions): checked once per image, then skipped.  The
+// value is the image's detour_guard::ImageIdentity, so a different module
+// loaded at the same base later is checked again.
+inline std::unordered_map<HMODULE, uint64_t> ngx11_absent_modules;
+inline NgxSlotGuard ngx11_slot_guard[kMaxNgxSlots];
+inline std::unordered_set<HMODULE> ngx11_refused_modules;
 inline std::atomic_bool ngx11_any_hooked{false};
 // Latched like ngx_ever_hooked, for the funnel and the telemetry gate.
 inline std::atomic_bool ngx11_ever_hooked{false};
@@ -109,14 +120,8 @@ inline std::atomic_bool ngx11_dlss_evaluate_seen{false};
 
 // A plugin copy forwarding into the core copy re-enters the detour.  Only
 // the outermost entry on a thread does any work; every inner one forwards.
+// (NgxNesting, evaluate_chain.hpp).
 inline thread_local uint32_t ngx11_call_depth = 0;
-struct Ngx11Nesting {
-  bool outermost;
-  Ngx11Nesting() noexcept : outermost(ngx11_call_depth++ == 0) {}
-  ~Ngx11Nesting() noexcept { --ngx11_call_depth; }
-  Ngx11Nesting(const Ngx11Nesting&) = delete;
-  Ngx11Nesting& operator=(const Ngx11Nesting&) = delete;
-};
 
 // The span of an ID3D11DeviceContext vtable this addon may read through the
 // game's pointer (A-1): IUnknown 3 + ID3D11DeviceChild 4 + 108 methods.
@@ -135,200 +140,6 @@ inline constexpr uint32_t kBridgeMaxTimeouts = 3;
 inline constexpr int64_t kBridgeLostWindowNs = 60'000'000'000;
 
 enum class BridgeState : uint8_t { kDown = 0, kStarting, kUp, kLost };
-enum class BridgeMotionTransportMode : uint32_t {
-  kUnselected = 0,
-  kDirect,
-  kLosslessRgba32f,
-  kReducedRgba16f,
-};
-enum class BridgeMotionTransportPreference : uint32_t {
-  kAuto = 0,
-  kDirect,
-  kLossless,
-  kFp16,
-};
-enum class BridgeMotionTransportStep : uint32_t {
-  kNone = 0,
-  kD3D11CheckSourceFormat,
-  kD3D11CheckTransportFormat,
-  kD3D11CreateSourceStage,
-  kD3D11CreateSourceSrv,
-  kD3D11CompileConversionShader,
-  kD3D11CreateConversionShader,
-  kD3D11CreateConversionStage,
-  kD3D11CreateConversionUav,
-  kD3D11CreateSharedTexture,
-  kD3D11QuerySharedResource,
-  kD3D11CreateSharedHandle,
-  kD3D12OpenSharedHandle,
-  kD3D12CheckTransportFormat,
-  kD3D12CheckMotionFormat,
-  kD3D12CreateMotionTexture,
-  kD3D12CreateDescriptorHeap,
-  kD3D12CompileReconstructionShader,
-  kD3D12SerializeConversionRootSignature,
-  kD3D12CreateConversionRootSignature,
-  kD3D12CreateConversionPipeline,
-};
-
-struct BridgeMotionDiagnosticSnapshot {
-  bool consistent = false;
-  uint32_t source_format = DXGI_FORMAT_UNKNOWN;
-  uint32_t last_failed_transport_format = DXGI_FORMAT_UNKNOWN;
-  uint32_t last_failed_bind_flags = 0;
-  BridgeMotionTransportStep failed_step = BridgeMotionTransportStep::kNone;
-  uint32_t hresult = S_OK;
-  uint32_t shared_resource_tier = 0;
-  uint32_t shared_resource_tier_hresult = S_OK;
-  BridgeMotionTransportMode selected_mode =
-      BridgeMotionTransportMode::kUnselected;
-  uint32_t selected_transport_format = DXGI_FORMAT_UNKNOWN;
-  uint32_t selected_bind_flags = 0;
-  uint32_t failure_count = 0;
-};
-
-// The bridge setter is serialized by runtime_mutex. Atomic fields plus an
-// odd/even sequence let the issue-report worker read one consistent snapshot
-// without taking runtime_mutex or probing any GPU object.
-inline std::atomic_uint64_t bridge_motion_diagnostic_sequence{0};
-inline std::atomic_uint32_t bridge_motion_source_format{DXGI_FORMAT_UNKNOWN};
-inline std::atomic_uint32_t bridge_motion_failed_transport_format{DXGI_FORMAT_UNKNOWN};
-inline std::atomic_uint32_t bridge_motion_failed_bind_flags{0};
-inline std::atomic_uint32_t bridge_motion_failed_step{
-    static_cast<uint32_t>(BridgeMotionTransportStep::kNone)};
-inline std::atomic_uint32_t bridge_motion_failed_hresult{S_OK};
-inline std::atomic_uint32_t bridge_motion_shared_resource_tier{0};
-inline std::atomic_uint32_t bridge_motion_shared_resource_tier_hresult{S_OK};
-inline std::atomic_uint32_t bridge_motion_selected_mode{
-    static_cast<uint32_t>(BridgeMotionTransportMode::kUnselected)};
-inline std::atomic_uint32_t bridge_motion_selected_transport_format{DXGI_FORMAT_UNKNOWN};
-inline std::atomic_uint32_t bridge_motion_selected_bind_flags{0};
-inline std::atomic_uint32_t bridge_motion_failure_count{0};
-
-inline const char* BridgeMotionModeName(BridgeMotionTransportMode mode) {
-  switch (mode) {
-    case BridgeMotionTransportMode::kDirect: return "direct";
-    case BridgeMotionTransportMode::kLosslessRgba32f: return "lossless_rgba32f";
-    case BridgeMotionTransportMode::kReducedRgba16f: return "fp16_rgba16f";
-    default: return "unselected";
-  }
-}
-
-inline const char* BridgeMotionPreferenceName(
-    BridgeMotionTransportPreference preference) {
-  switch (preference) {
-    case BridgeMotionTransportPreference::kDirect: return "direct";
-    case BridgeMotionTransportPreference::kLossless: return "lossless";
-    case BridgeMotionTransportPreference::kFp16: return "fp16";
-    default: return "auto";
-  }
-}
-
-inline const char* BridgeMotionStepName(BridgeMotionTransportStep step) {
-  switch (step) {
-    case BridgeMotionTransportStep::kD3D11CheckSourceFormat: return "D3D11.CheckFormatSupport(source)";
-    case BridgeMotionTransportStep::kD3D11CheckTransportFormat: return "D3D11.CheckFormatSupport(transport)";
-    case BridgeMotionTransportStep::kD3D11CreateSourceStage: return "D3D11.CreateTexture2D(source stage)";
-    case BridgeMotionTransportStep::kD3D11CreateSourceSrv: return "D3D11.CreateShaderResourceView(source stage)";
-    case BridgeMotionTransportStep::kD3D11CompileConversionShader: return "D3DCompile(D3D11 motion conversion)";
-    case BridgeMotionTransportStep::kD3D11CreateConversionShader: return "D3D11.CreateComputeShader(motion conversion)";
-    case BridgeMotionTransportStep::kD3D11CreateConversionStage: return "D3D11.CreateTexture2D(conversion UAV)";
-    case BridgeMotionTransportStep::kD3D11CreateConversionUav: return "D3D11.CreateUnorderedAccessView(conversion stage)";
-    case BridgeMotionTransportStep::kD3D11CreateSharedTexture: return "D3D11.CreateTexture2D(shared twin)";
-    case BridgeMotionTransportStep::kD3D11QuerySharedResource: return "D3D11.QueryInterface(IDXGIResource1)";
-    case BridgeMotionTransportStep::kD3D11CreateSharedHandle: return "IDXGIResource1.CreateSharedHandle";
-    case BridgeMotionTransportStep::kD3D12OpenSharedHandle: return "D3D12.OpenSharedHandle";
-    case BridgeMotionTransportStep::kD3D12CheckTransportFormat: return "D3D12.CheckFeatureSupport(transport SRV)";
-    case BridgeMotionTransportStep::kD3D12CheckMotionFormat: return "D3D12.CheckFeatureSupport(R32G32_FLOAT UAV)";
-    case BridgeMotionTransportStep::kD3D12CreateMotionTexture: return "D3D12.CreateCommittedResource(R32G32_FLOAT)";
-    case BridgeMotionTransportStep::kD3D12CreateDescriptorHeap: return "D3D12.CreateDescriptorHeap(motion conversion)";
-    case BridgeMotionTransportStep::kD3D12CompileReconstructionShader: return "D3DCompile(D3D12 motion reconstruction)";
-    case BridgeMotionTransportStep::kD3D12SerializeConversionRootSignature: return "D3D12SerializeRootSignature(motion conversion)";
-    case BridgeMotionTransportStep::kD3D12CreateConversionRootSignature: return "D3D12.CreateRootSignature(motion conversion)";
-    case BridgeMotionTransportStep::kD3D12CreateConversionPipeline: return "D3D12.CreateComputePipelineState(motion conversion)";
-    default: return "none";
-  }
-}
-
-inline void BeginBridgeMotionDiagnostic(uint32_t source_format) {
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_acq_rel);
-  bridge_motion_source_format.store(source_format, std::memory_order_relaxed);
-  bridge_motion_failed_transport_format.store(DXGI_FORMAT_UNKNOWN, std::memory_order_relaxed);
-  bridge_motion_failed_bind_flags.store(0, std::memory_order_relaxed);
-  bridge_motion_failed_step.store(
-      static_cast<uint32_t>(BridgeMotionTransportStep::kNone),
-      std::memory_order_relaxed);
-  bridge_motion_failed_hresult.store(S_OK, std::memory_order_relaxed);
-  bridge_motion_selected_mode.store(
-      static_cast<uint32_t>(BridgeMotionTransportMode::kUnselected),
-      std::memory_order_relaxed);
-  bridge_motion_selected_transport_format.store(DXGI_FORMAT_UNKNOWN, std::memory_order_relaxed);
-  bridge_motion_selected_bind_flags.store(0, std::memory_order_relaxed);
-  bridge_motion_failure_count.store(0, std::memory_order_relaxed);
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_release);
-}
-
-inline void RecordBridgeMotionFailure(
-    uint32_t transport_format, uint32_t bind_flags,
-    BridgeMotionTransportStep step, HRESULT hr) {
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_acq_rel);
-  bridge_motion_failed_transport_format.store(transport_format, std::memory_order_relaxed);
-  bridge_motion_failed_bind_flags.store(bind_flags, std::memory_order_relaxed);
-  bridge_motion_failed_step.store(static_cast<uint32_t>(step), std::memory_order_relaxed);
-  bridge_motion_failed_hresult.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-  bridge_motion_failure_count.fetch_add(1, std::memory_order_relaxed);
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_release);
-}
-
-inline void RecordBridgeMotionSharedResourceTier(uint32_t tier, HRESULT hr) {
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_acq_rel);
-  bridge_motion_shared_resource_tier.store(tier, std::memory_order_relaxed);
-  bridge_motion_shared_resource_tier_hresult.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_release);
-}
-
-inline void SelectBridgeMotionTransport(
-    BridgeMotionTransportMode mode, uint32_t transport_format,
-    uint32_t bind_flags) {
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_acq_rel);
-  bridge_motion_selected_mode.store(static_cast<uint32_t>(mode), std::memory_order_relaxed);
-  bridge_motion_selected_transport_format.store(transport_format, std::memory_order_relaxed);
-  bridge_motion_selected_bind_flags.store(bind_flags, std::memory_order_relaxed);
-  bridge_motion_diagnostic_sequence.fetch_add(1, std::memory_order_release);
-}
-
-inline BridgeMotionDiagnosticSnapshot ReadBridgeMotionDiagnostic() {
-  BridgeMotionDiagnosticSnapshot snapshot;
-  for (uint32_t retry = 0; retry < 8; ++retry) {
-    const uint64_t before =
-        bridge_motion_diagnostic_sequence.load(std::memory_order_acquire);
-    if ((before & 1u) != 0u) continue;
-    snapshot.source_format = bridge_motion_source_format.load(std::memory_order_relaxed);
-    snapshot.last_failed_transport_format =
-        bridge_motion_failed_transport_format.load(std::memory_order_relaxed);
-    snapshot.last_failed_bind_flags = bridge_motion_failed_bind_flags.load(std::memory_order_relaxed);
-    snapshot.failed_step = static_cast<BridgeMotionTransportStep>(
-        bridge_motion_failed_step.load(std::memory_order_relaxed));
-    snapshot.hresult = bridge_motion_failed_hresult.load(std::memory_order_relaxed);
-    snapshot.shared_resource_tier = bridge_motion_shared_resource_tier.load(std::memory_order_relaxed);
-    snapshot.shared_resource_tier_hresult = bridge_motion_shared_resource_tier_hresult.load(std::memory_order_relaxed);
-    snapshot.selected_mode = static_cast<BridgeMotionTransportMode>(
-        bridge_motion_selected_mode.load(std::memory_order_relaxed));
-    snapshot.selected_transport_format =
-        bridge_motion_selected_transport_format.load(std::memory_order_relaxed);
-    snapshot.selected_bind_flags = bridge_motion_selected_bind_flags.load(std::memory_order_relaxed);
-    snapshot.failure_count = bridge_motion_failure_count.load(std::memory_order_relaxed);
-    if (before == bridge_motion_diagnostic_sequence.load(std::memory_order_acquire)) {
-      snapshot.consistent = true;
-      return snapshot;
-    }
-  }
-  return snapshot;
-}
-
-inline std::atomic_uint32_t bridge_motion_transport_preference{
-    static_cast<uint32_t>(BridgeMotionTransportPreference::kAuto)};
-
 inline const char* BridgeStateName(BridgeState state) {
   switch (state) {
     case BridgeState::kDown: return "down";
@@ -351,6 +162,9 @@ struct Bridge {
   // identity only (every evaluate compares against it).
   ID3D11DeviceContext* context_native = nullptr;
   ID3D11DeviceContext4* context11 = nullptr;
+  // The game device's critical section (BridgeDeviceLock).  Null when the
+  // context does not expose it, which keeps the pre-rc11 behaviour.
+  ID3D11Multithread* multithread = nullptr;
   ID3D11Device* device11_base = nullptr;
   ID3D11Device5* device11 = nullptr;
   ID3D12Device* proxy12 = nullptr;
@@ -367,13 +181,6 @@ struct Bridge {
   ID3D11Fence* fence_in11 = nullptr;
   ID3D11Fence* fence_out11 = nullptr;
   ID3D11ComputeShader* depth_cs = nullptr;
-  ID3D11ComputeShader* motion_convert_cs11 = nullptr;
-  ID3D12RootSignature* motion_convert_root12 = nullptr;
-  ID3D12PipelineState* motion_convert_pso12 = nullptr;
-  bool motion_conversion_pipeline_attempted = false;
-  BridgeMotionTransportStep motion_conversion_pipeline_failed_step =
-      BridgeMotionTransportStep::kNone;
-  HRESULT motion_conversion_pipeline_hr = S_OK;
   HANDLE watchdog = nullptr;
 };
 inline Bridge bridge;
@@ -437,9 +244,6 @@ struct BridgeSurfaceSet {
   uint64_t retry_present = 0;
   uint32_t attempts = 0;
   bool depth_convert = false;
-  bool motion_convert = false;
-  BridgeMotionTransportMode motion_mode = BridgeMotionTransportMode::kUnselected;
-  DXGI_FORMAT motion_transport_format = DXGI_FORMAT_UNKNOWN;
   // The surface NR runs on is a shared twin; the other one is a desc-only
   // D3D12 stand-in (a null D3D11 side), because both pipelines read the
   // descs of Color and Output but only their own surface's contents
@@ -454,15 +258,7 @@ struct BridgeSurfaceSet {
   ID3D11Texture2D* output11 = nullptr;
   ID3D12Resource* output12 = nullptr;
   ID3D11Texture2D* motion11 = nullptr;
-  ID3D11Texture2D* motion_source_stage = nullptr;
-  ID3D11ShaderResourceView* motion_source_srv = nullptr;
-  ID3D11Texture2D* motion_conversion_stage = nullptr;
-  ID3D11UnorderedAccessView* motion_conversion_uav = nullptr;
   ID3D12Resource* motion12 = nullptr;
-  ID3D12Resource* motion_transport12 = nullptr;
-  ID3D12DescriptorHeap* motion_conversion_heap = nullptr;
-  D3D12_GPU_DESCRIPTOR_HANDLE motion_conversion_srv{};
-  D3D12_GPU_DESCRIPTOR_HANDLE motion_conversion_uav_gpu{};
   ID3D11Texture2D* depth11 = nullptr;
   ID3D12Resource* depth12 = nullptr;
   ID3D11Texture2D* depth_stage = nullptr;
@@ -477,7 +273,6 @@ inline std::unordered_map<const NVSDK_NGX_Handle*, BridgeSurfaceSet> bridge_sets
 
 struct BridgeRetired {
   std::vector<ID3D12Resource*> resources;
-  std::vector<ID3D12DescriptorHeap*> descriptor_heaps;
   uint64_t value = 0;
 };
 inline std::vector<BridgeRetired> bridge_retired;
@@ -556,7 +351,7 @@ inline void DeclineBridgedEvaluate(NrDeclineReason reason, const char* why) {
   Log(reshade::log::level::warning,
       std::string("NR declined an evaluate [")
           + kNrDeclineTags[static_cast<size_t>(reason)] + "]: " + why
-          + "; the frame keeps the image the game's own DLSS produced");
+          + "; the frame keeps the game's own image");
 }
 
 inline void MarkBridgeLost(const char* why) {
@@ -581,10 +376,6 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   ReleaseCom(set.color11);
   ReleaseCom(set.output11);
   ReleaseCom(set.motion11);
-  ReleaseCom(set.motion_source_srv);
-  ReleaseCom(set.motion_source_stage);
-  ReleaseCom(set.motion_conversion_uav);
-  ReleaseCom(set.motion_conversion_stage);
   ReleaseCom(set.depth11);
   ReleaseCom(set.depth_stage);
   ReleaseCom(set.depth_srv);
@@ -593,16 +384,10 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   BridgeRetired retired;
   retired.value = set.last_value;
   for (ID3D12Resource* resource :
-       {set.color12, set.output12, set.motion12, set.motion_transport12,
-        set.depth12, set.exposure12}) {
+       {set.color12, set.output12, set.motion12, set.depth12, set.exposure12}) {
     if (resource != nullptr) retired.resources.push_back(resource);
   }
-  if (set.motion_conversion_heap != nullptr) {
-    retired.descriptor_heaps.push_back(set.motion_conversion_heap);
-  }
-  if (!retired.resources.empty() || !retired.descriptor_heaps.empty()) {
-    bridge_retired.push_back(std::move(retired));
-  }
+  if (!retired.resources.empty()) bridge_retired.push_back(std::move(retired));
 }
 
 inline void RetireBridgeSetLocked(const NVSDK_NGX_Handle* handle) {
@@ -616,7 +401,6 @@ inline void DrainBridgeRetired(uint64_t done) {
   for (auto it = bridge_retired.begin(); it != bridge_retired.end();) {
     if (it->value <= done) {
       for (ID3D12Resource* resource : it->resources) resource->Release();
-      for (ID3D12DescriptorHeap* heap : it->descriptor_heaps) heap->Release();
       it = bridge_retired.erase(it);
     } else {
       ++it;
@@ -625,24 +409,14 @@ inline void DrainBridgeRetired(uint64_t done) {
 }
 
 // A D3D11 texture shared with the private D3D12 device and opened there
-// (the X1 11-to-12 share: SHARED_NTHANDLE | SHARED and GENERIC_ALL). Returns
-// the failing step's HRESULT, which tells an unsupported format from an
-// allocation failure (LIFE-11).
-struct BridgeSharedTwinFailure {
-  BridgeMotionTransportStep step = BridgeMotionTransportStep::kNone;
-  HRESULT hr = S_OK;
-  HRESULT transient_hr = S_OK;
-};
-
+// (the X1 11-to-12 share: SHARED_NTHANDLE | SHARED, GENERIC_ALL, opened with
+// UAV | SIMULTANEOUS_ACCESS flags on the D3D12 side).  Returns the failing
+// step's HRESULT, which tells an unsupported format from an allocation
+// failure (LIFE-11).
 inline HRESULT CreateSharedTwin(const D3D11_TEXTURE2D_DESC& source,
                                 DXGI_FORMAT format, UINT bind,
                                 ID3D11Texture2D** twin11,
-                                ID3D12Resource** twin12,
-                                BridgeSharedTwinFailure* failure = nullptr) {
-  if (failure != nullptr) *failure = {};
-  if (twin11 == nullptr || twin12 == nullptr) return E_POINTER;
-  *twin11 = nullptr;
-  *twin12 = nullptr;
+                                ID3D12Resource** twin12) {
   D3D11_TEXTURE2D_DESC desc = {};
   desc.Width = source.Width;
   desc.Height = source.Height;
@@ -655,52 +429,15 @@ inline HRESULT CreateSharedTwin(const D3D11_TEXTURE2D_DESC& source,
   desc.MiscFlags =
       D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
   HRESULT hr = bridge.device11->CreateTexture2D(&desc, nullptr, twin11);
-  if (FAILED(hr) || *twin11 == nullptr) {
-    if (failure != nullptr) {
-      failure->step = BridgeMotionTransportStep::kD3D11CreateSharedTexture;
-      failure->hr = FAILED(hr) ? hr : E_FAIL;
-      failure->transient_hr = failure->hr != E_INVALIDARG
-                                      && failure->hr != DXGI_ERROR_UNSUPPORTED
-                                  ? failure->hr
-                                  : S_OK;
-    }
-    ReleaseCom(*twin11);
-    return FAILED(hr) ? hr : E_FAIL;
-  }
+  if (FAILED(hr) || *twin11 == nullptr) return FAILED(hr) ? hr : E_FAIL;
   IDXGIResource1* dxgi = nullptr;
   HANDLE shared = nullptr;
   hr = (*twin11)->QueryInterface(IID_PPV_ARGS(&dxgi));
-  if (SUCCEEDED(hr) && dxgi == nullptr) hr = E_NOINTERFACE;
-  if (FAILED(hr) && failure != nullptr) {
-    failure->step = BridgeMotionTransportStep::kD3D11QuerySharedResource;
-    failure->hr = hr;
-    failure->transient_hr = hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED
-                                ? hr
-                                : S_OK;
-  }
   if (SUCCEEDED(hr)) {
     hr = dxgi->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared);
-    if (SUCCEEDED(hr) && shared == nullptr) hr = E_HANDLE;
-    if (FAILED(hr) && failure != nullptr) {
-      failure->step = BridgeMotionTransportStep::kD3D11CreateSharedHandle;
-      failure->hr = hr;
-      failure->transient_hr = hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED
-                                  ? hr
-                                  : S_OK;
-    }
   }
   ReleaseCom(dxgi);
-  if (SUCCEEDED(hr)) {
-    hr = bridge.device12->OpenSharedHandle(shared, IID_PPV_ARGS(twin12));
-    if (SUCCEEDED(hr) && *twin12 == nullptr) hr = E_FAIL;
-    if (FAILED(hr) && failure != nullptr) {
-      failure->step = BridgeMotionTransportStep::kD3D12OpenSharedHandle;
-      failure->hr = hr;
-      failure->transient_hr = hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED
-                                  ? hr
-                                  : S_OK;
-    }
-  }
+  if (SUCCEEDED(hr)) hr = bridge.device12->OpenSharedHandle(shared, IID_PPV_ARGS(twin12));
   if (shared != nullptr) CloseHandle(shared);
   if (SUCCEEDED(hr) && *twin12 != nullptr) return S_OK;
   ReleaseCom(*twin11);
@@ -750,438 +487,6 @@ inline std::string DescribeSurface(const D3D11_TEXTURE2D_DESC& desc) {
   return text;
 }
 
-// The RGBA32F route keeps ordinary finite R32G32_FLOAT motion components at
-// binary32 precision; shader float load/store does not promise bitwise NaN
-// payload or denormal preservation.
-inline constexpr char kBridgeMotionToTransportShader[] = R"HLSL(
-Texture2D<float2> Source : register(t0);
-RWTexture2D<float4> Destination : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID) {
-  uint width, height;
-  Destination.GetDimensions(width, height);
-  if (dispatch_id.x >= width || dispatch_id.y >= height) return;
-  Destination[dispatch_id.xy] = float4(Source.Load(int3(dispatch_id.xy, 0)), 0.0, 0.0);
-}
-)HLSL";
-
-inline constexpr char kBridgeMotionFromTransportShader[] = R"HLSL(
-Texture2D<float4> Source : register(t0);
-RWTexture2D<float2> Destination : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID) {
-  uint width, height;
-  Destination.GetDimensions(width, height);
-  if (dispatch_id.x >= width || dispatch_id.y >= height) return;
-  Destination[dispatch_id.xy] = Source.Load(int3(dispatch_id.xy, 0)).xy;
-}
-)HLSL";
-
-struct BridgeMotionCandidate {
-  ID3D11Texture2D* source_stage = nullptr;
-  ID3D11ShaderResourceView* source_srv = nullptr;
-  ID3D11Texture2D* conversion_stage = nullptr;
-  ID3D11UnorderedAccessView* conversion_uav = nullptr;
-  ID3D11Texture2D* shared11 = nullptr;
-  ID3D12Resource* shared12 = nullptr;
-  ID3D12Resource* motion12 = nullptr;
-  ID3D12DescriptorHeap* descriptors = nullptr;
-  D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
-  D3D12_GPU_DESCRIPTOR_HANDLE uav_gpu{};
-  UINT shared_bind = 0;
-};
-
-inline void ReleaseBridgeMotionCandidate(BridgeMotionCandidate* candidate) {
-  if (candidate == nullptr) return;
-  ReleaseCom(candidate->source_srv);
-  ReleaseCom(candidate->source_stage);
-  ReleaseCom(candidate->conversion_uav);
-  ReleaseCom(candidate->conversion_stage);
-  ReleaseCom(candidate->shared11);
-  ReleaseCom(candidate->shared12);
-  ReleaseCom(candidate->motion12);
-  ReleaseCom(candidate->descriptors);
-  *candidate = {};
-}
-
-inline void LogBridgeMotionFailure(
-    DXGI_FORMAT source_format, DXGI_FORMAT transport_format, UINT bind_flags,
-    BridgeMotionTransportMode mode, BridgeMotionTransportStep step,
-    HRESULT hr) {
-  RecordBridgeMotionFailure(static_cast<uint32_t>(transport_format), bind_flags,
-                            step, hr);
-  char message[320];
-  std::snprintf(message, sizeof(message),
-                "D3D11 bridge motion transport attempt failed: mode=%s"
-                " source_fmt=%u transport_fmt=%u bind=0x%X step=%s hr=0x%08X",
-                BridgeMotionModeName(mode),
-                static_cast<uint32_t>(source_format),
-                static_cast<uint32_t>(transport_format), bind_flags,
-                BridgeMotionStepName(step), static_cast<uint32_t>(hr));
-  Log(reshade::log::level::warning, message);
-}
-
-inline HRESULT CheckD3D11BridgeFormat(
-    DXGI_FORMAT format, UINT required_support) {
-  UINT support = 0;
-  const HRESULT hr = bridge.device11_base->CheckFormatSupport(format, &support);
-  if (FAILED(hr)) return hr;
-  if ((support & required_support) != required_support) {
-    return DXGI_ERROR_UNSUPPORTED;
-  }
-  return S_OK;
-}
-
-inline HRESULT CheckD3D12BridgeFormat(
-    DXGI_FORMAT format, UINT required_support1, UINT required_support2) {
-  D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-  support.Format = format;
-  const HRESULT hr = bridge.device12->CheckFeatureSupport(
-      D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
-  if (FAILED(hr)) return hr;
-  if ((support.Support1 & required_support1) != required_support1
-      || (support.Support2 & required_support2) != required_support2) {
-    return DXGI_ERROR_UNSUPPORTED;
-  }
-  return S_OK;
-}
-
-inline HRESULT CompileBridgeMotionShader(const char* source, ID3DBlob** bytecode,
-                                         std::string* compiler_errors) {
-  if (bytecode == nullptr) return E_POINTER;
-  *bytecode = nullptr;
-  if (!renodx::utils::directx::Initialize()
-      || renodx::utils::directx::pD3DCompile == nullptr) {
-    return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-  }
-  ID3DBlob* errors = nullptr;
-  const HRESULT hr = renodx::utils::directx::pD3DCompile(
-      source, std::strlen(source), "DLSS5 Generic D3D11 bridge motion", nullptr,
-      nullptr, "main", "cs_5_0", 0, 0, bytecode, &errors);
-  if (FAILED(hr) && errors != nullptr && compiler_errors != nullptr) {
-    compiler_errors->assign(
-        static_cast<const char*>(errors->GetBufferPointer()),
-        errors->GetBufferSize());
-  }
-  ReleaseCom(errors);
-  if (SUCCEEDED(hr) && *bytecode == nullptr) return E_FAIL;
-  return hr;
-}
-
-inline bool EnsureBridgeMotionConversionPipeline(
-    BridgeSharedTwinFailure* failure) {
-  if (bridge.motion_convert_cs11 != nullptr
-      && bridge.motion_convert_root12 != nullptr
-      && bridge.motion_convert_pso12 != nullptr) {
-    return true;
-  }
-  if (bridge.motion_conversion_pipeline_attempted) {
-    if (failure != nullptr) {
-      failure->step = bridge.motion_conversion_pipeline_failed_step;
-      failure->hr = bridge.motion_conversion_pipeline_hr;
-    }
-    return false;
-  }
-  bridge.motion_conversion_pipeline_attempted = true;
-  BridgeSharedTwinFailure failed{};
-  ID3DBlob* to_transport = nullptr;
-  ID3DBlob* from_transport = nullptr;
-  ID3DBlob* serialized = nullptr;
-  ID3DBlob* errors = nullptr;
-  ID3D11ComputeShader* motion_cs11 = nullptr;
-  ID3D12RootSignature* root12 = nullptr;
-  ID3D12PipelineState* pso12 = nullptr;
-  const auto fail = [&](BridgeMotionTransportStep step, HRESULT hr) {
-    failed.step = step;
-    failed.hr = hr;
-    ReleaseCom(to_transport);
-    ReleaseCom(from_transport);
-    ReleaseCom(serialized);
-    ReleaseCom(errors);
-    ReleaseCom(motion_cs11);
-    ReleaseCom(root12);
-    ReleaseCom(pso12);
-    bridge.motion_conversion_pipeline_attempted =
-        hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED;
-    bridge.motion_conversion_pipeline_failed_step = step;
-    bridge.motion_conversion_pipeline_hr = hr;
-    if (failure != nullptr) *failure = failed;
-    return false;
-  };
-
-  std::string compiler_errors;
-  HRESULT hr = CompileBridgeMotionShader(kBridgeMotionToTransportShader,
-                                         &to_transport, &compiler_errors);
-  if (FAILED(hr) || to_transport == nullptr) {
-    if (!compiler_errors.empty()) {
-      Log(reshade::log::level::warning,
-          "D3D11 bridge motion conversion shader compiler: " + compiler_errors);
-    }
-    return fail(BridgeMotionTransportStep::kD3D11CompileConversionShader,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-  hr = bridge.device11->CreateComputeShader(
-      to_transport->GetBufferPointer(), to_transport->GetBufferSize(), nullptr,
-      &motion_cs11);
-  if (FAILED(hr) || motion_cs11 == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D11CreateConversionShader,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-
-  compiler_errors.clear();
-  hr = CompileBridgeMotionShader(kBridgeMotionFromTransportShader,
-                                 &from_transport, &compiler_errors);
-  if (FAILED(hr) || from_transport == nullptr) {
-    if (!compiler_errors.empty()) {
-      Log(reshade::log::level::warning,
-          "D3D12 bridge motion reconstruction shader compiler: "
-              + compiler_errors);
-    }
-    return fail(BridgeMotionTransportStep::kD3D12CompileReconstructionShader,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-  if (!renodx::utils::directx::Initialize()
-      || renodx::utils::directx::pD3D12SerializeRootSignature == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12SerializeConversionRootSignature,
-                HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND));
-  }
-  D3D12_DESCRIPTOR_RANGE ranges[2]{};
-  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-  ranges[0].NumDescriptors = 1;
-  ranges[0].BaseShaderRegister = 0;
-  ranges[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-  ranges[1].NumDescriptors = 1;
-  ranges[1].BaseShaderRegister = 0;
-  ranges[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-  D3D12_ROOT_PARAMETER parameters[2]{};
-  for (UINT i = 0; i < 2; ++i) {
-    parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[i].DescriptorTable.NumDescriptorRanges = 1;
-    parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
-    parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-  }
-  D3D12_ROOT_SIGNATURE_DESC root_desc{};
-  root_desc.NumParameters = 2;
-  root_desc.pParameters = parameters;
-  hr = renodx::utils::directx::pD3D12SerializeRootSignature(
-      &root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
-  if (FAILED(hr) || serialized == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12SerializeConversionRootSignature,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-  hr = bridge.device12->CreateRootSignature(
-      0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-      IID_PPV_ARGS(&root12));
-  if (FAILED(hr) || root12 == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12CreateConversionRootSignature,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-  D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
-  pso_desc.pRootSignature = root12;
-  pso_desc.CS.pShaderBytecode = from_transport->GetBufferPointer();
-  pso_desc.CS.BytecodeLength = from_transport->GetBufferSize();
-  hr = bridge.device12->CreateComputePipelineState(
-      &pso_desc, IID_PPV_ARGS(&pso12));
-  if (FAILED(hr) || pso12 == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12CreateConversionPipeline,
-                FAILED(hr) ? hr : E_FAIL);
-  }
-  root12->SetName(L"DLSS5 Generic D3D11 bridge motion conversion root signature");
-  pso12->SetName(L"DLSS5 Generic D3D11 bridge motion reconstruction");
-  bridge.motion_convert_cs11 = motion_cs11;
-  bridge.motion_convert_root12 = root12;
-  bridge.motion_convert_pso12 = pso12;
-  ReleaseCom(to_transport);
-  ReleaseCom(from_transport);
-  ReleaseCom(serialized);
-  ReleaseCom(errors);
-  return true;
-}
-
-inline bool TryCreateBridgeMotionCandidate(
-    const D3D11_TEXTURE2D_DESC& source, DXGI_FORMAT transport_format,
-    BridgeMotionTransportMode mode, BridgeMotionCandidate* result,
-    BridgeSharedTwinFailure* failure) {
-  if (result == nullptr) return false;
-  BridgeMotionCandidate candidate{};
-  BridgeSharedTwinFailure failed{};
-  const auto fail = [&](BridgeMotionTransportStep step, HRESULT hr, UINT bind) {
-    failed.step = step;
-    failed.hr = hr;
-    failed.transient_hr = hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED
-                              ? hr
-                              : S_OK;
-    if (failure != nullptr) *failure = failed;
-    LogBridgeMotionFailure(source.Format, transport_format, bind, mode, step,
-                           hr);
-    ReleaseBridgeMotionCandidate(&candidate);
-    return false;
-  };
-
-  if (!EnsureBridgeMotionConversionPipeline(&failed)) {
-    return fail(failed.step, failed.hr, 0);
-  }
-  HRESULT hr = CheckD3D11BridgeFormat(
-      source.Format, D3D11_FORMAT_SUPPORT_TEXTURE2D
-                         | D3D11_FORMAT_SUPPORT_SHADER_LOAD);
-  if (FAILED(hr)) {
-    return fail(BridgeMotionTransportStep::kD3D11CheckSourceFormat, hr, 0);
-  }
-  hr = CheckD3D11BridgeFormat(
-      transport_format, D3D11_FORMAT_SUPPORT_TEXTURE2D
-                            | D3D11_FORMAT_SUPPORT_RENDER_TARGET
-                            | D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
-  if (FAILED(hr)) {
-    return fail(BridgeMotionTransportStep::kD3D11CheckTransportFormat, hr,
-                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-  }
-  hr = CheckD3D12BridgeFormat(
-      transport_format,
-      D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD, 0);
-  if (FAILED(hr)) {
-    return fail(BridgeMotionTransportStep::kD3D12CheckTransportFormat, hr,
-                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-  }
-  hr = CheckD3D12BridgeFormat(
-      DXGI_FORMAT_R32G32_FLOAT,
-      D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
-          | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
-      D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
-  if (FAILED(hr)) {
-    return fail(BridgeMotionTransportStep::kD3D12CheckMotionFormat, hr, 0);
-  }
-
-  D3D11_TEXTURE2D_DESC source_stage = source;
-  source_stage.MipLevels = 1;
-  source_stage.ArraySize = 1;
-  source_stage.SampleDesc.Count = 1;
-  source_stage.SampleDesc.Quality = 0;
-  source_stage.Usage = D3D11_USAGE_DEFAULT;
-  source_stage.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-  source_stage.CPUAccessFlags = 0;
-  source_stage.MiscFlags = 0;
-  hr = bridge.device11->CreateTexture2D(&source_stage, nullptr,
-                                        &candidate.source_stage);
-  if (FAILED(hr) || candidate.source_stage == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D11CreateSourceStage,
-                FAILED(hr) ? hr : E_FAIL, 0);
-  }
-  D3D11_SHADER_RESOURCE_VIEW_DESC source_view{};
-  source_view.Format = source.Format;
-  source_view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-  source_view.Texture2D.MipLevels = 1;
-  hr = bridge.device11->CreateShaderResourceView(
-      candidate.source_stage, &source_view, &candidate.source_srv);
-  if (FAILED(hr) || candidate.source_srv == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D11CreateSourceSrv,
-                FAILED(hr) ? hr : E_FAIL, D3D11_BIND_SHADER_RESOURCE);
-  }
-
-  D3D11_TEXTURE2D_DESC converted = source_stage;
-  converted.Format = transport_format;
-  converted.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-  hr = bridge.device11->CreateTexture2D(&converted, nullptr,
-                                        &candidate.conversion_stage);
-  if (FAILED(hr) || candidate.conversion_stage == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D11CreateConversionStage,
-                FAILED(hr) ? hr : E_FAIL, D3D11_BIND_UNORDERED_ACCESS);
-  }
-  D3D11_UNORDERED_ACCESS_VIEW_DESC conversion_view{};
-  conversion_view.Format = transport_format;
-  conversion_view.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-  hr = bridge.device11->CreateUnorderedAccessView(
-      candidate.conversion_stage, &conversion_view,
-      &candidate.conversion_uav);
-  if (FAILED(hr) || candidate.conversion_uav == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D11CreateConversionUav,
-                FAILED(hr) ? hr : E_FAIL, D3D11_BIND_UNORDERED_ACCESS);
-  }
-
-  constexpr UINT kSharedBinds[] = {
-      D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-      D3D11_BIND_SHADER_RESOURCE,
-  };
-  bool shared = false;
-  HRESULT shared_transient = S_OK;
-  for (UINT bind : kSharedBinds) {
-    BridgeSharedTwinFailure shared_failure{};
-    hr = CreateSharedTwin(source, transport_format, bind,
-                          &candidate.shared11, &candidate.shared12,
-                          &shared_failure);
-    if (SUCCEEDED(hr)) {
-      candidate.shared_bind = bind;
-      shared = true;
-      break;
-    }
-    failed = shared_failure;
-    if (FAILED(shared_failure.transient_hr)) {
-      shared_transient = shared_failure.transient_hr;
-    }
-    LogBridgeMotionFailure(source.Format, transport_format, bind, mode,
-                           shared_failure.step, shared_failure.hr);
-  }
-  if (!shared) {
-    failed.transient_hr = shared_transient;
-    if (failure != nullptr) *failure = failed;
-    ReleaseBridgeMotionCandidate(&candidate);
-    return false;
-  }
-
-  D3D12_RESOURCE_DESC motion_desc{};
-  motion_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-  motion_desc.Width = source.Width;
-  motion_desc.Height = source.Height;
-  motion_desc.DepthOrArraySize = 1;
-  motion_desc.MipLevels = 1;
-  motion_desc.Format = DXGI_FORMAT_R32G32_FLOAT;
-  motion_desc.SampleDesc.Count = 1;
-  motion_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-  motion_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-  const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
-  hr = bridge.device12->CreateCommittedResource(
-      &heap, D3D12_HEAP_FLAG_NONE, &motion_desc,
-      D3D12_RESOURCE_STATE_COMMON, nullptr,
-      IID_PPV_ARGS(&candidate.motion12));
-  if (FAILED(hr) || candidate.motion12 == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12CreateMotionTexture,
-                FAILED(hr) ? hr : E_FAIL, 0);
-  }
-  D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
-  heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-  heap_desc.NumDescriptors = 2;
-  heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-  hr = bridge.device12->CreateDescriptorHeap(
-      &heap_desc, IID_PPV_ARGS(&candidate.descriptors));
-  if (FAILED(hr) || candidate.descriptors == nullptr) {
-    return fail(BridgeMotionTransportStep::kD3D12CreateDescriptorHeap,
-                FAILED(hr) ? hr : E_FAIL, 0);
-  }
-
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu =
-      candidate.descriptors->GetCPUDescriptorHandleForHeapStart();
-  D3D12_SHADER_RESOURCE_VIEW_DESC motion_srv{};
-  motion_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  motion_srv.Format = transport_format;
-  motion_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  motion_srv.Texture2D.MipLevels = 1;
-  bridge.device12->CreateShaderResourceView(candidate.shared12, &motion_srv, cpu);
-  const UINT descriptor_increment = bridge.device12->GetDescriptorHandleIncrementSize(
-      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  candidate.srv_gpu = candidate.descriptors->GetGPUDescriptorHandleForHeapStart();
-  candidate.uav_gpu = candidate.srv_gpu;
-  candidate.uav_gpu.ptr += descriptor_increment;
-  cpu.ptr += descriptor_increment;
-  D3D12_UNORDERED_ACCESS_VIEW_DESC motion_uav{};
-  motion_uav.Format = DXGI_FORMAT_R32G32_FLOAT;
-  motion_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  bridge.device12->CreateUnorderedAccessView(candidate.motion12, nullptr,
-                                              &motion_uav, cpu);
-  *result = candidate;
-  if (failure != nullptr) *failure = {};
-  return true;
-}
-
 // Fault injection for LIFE-11's retry, read once like
 // RENODX_NR_TEST_FAIL_NGX_HOOK: the first <n> surface-set builds fail the way
 // an E_OUTOFMEMORY does.  Caller holds runtime_mutex.
@@ -1223,10 +528,14 @@ inline uint64_t TestBridgeStallValue() {
 // surfaces and insertion point, building (or rebuilding) it on a change;
 // nullptr when the surfaces cannot cross, with `refusal` naming the decline:
 // bridge_format for a refusal latched on the shape, bridge_down while an
-// allocation failure waits out its retry (LIFE-11).
+// allocation failure waits out its retry (LIFE-11).  `at_present` (the
+// Present hook point's stream, whose Output is the back buffer) only names
+// the mode in the build line.
 inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
                                          ID3D11Texture2D* const* textures,
-                                         bool pre, NrDeclineReason* refusal) {
+                                         bool pre,
+                                         bool at_present,
+                                         NrDeclineReason* refusal) {
   using bridge::ResourceKey;
   const auto key = [](ResourceKey k) { return static_cast<size_t>(k); };
   D3D11_TEXTURE2D_DESC descs[bridge::kResourceKeyCount] = {};
@@ -1331,8 +640,6 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
           &set.output11, &set.output12))) {
     failure = "the output format cannot be shared as a UAV twin";
   }
-  const auto motion_preference = static_cast<BridgeMotionTransportPreference>(
-      bridge_motion_transport_preference.load(std::memory_order_relaxed));
   // The guides (and the pre-upscale color twin) are only read as shader
   // resources - and copied into - on either side; try the binds a format is
   // most likely to support first.
@@ -1352,116 +659,14 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
     if (!made) failure = "the input color format cannot be shared";
   }
   if (failure == nullptr) {
-    BeginBridgeMotionDiagnostic(static_cast<uint32_t>(motion.Format));
-    const bool can_convert = motion.Format == DXGI_FORMAT_R32G32_FLOAT;
-    const bool force_conversion =
-        can_convert
-        && (motion_preference == BridgeMotionTransportPreference::kLossless
-            || motion_preference == BridgeMotionTransportPreference::kFp16);
-    bool direct_shared = false;
-    UINT direct_bind = 0;
-    if (!force_conversion) {
-      for (UINT bind : kGuideBinds) {
-        BridgeSharedTwinFailure detail{};
-        const HRESULT hr = CreateSharedTwin(
-            motion, motion.Format, bind, &set.motion11, &set.motion12, &detail);
-        if (created(hr)) {
-          direct_shared = true;
-          direct_bind = bind;
-          break;
-        }
-        LogBridgeMotionFailure(motion.Format, motion.Format, bind,
-                               BridgeMotionTransportMode::kDirect,
-                               detail.step, detail.hr);
+    bool made = false;
+    for (UINT bind : kGuideBinds) {
+      if ((made = created(CreateSharedTwin(motion, motion.Format, bind,
+                                           &set.motion11, &set.motion12)))) {
+        break;
       }
     }
-    if (direct_shared) {
-      set.motion_mode = BridgeMotionTransportMode::kDirect;
-      set.motion_transport_format = motion.Format;
-      SelectBridgeMotionTransport(set.motion_mode,
-                                  static_cast<uint32_t>(motion.Format),
-                                  direct_bind);
-    } else {
-      bool converted = false;
-      BridgeMotionTransportMode selected_mode =
-          BridgeMotionTransportMode::kUnselected;
-      const auto try_transport = [&](DXGI_FORMAT transport_format,
-                                     BridgeMotionTransportMode mode) {
-        BridgeMotionCandidate candidate{};
-        BridgeSharedTwinFailure detail{};
-        if (!TryCreateBridgeMotionCandidate(motion, transport_format, mode,
-                                            &candidate, &detail)) {
-          if (FAILED(detail.transient_hr)) transient = detail.transient_hr;
-          return false;
-        }
-        set.motion_convert = true;
-        set.motion_mode = mode;
-        set.motion_transport_format = transport_format;
-        set.motion11 = candidate.shared11;
-        candidate.shared11 = nullptr;
-        set.motion_source_stage = candidate.source_stage;
-        candidate.source_stage = nullptr;
-        set.motion_source_srv = candidate.source_srv;
-        candidate.source_srv = nullptr;
-        set.motion_conversion_stage = candidate.conversion_stage;
-        candidate.conversion_stage = nullptr;
-        set.motion_conversion_uav = candidate.conversion_uav;
-        candidate.conversion_uav = nullptr;
-        set.motion_transport12 = candidate.shared12;
-        candidate.shared12 = nullptr;
-        set.motion12 = candidate.motion12;
-        candidate.motion12 = nullptr;
-        set.motion_conversion_heap = candidate.descriptors;
-        candidate.descriptors = nullptr;
-        set.motion_conversion_srv = candidate.srv_gpu;
-        set.motion_conversion_uav_gpu = candidate.uav_gpu;
-        direct_bind = candidate.shared_bind;
-        SelectBridgeMotionTransport(mode,
-                                    static_cast<uint32_t>(transport_format),
-                                    candidate.shared_bind);
-        ReleaseBridgeMotionCandidate(&candidate);
-        selected_mode = mode;
-        return true;
-      };
-      if (can_convert && motion_preference != BridgeMotionTransportPreference::kDirect) {
-        if (motion_preference == BridgeMotionTransportPreference::kLossless) {
-          converted = try_transport(
-              DXGI_FORMAT_R32G32B32A32_FLOAT,
-              BridgeMotionTransportMode::kLosslessRgba32f);
-        } else if (motion_preference == BridgeMotionTransportPreference::kFp16) {
-          converted = try_transport(
-              DXGI_FORMAT_R16G16B16A16_FLOAT,
-              BridgeMotionTransportMode::kReducedRgba16f);
-        } else {
-          converted = try_transport(
-              DXGI_FORMAT_R32G32B32A32_FLOAT,
-              BridgeMotionTransportMode::kLosslessRgba32f);
-          if (!converted) {
-            converted = try_transport(
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                BridgeMotionTransportMode::kReducedRgba16f);
-          }
-        }
-      }
-      if (!converted) {
-        failure = can_convert
-                      ? motion_preference == BridgeMotionTransportPreference::kDirect
-                            ? "the direct motion-vector format cannot be shared"
-                            : "no selected cross-API motion transport is available"
-                      : "the motion-vector format cannot be shared";
-      } else {
-        char motion_transport_line[256];
-        std::snprintf(
-            motion_transport_line, sizeof(motion_transport_line),
-            "D3D11 bridge motion transport selected: mode=%s source_fmt=%u"
-            " transport_fmt=%u bind=0x%X",
-            BridgeMotionModeName(selected_mode),
-            static_cast<uint32_t>(motion.Format),
-            static_cast<uint32_t>(set.motion_transport_format), direct_bind);
-        Log(reshade::log::level::info,
-            motion_transport_line);
-      }
-    }
+    if (!made) failure = "the motion-vector format cannot be shared";
   }
   if (failure == nullptr && (depth.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0) {
     // A depth-stencil surface: copy into a private stage of the same
@@ -1591,8 +796,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
     return nullptr;
   }
   for (ID3D12Resource* shared :
-       {pre ? set.color12 : set.output12, set.motion12, set.motion_transport12,
-        set.depth12, set.exposure12}) {
+       {pre ? set.color12 : set.output12, set.motion12, set.depth12, set.exposure12}) {
     if (shared == nullptr) continue;
     const D3D12_RESOURCE_DESC desc = shared->GetDesc();
     set.bytes += bridge.device12->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
@@ -1606,10 +810,10 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
           + ", motion " + DescribeSurface(motion) + ", depth "
           + DescribeSurface(depth)
           + (set.depth_convert ? " (converted to R32_FLOAT)" : " (copied)")
-          + ", motion transport=" + BridgeMotionModeName(set.motion_mode)
           + exposure_note
           + ", " + std::to_string((set.bytes + (1u << 20) - 1) >> 20)
-          + " MiB shared, mode=" + (pre ? "pre" : "after")
+          + " MiB shared, mode="
+          + (pre ? "pre" : at_present ? "present" : "after")
           + (attempts != 0 ? ", after " + std::to_string(attempts)
                                  + " failed allocation attempt(s)"
                            : ""));
@@ -1620,7 +824,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
 // Bring-up, watchdog, teardown
 // ---------------------------------------------------------------------------
 
-inline void PreloadNrRuntime();
+inline void PreloadNrRuntime(ID3D12Device* device);
 
 struct BridgeWatchdogParams {
   ID3D12Fence* in = nullptr;
@@ -1654,7 +858,10 @@ inline DWORD WINAPI BridgeWatchdogMain(void* raw) {
     Sleep(50);
     const uint64_t done = params->done->GetCompletedValue();
     if (done == UINT64_MAX) {
+      // No log from this thread (it can outlive ReShade's log export); the
+      // mark reaches a crash line even when no evaluate follows to log it.
       bridge_device_removed.store(true, std::memory_order_release);
+      lastgasp::Mark("bridge:device-removed");
       break;
     }
     const uint64_t submitted =
@@ -1695,6 +902,64 @@ inline DWORD WINAPI BridgeWatchdogMain(void* raw) {
   FreeLibraryAndExitThread(module, 0);
 }
 
+// The lock order on the Direct3D 11 route (TIME-04):
+//
+//   ReShade's swapchain lock -> the game device's critical section
+//   (ID3D11Multithread) -> runtime_mutex
+//
+// ReShade takes the first two around every D3D11 present, init and reset
+// (dxgi_swapchain.cpp unique_direct3d_device_lock: SetMultithreadProtected
+// (TRUE), then Enter), and the handlers it calls there - OnPresent's
+// lifecycle tick, the destroy_swapchain teardown - take runtime_mutex.  So no
+// thread may wait for the critical section while it holds runtime_mutex: a
+// context call under runtime_mutex waits for it whenever protection is on,
+// and ReShade turns it on for every present.  Before rc11 the bridge copied,
+// signalled, flushed and waited on the immediate context under runtime_mutex,
+// and a present or swapchain release on another thread deadlocked against
+// it.  Every bridge path that calls into the game's D3D11 device under
+// runtime_mutex (including guide capture and neutral Present guides) enters
+// the critical section FIRST, before the NGX turn, through this scope.
+//
+// Enter takes the section whether or not protection is on - measured on the
+// RTX 5090 / Windows 11 26100 host: with protection off, a second thread's
+// Enter, plain or ReShade's SetMultithreadProtected(TRUE) + Enter, waited
+// the full 300 ms a first thread held it - so the order holds for games that
+// never turn protection on.  The section is recursive, so a present or
+// teardown thread that already holds it re-enters. Holds its own reference:
+// a context supplied by the caller is queried directly, and paths without a
+// context snapshot the bridge's reference under runtime_mutex before Enter.
+// ReleaseBridgeObjects may then drop the bridge's while a waiter is inside
+// Enter without racing the acquisition of that reference.
+class BridgeDeviceLock {
+ public:
+  BridgeDeviceLock() noexcept {
+    if (!bridge_device_live.load(std::memory_order_acquire)) return;
+    {
+      RuntimeLock lock(runtime_mutex);
+      multithread_ = bridge.multithread;
+      if (multithread_ != nullptr) multithread_->AddRef();
+    }
+    if (multithread_ != nullptr) multithread_->Enter();
+  }
+  explicit BridgeDeviceLock(ID3D11DeviceContext* context) noexcept {
+    if (context == nullptr) return;
+    renodx::utils::directx::NativeFromReShadeProxy(&context);
+    context->QueryInterface(IID_PPV_ARGS(&multithread_));
+    if (multithread_ == nullptr) return;
+    multithread_->Enter();
+  }
+  ~BridgeDeviceLock() noexcept {
+    if (multithread_ == nullptr) return;
+    multithread_->Leave();
+    multithread_->Release();
+  }
+  BridgeDeviceLock(const BridgeDeviceLock&) = delete;
+  BridgeDeviceLock& operator=(const BridgeDeviceLock&) = delete;
+
+ private:
+  ID3D11Multithread* multithread_ = nullptr;
+};
+
 // Destroys whatever the bring-up or the session created.  The caller made
 // sure the GPU is done with it (DrainBridgeQueue) or never used it.  The
 // ReShade proxy goes last, flagged, so its destroy_device is not taken for
@@ -1712,12 +977,12 @@ inline void ReleaseBridgeObjects() {
   ReleaseCom(bridge.fence_out12);
   ReleaseCom(bridge.fence_done12);
   ReleaseCom(bridge.depth_cs);
-  ReleaseCom(bridge.motion_convert_cs11);
-  ReleaseCom(bridge.motion_convert_root12);
-  ReleaseCom(bridge.motion_convert_pso12);
-  bridge.motion_conversion_pipeline_attempted = false;
-  bridge.motion_conversion_pipeline_failed_step = BridgeMotionTransportStep::kNone;
-  bridge.motion_conversion_pipeline_hr = S_OK;
+  ID3D11Multithread* multithread = nullptr;
+  {
+    RuntimeLock lock(runtime_mutex);
+    multithread = std::exchange(bridge.multithread, nullptr);
+  }
+  ReleaseCom(multithread);
   ReleaseCom(bridge.context11);
   ReleaseCom(bridge.device11);
   ReleaseCom(bridge.device11_base);
@@ -1752,8 +1017,10 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
                                          : NrDeclineReason::kBridgeDown;
   }
   // The runtime first: with no signed runtime there is nothing to bridge
-  // to, and no reason to create a device.
-  PreloadNrRuntime();
+  // to, and no reason to create a device.  That also means no D3D12 device
+  // exists to derive the requirements' GPU identity from, so it stays
+  // "unknown" on the D3D11 route.
+  PreloadNrRuntime(nullptr);
   {
     RuntimeLock lock(runtime_mutex);
     if (direct_load_state == DirectLoadState::Failed) {
@@ -1776,15 +1043,6 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
                    IID_PPV_ARGS(&bridge.device11)))) {
       return "ID3D11Device5";
     }
-    D3D11_FEATURE_DATA_D3D11_OPTIONS5 shared_options{};
-    const HRESULT shared_tier_hr = bridge.device11_base->CheckFeatureSupport(
-        D3D11_FEATURE_D3D11_OPTIONS5, &shared_options,
-        sizeof(shared_options));
-    RecordBridgeMotionSharedResourceTier(
-        SUCCEEDED(shared_tier_hr)
-            ? static_cast<uint32_t>(shared_options.SharedResourceTier)
-            : 0u,
-        shared_tier_hr);
     IDXGIDevice* dxgi = nullptr;
     if (FAILED(hr = bridge.device11_base->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
       return "IDXGIDevice";
@@ -1910,6 +1168,15 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
   InstallQueueCompletionHooks(bridge.queue);
   const bool depth_conversion = SUCCEEDED(bridge.device11->CreateComputeShader(
       __bridge_depth.data(), __bridge_depth.size(), nullptr, &bridge.depth_cs));
+  // BridgeDeviceLock's critical section.  Every D3D11.4 runtime exposes it;
+  // without it the bridge keeps the pre-rc11 lock order, and says so.
+  ID3D11Multithread* multithread = nullptr;
+  if (FAILED(bridge.context11->QueryInterface(IID_PPV_ARGS(&multithread)))) {
+    Log(reshade::log::level::warning,
+        "D3D11 bridge: the device exposes no ID3D11Multithread, so a present"
+        " or swapchain release on another thread can deadlock against a"
+        " bridged evaluate");
+  }
   // The NR feature is created through the signed runtime on this device: the
   // NGX core in this process was initialized for the game's D3D11 device.
   bridge_force_snippet.store(true, std::memory_order_release);
@@ -1918,6 +1185,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
   ReleaseCom(adapter);
   {
     RuntimeLock lock(runtime_mutex);
+    bridge.multithread = multithread;
     bridge_attempts = 0;
     bridge_next_attempt_present = 0;
   }
@@ -1927,18 +1195,6 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
   bridge_device_live.store(true, std::memory_order_release);
   bridge_ever_live.store(true, std::memory_order_relaxed);
   bridge_state.store(BridgeState::kUp, std::memory_order_release);
-  const HRESULT shared_tier_hr = static_cast<HRESULT>(
-      bridge_motion_shared_resource_tier_hresult.load(std::memory_order_relaxed));
-  const uint32_t shared_tier =
-      bridge_motion_shared_resource_tier.load(std::memory_order_relaxed);
-  char shared_tier_text[48] = {};
-  if (SUCCEEDED(shared_tier_hr)) {
-    std::snprintf(shared_tier_text, sizeof(shared_tier_text), "%u", shared_tier);
-  } else {
-    std::snprintf(shared_tier_text, sizeof(shared_tier_text),
-                  "unknown (query hr=0x%08X)",
-                  static_cast<uint32_t>(shared_tier_hr));
-  }
   Log(reshade::log::level::info,
       "D3D11 bridge up: a private Direct3D 12 device on "
           + NarrowPath(adapter_desc.Description)
@@ -1947,40 +1203,43 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
           + (depth_conversion ? "available" : "UNAVAILABLE (depth-stencil"
                                               " surfaces decline as"
                                               " bridge_format)")
-          + ", D3D11 shared-resource tier "
-          + shared_tier_text
           + "; Neural Rendering runs "
-          + (nr_before_upscale.load() ? "before" : "after")
-          + " the game's own DLSS upscale (NRPreUpscale)");
+          + (hook_point.load() == kHookPresent
+                 ? "on the back buffer at the present (NRHookPoint=2)"
+                 : std::string(nr_before_upscale.load() ? "before" : "after")
+                       + " the game's own DLSS upscale (NRHookPoint)"));
   return kBridgeReady;
 }
 
 // Shutdown, before NR state is released: every submission must be off the
 // GPU before its worksets and features go.  Bounded, like every teardown
 // wait; a queue that never drains gets its fences CPU-signalled so no D3D11
-// wait can outlive this.
-inline void DrainBridgeQueue() {
+// wait can outlive this.  Returns whether every submission is proven off the
+// GPU: when not, Shutdown keeps all NR state (v8, TIME-12; until then it was
+// released anyway, under a queue that could still run it).
+inline bool DrainBridgeQueue() {
   if (!bridge_device_live.load(std::memory_order_acquire)
       || bridge.fence_done12 == nullptr) {
-    return;
+    return true;
   }
   const uint64_t target = bridge_submitted_value.load(std::memory_order_acquire);
-  if (bridge.fence_done12->GetCompletedValue() >= target) return;
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (event == nullptr) return;
-  if (SUCCEEDED(bridge.fence_done12->SetEventOnCompletion(target, event))
-      && WaitForSingleObject(event, 5000) == WAIT_TIMEOUT) {
-    bridge.fence_in12->Signal(target);
-    bridge.fence_out12->Signal(target);
-    const bool drained = WaitForSingleObject(event, 1000) == WAIT_OBJECT_0;
-    Log(reshade::log::level::warning,
-        std::string("D3D11 bridge: the Direct3D 12 queue had not drained 5 s"
-                    " into teardown; its fences were CPU-signalled")
-            + (drained ? " and it drained"
-                       : " and it still has not drained; its objects are"
-                         " released anyway"));
+  if (bridge.fence_done12->GetCompletedValue() >= target) return true;
+  if (HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+    if (SUCCEEDED(bridge.fence_done12->SetEventOnCompletion(target, event))
+        && WaitForSingleObject(event, 5000) == WAIT_TIMEOUT) {
+      bridge.fence_in12->Signal(target);
+      bridge.fence_out12->Signal(target);
+      const bool drained = WaitForSingleObject(event, 1000) == WAIT_OBJECT_0;
+      Log(reshade::log::level::warning,
+          std::string("D3D11 bridge: the Direct3D 12 queue had not drained 5 s"
+                      " into teardown; its fences were CPU-signalled")
+              + (drained ? " and it drained"
+                         : " and it still has not drained; its objects and NR"
+                           " state are kept"));
+    }
+    CloseHandle(event);
   }
-  CloseHandle(event);
+  return bridge.fence_done12->GetCompletedValue() >= target;
 }
 
 // Shutdown, after NR state and the runtime are gone.  Re-armable: the next
@@ -1993,11 +1252,15 @@ inline void ReleaseBridge() {
     CloseHandle(bridge.watchdog);
     bridge.watchdog = nullptr;
   }
+  // Also what makes RunBridge's re-check after its own BridgeDeviceLock
+  // exact: the objects go while the section is held.
+  const BridgeDeviceLock device_lock;
   {
     RuntimeLock lock(runtime_mutex);
     for (auto& [_, set] : bridge_sets) RetireBridgeSet(std::move(set));
     bridge_sets.clear();
-    // DrainBridgeQueue proved (or forced) completion of every submission.
+    // DrainBridgeQueue proved completion of every submission (Shutdown
+    // releases nothing when it did not).
     DrainBridgeRetired(UINT64_MAX);
   }
   if (bridge.fence_out12 != nullptr) {
@@ -2034,13 +1297,21 @@ inline void ReleaseBridge() {
 // decline here, or the pipeline's own (success included).  A handshake step
 // that fails after the pipeline has named it is counted in bridge[skew=]
 // instead - one terminal per evaluate is what keeps the funnel a partition.
-inline void RunBridge(ID3D11DeviceContext* context,
+//
+// `present` non-null: the Present hook point's frame (present_path.hpp
+// RunPresentPath), after upscaling, with the path's own block standing in
+// for the game's (Color = Output = the back buffer) and the path's own
+// stream handle.  True when NR's result was queued back into the game's
+// surface (the Output copy, or the Color redirect before upscaling).
+inline bool RunBridge(ID3D11DeviceContext* context,
                       const NVSDK_NGX_Handle* handle,
                       const NVSDK_NGX_Parameter* parameters,
-                      bridge::ScopedD3D11Redirect* redirect) {
+                      bridge::ScopedD3D11Redirect* redirect,
+                      const PresentTarget* present = nullptr) {
   using bridge::ResourceKey;
   const bool pre = redirect != nullptr;
   bool named = false;
+  bool delivered = false;
   const auto name = [&named](NrDeclineReason reason) {
     CountNrDecline(reason);
     named = true;
@@ -2068,7 +1339,8 @@ inline void RunBridge(ID3D11DeviceContext* context,
         return;
       }
     }
-    ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
+    // The DLSS hint's evidence: a game's DLSS, not the present's own block.
+    if (present == nullptr) ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
     ID3D11Resource* resources[bridge::kResourceKeyCount] = {};
     ID3D11Texture2D* textures[bridge::kResourceKeyCount] = {};
     for (size_t i = 0; i < bridge::kResourceKeyCount; ++i) {
@@ -2083,6 +1355,10 @@ inline void RunBridge(ID3D11DeviceContext* context,
     if (textures[at(ResourceKey::kColor)] == nullptr) {
       name(NrDeclineReason::kNgxNotDlssEvaluation);
       return;
+    }
+    // Present MVs are counted by the ProcessInline(PreSR) call below.
+    if (resources[at(ResourceKey::kMotionVectors)] == nullptr) {
+      CountMotionPresence(false);
     }
     if (resources[at(ResourceKey::kOutput)] == nullptr
         || resources[at(ResourceKey::kMotionVectors)] == nullptr
@@ -2125,18 +1401,29 @@ inline void RunBridge(ID3D11DeviceContext* context,
     }
     ID3D11DeviceContext* native = context;
     renodx::utils::directx::NativeFromReShadeProxy(&native);
+    // The device section, NGX turn, then runtime_mutex, held to the end:
+    // the copies, Signal, Flush, Wait and copy-back below all run on the
+    // game's immediate context.  A present or teardown that held the section
+    // first ran to completion meanwhile, so everything is checked under both.
+    const BridgeDeviceLock device_lock(context);
+    const ngx_serial::Call ngx_turn;
+    RuntimeLock lock(runtime_mutex);
     if (native != bridge.context_native) {
       decline(NrDeclineReason::kBridgeDown,
-              "DLSS was evaluated on a second D3D11 immediate context; the"
-              " bridge serves the first one");
+              bridge.context_native == nullptr
+                  ? "the Direct3D 11 bridge was released while this evaluate"
+                    " waited for the device"
+                  : "DLSS was evaluated on a second D3D11 immediate context;"
+                    " the bridge serves the first one");
       return;
     }
-
-    RuntimeLock lock(runtime_mutex);
     const uint64_t done = bridge.fence_done12->GetCompletedValue();
     if (done == UINT64_MAX
         || bridge_device_removed.load(std::memory_order_acquire)) {
-      MarkBridgeLost("the private Direct3D 12 device was removed");
+      char why[96];
+      snprintf(why, sizeof(why), "the private Direct3D 12 device was removed (reason 0x%08lx)",
+               static_cast<unsigned long>(bridge.device12->GetDeviceRemovedReason()));
+      MarkBridgeLost(why);
     } else if (bridge_trip_burst.load(std::memory_order_acquire)) {
       MarkBridgeLost("the watchdog released three stalled Direct3D 12"
                      " submissions within 60 s");
@@ -2170,7 +1457,8 @@ inline void RunBridge(ID3D11DeviceContext* context,
       return;
     }
     NrDeclineReason refusal = NrDeclineReason::kBridgeFormat;
-    BridgeSurfaceSet* const set = EnsureBridgeSet(handle, textures, pre, &refusal);
+    BridgeSurfaceSet* const set =
+        EnsureBridgeSet(handle, textures, pre, present != nullptr, &refusal);
     if (set == nullptr) {
       decline(refusal,
               refusal == NrDeclineReason::kBridgeFormat
@@ -2204,32 +1492,8 @@ inline void RunBridge(ID3D11DeviceContext* context,
       // Shared resources arrive in COMMON and must leave in it: the D3D11
       // side reads and writes them between submissions.
       Transition(slot.list, nr_twin, D3D12_RESOURCE_STATE_COMMON, nr_twin_state);
-      if (set->motion_convert) {
-        Transition(slot.list, set->motion_transport12,
-                   D3D12_RESOURCE_STATE_COMMON,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(slot.list, set->motion12, D3D12_RESOURCE_STATE_COMMON,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        ID3D12DescriptorHeap* const heaps[] = {set->motion_conversion_heap};
-        slot.list->SetDescriptorHeaps(1, heaps);
-        slot.list->SetComputeRootSignature(bridge.motion_convert_root12);
-        slot.list->SetPipelineState(bridge.motion_convert_pso12);
-        slot.list->SetComputeRootDescriptorTable(0, set->motion_conversion_srv);
-        slot.list->SetComputeRootDescriptorTable(1, set->motion_conversion_uav_gpu);
-        const D3D11_TEXTURE2D_DESC& motion_desc =
-            set->descs[at(ResourceKey::kMotionVectors)];
-        slot.list->Dispatch((motion_desc.Width + 7) / 8,
-                            (motion_desc.Height + 7) / 8, 1);
-        Transition(slot.list, set->motion12,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(slot.list, set->motion_transport12,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_COMMON);
-      } else {
-        Transition(slot.list, set->motion12, D3D12_RESOURCE_STATE_COMMON,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      }
+      Transition(slot.list, set->motion12, D3D12_RESOURCE_STATE_COMMON,
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       Transition(slot.list, set->depth12, D3D12_RESOURCE_STATE_COMMON,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       if (set->exposure12 != nullptr) {
@@ -2262,7 +1526,12 @@ inline void RunBridge(ID3D11DeviceContext* context,
                      nr_twin_state);
         }
       } else {
-        ProcessInline(slot.list, handle, &view, &touched);
+        // At the present the back buffer's twin rests where a DLSS output's
+        // does, not in PRESENT.
+        PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
+        at_present.output_state = nr_twin_state;
+        ProcessInline(slot.list, handle, &view, &touched,
+                      present != nullptr ? &at_present : nullptr);
       }
       RecordInjectionCpu(started_ns);
       Transition(slot.list, nr_twin, nr_twin_state, D3D12_RESOURCE_STATE_COMMON);
@@ -2286,15 +1555,9 @@ inline void RunBridge(ID3D11DeviceContext* context,
     }
 
     ID3D11DeviceContext4* const ctx = bridge.context11;
-    if (set->motion_convert) {
-      ctx->CopySubresourceRegion(
-          set->motion_source_stage, 0, 0, 0, 0,
-          textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
-    } else {
-      ctx->CopySubresourceRegion(set->motion11, 0, 0, 0, 0,
-                                 textures[at(ResourceKey::kMotionVectors)], 0,
-                                 nullptr);
-    }
+    ctx->CopySubresourceRegion(set->motion11, 0, 0, 0, 0,
+                               textures[at(ResourceKey::kMotionVectors)], 0,
+                               nullptr);
     if (set->exposure11 != nullptr) {
       ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
                                  textures[at(ResourceKey::kExposureTexture)], 0,
@@ -2303,8 +1566,6 @@ inline void RunBridge(ID3D11DeviceContext* context,
     if (set->depth_convert) {
       ctx->CopySubresourceRegion(set->depth_stage, 0, 0, 0, 0,
                                  textures[at(ResourceKey::kDepth)], 0, nullptr);
-    }
-    if (set->motion_convert || set->depth_convert) {
       // The only compute state the pass touches is the shader, SRV 0 and
       // UAV 0; all three go back exactly (the shader with its class
       // instances, the UAV with its counter untouched).
@@ -2316,30 +1577,12 @@ inline void RunBridge(ID3D11DeviceContext* context,
       ctx->CSGetShader(&saved_shader, saved_instances, &saved_instance_count);
       ctx->CSGetShaderResources(0, 1, &saved_srv);
       ctx->CSGetUnorderedAccessViews(0, 1, &saved_uav);
+      ctx->CSSetShader(bridge.depth_cs, nullptr, 0);
+      ctx->CSSetShaderResources(0, 1, &set->depth_srv);
+      ctx->CSSetUnorderedAccessViews(0, 1, &set->depth_uav, nullptr);
+      const D3D11_TEXTURE2D_DESC& depth = set->descs[at(ResourceKey::kDepth)];
+      ctx->Dispatch((depth.Width + 7) / 8, (depth.Height + 7) / 8, 1);
       const UINT keep_counter = static_cast<UINT>(-1);
-      if (set->motion_convert) {
-        ctx->CSSetShader(bridge.motion_convert_cs11, nullptr, 0);
-        ctx->CSSetShaderResources(0, 1, &set->motion_source_srv);
-        ctx->CSSetUnorderedAccessViews(0, 1, &set->motion_conversion_uav,
-                                       nullptr);
-        const D3D11_TEXTURE2D_DESC& motion_desc =
-            set->descs[at(ResourceKey::kMotionVectors)];
-        ctx->Dispatch((motion_desc.Width + 7) / 8,
-                      (motion_desc.Height + 7) / 8, 1);
-        ID3D11ShaderResourceView* const null_srv = nullptr;
-        ID3D11UnorderedAccessView* const null_uav = nullptr;
-        ctx->CSSetUnorderedAccessViews(0, 1, &null_uav, &keep_counter);
-        ctx->CSSetShaderResources(0, 1, &null_srv);
-        ctx->CopyResource(set->motion11, set->motion_conversion_stage);
-      }
-      if (set->depth_convert) {
-        ctx->CSSetShader(bridge.depth_cs, nullptr, 0);
-        ctx->CSSetShaderResources(0, 1, &set->depth_srv);
-        ctx->CSSetUnorderedAccessViews(0, 1, &set->depth_uav, nullptr);
-        const D3D11_TEXTURE2D_DESC& depth =
-            set->descs[at(ResourceKey::kDepth)];
-        ctx->Dispatch((depth.Width + 7) / 8, (depth.Height + 7) / 8, 1);
-      }
       ctx->CSSetUnorderedAccessViews(0, 1, &saved_uav, &keep_counter);
       ctx->CSSetShaderResources(0, 1, &saved_srv);
       ctx->CSSetShader(saved_shader, saved_instances, saved_instance_count);
@@ -2349,8 +1592,7 @@ inline void RunBridge(ID3D11DeviceContext* context,
       for (UINT i = 0; i < saved_instance_count && i < 256; ++i) {
         ReleaseCom(saved_instances[i]);
       }
-    }
-    if (!set->depth_convert) {
+    } else {
       ctx->CopySubresourceRegion(set->depth11, 0, 0, 0, 0,
                                  textures[at(ResourceKey::kDepth)], 0, nullptr);
     }
@@ -2389,7 +1631,9 @@ inline void RunBridge(ID3D11DeviceContext* context,
     bridge_submitted_value.store(value, std::memory_order_release);
     if (!submitted) {
       bridge.fence_out12->Signal(value);
-      bridge.fence_done12->Signal(value);
+      // ExecuteCommandLists may already have issued the work before a queue
+      // Signal failed. Only the GPU may advance `done`: inventing completion
+      // here lets retirement free surfaces that the failed submission reaches.
       bridge_skew.fetch_add(1, std::memory_order_relaxed);
       MarkBridgeLost("a Direct3D 12 queue operation failed");
       return;
@@ -2401,13 +1645,16 @@ inline void RunBridge(ID3D11DeviceContext* context,
     bridge_waits11.fetch_add(1, std::memory_order_relaxed);
     if (!pre) {
       ctx->CopySubresourceRegion(output, 0, 0, 0, 0, set->output11, 0, nullptr);
+      delivered = true;
     } else if (swapped) {
       // The wait above orders the game's DLSS read of the twin after NR's
       // write; the game's own Color is never written.
       redirect->Point(parameters, NVSDK_NGX_Parameter_Color, set->color11);
+      delivered = true;
     }
   });
   if (!named) CountNrDecline(NrDeclineReason::kBridgeDown);
+  return delivered;
 }
 
 // ---------------------------------------------------------------------------
@@ -2425,7 +1672,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
                                       const NVSDK_NGX_Parameter* parameters,
                                       Real&& real) {
   CallbackScope callback_scope;
-  const Ngx11Nesting nesting;
+  const NgxNesting nesting(&ngx11_call_depth);
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) return real();
   // A-1: the bridge calls GetType on the context and unwraps it.
   if (!NgxFirstArgumentUsable(context, entry, slot, kD3D11ContextVtableBytes,
@@ -2435,7 +1682,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     CountNrDecline(NrDeclineReason::kImplausibleArgument);
     return real();
   }
+  // The game's NGX call takes its serial turn inside real(). The device
+  // section must precede that turn. Keep it scoped to the call so loader
+  // priming and bridge bring-up below still run outside every lock.
+  const auto call_real = [&] {
+    const BridgeDeviceLock device_lock(context);
+    return real();
+  };
   const EvaluateChainScope chain_scope;
+  const screenshot::EvaluationScope capture_scope;
   // Counted in `seen` from here until this evaluate names its terminal.
   const EvaluateInFlightScope in_flight(true);
   ++intercepted_evaluations;
@@ -2455,12 +1710,12 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     // game's evaluate reads NR's result through the redirected Color key
     // until `redirect` goes out of scope - after real() returned.  A game
     // evaluate that fails after it is not counted a second time.
-    PrimeNgxLoaderSymbols();
+    PrimeNgxLoaderSymbols(nullptr);  // D3D11 route: no D3D12 device to derive identity from
     bridge::ScopedD3D11Redirect redirect;
     RunBridge(context, handle, parameters, &redirect);
-    return real();
+    return call_real();
   }
-  const NVSDK_NGX_Result result = real();
+  const NVSDK_NGX_Result result = call_real();
   if (NVSDK_NGX_FAILED(result)) {
     CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
     return result;
@@ -2478,7 +1733,25 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     CountNrDecline(NrDeclineReason::kForeignNr);
     return result;
   }
-  PrimeNgxLoaderSymbols();
+  // The Present hook point: this evaluate lends NR its guides and NR runs at
+  // the present (present_path.hpp).  When the present path cannot serve
+  // (starved presents, an unusable swapchain) the bridge below runs the
+  // Upscaled hook point.
+  if (PresentHookServes()) {
+    const BridgeDeviceLock device_lock(context);
+    RuntimeLock lock(runtime_mutex);
+    if (!RegisteredDlssEvaluate(handle)) {
+      CountNrDecline(NrDeclineReason::kNgxNotDlssEvaluation);
+      return result;
+    }
+    if (PresentTakesEvaluate()) {
+      ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
+      GuardHook([&] { CapturePresentGuides11(context, handle, parameters); });
+      CountNrDecline(NrDeclineReason::kPresentHook);
+      return result;
+    }
+  }
+  PrimeNgxLoaderSymbols(nullptr);  // D3D11 route: no D3D12 device to derive identity from
   RunBridge(context, handle, parameters, nullptr);
   return result;
 }
@@ -2495,10 +1768,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
     NVSDK_NGX_Parameter* parameters,
     NVSDK_NGX_Handle** output_handle) {
   ngx11_entry_create[Slot].fetch_add(1, std::memory_order_relaxed);
-  const auto real = reinterpret_cast<Ngx11CreateFn>(ngx11_slot_real[Slot].create);
+  // Every pass-through takes its NGX turn (ngx_serial.hpp).
+  const auto real =
+      ngx_serial::Serialized(reinterpret_cast<Ngx11CreateFn>(ngx11_slot_real[Slot].create));
   CallbackScope callback_scope;
-  const Ngx11Nesting nesting;
+  const NgxNesting nesting(&ngx11_call_depth);
   if (!callback_scope || !nesting.outermost || InsideDirectCall()) {
+    return real(context, feature, parameters, output_handle);
+  }
+  if (!NgxFirstArgumentUsable(context, "create (D3D11)", Slot,
+                             kD3D11ContextVtableBytes, ngx11_slot_noncore)) {
     return real(context, feature, parameters, output_handle);
   }
   ++intercepted_creates;
@@ -2511,7 +1790,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
             + std::to_string(static_cast<int>(feature)) + " ("
             + SourceFeatureName(feature) + "), slot=" + std::to_string(Slot));
   }
-  const NVSDK_NGX_Result result = real(context, feature, parameters, output_handle);
+  const NVSDK_NGX_Result result = [&] {
+    const BridgeDeviceLock device_lock(context);
+    return real(context, feature, parameters, output_handle);
+  }();
   if (id_bit != 0
       && (logged_create11_result_ids.fetch_or(id_bit) & id_bit) == 0) {
     std::ostringstream result_text;
@@ -2544,8 +1826,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeature11Slot(
     const NVSDK_NGX_Parameter* parameters,
     PFN_NVSDK_NGX_ProgressCallback callback) {
   ngx11_entry_evaluate[Slot].fetch_add(1, std::memory_order_relaxed);
-  const auto real =
-      reinterpret_cast<Ngx11EvaluateFn>(ngx11_slot_real[Slot].evaluate);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<Ngx11EvaluateFn>(ngx11_slot_real[Slot].evaluate));
   return Ngx11Evaluate(Slot, "evaluate (D3D11)", context, handle, parameters,
                        [&] { return real(context, handle, parameters, callback); });
 }
@@ -2557,8 +1839,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeature11CSlot(
     const NVSDK_NGX_Parameter* parameters,
     PFN_NVSDK_NGX_ProgressCallback_C callback) {
   ngx11_entry_evaluate_c[Slot].fetch_add(1, std::memory_order_relaxed);
-  const auto real =
-      reinterpret_cast<Ngx11EvaluateCFn>(ngx11_slot_real[Slot].evaluate_c);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<Ngx11EvaluateCFn>(ngx11_slot_real[Slot].evaluate_c));
   return Ngx11Evaluate(Slot, "evaluate_c (D3D11)", context, handle, parameters,
                        [&] { return real(context, handle, parameters, callback); });
 }
@@ -2567,13 +1849,16 @@ template <int Slot>
 inline NVSDK_NGX_Result NVSDK_CONV HookedReleaseFeature11Slot(
     NVSDK_NGX_Handle* handle) {
   ngx11_entry_release[Slot].fetch_add(1, std::memory_order_relaxed);
-  const auto real =
-      reinterpret_cast<Ngx11ReleaseFn>(ngx11_slot_real[Slot].release);
+  const auto real = ngx_serial::Serialized(
+      reinterpret_cast<Ngx11ReleaseFn>(ngx11_slot_real[Slot].release));
   CallbackScope callback_scope;
-  const Ngx11Nesting nesting;
+  const NgxNesting nesting(&ngx11_call_depth);
+  std::optional<BridgeDeviceLock> device_lock;
   if (callback_scope && nesting.outermost && !InsideDirectCall()) {
     // Retire, never free: the stream's last bridged submission may still be
-    // on the GPU (the done fence decides).
+    // on the GPU (the done fence decides).  The set's D3D11 twins are
+    // released here, so the device section comes first (BridgeDeviceLock).
+    device_lock.emplace();
     RuntimeLock lock(runtime_mutex);
     ForgetSourceHandleLocked(handle);
     RetireBridgeSetLocked(handle);
@@ -2606,39 +1891,49 @@ inline Ngx11ReleaseFn const kNgx11ReleaseWrappers[kMaxNgxSlots] = {
     HookedReleaseFeature11Slot<6>, HookedReleaseFeature11Slot<7>,
 };
 
-inline std::vector<renodx::utils::vtable::HookItem> MakeNgx11HookItems(int slot) {
-  return {
+inline NgxSlotHooks MakeNgx11HookItems(int slot) {
+  return {{
       {"NVSDK_NGX_D3D11_CreateFeature",
        reinterpret_cast<void**>(&ngx11_slot_real[slot].create),
-       reinterpret_cast<void*>(kNgx11CreateWrappers[slot])},
+       reinterpret_cast<void*>(kNgx11CreateWrappers[slot]),
+       &ngx11_slot_guard[slot].records[0]},
       {"NVSDK_NGX_D3D11_EvaluateFeature",
        reinterpret_cast<void**>(&ngx11_slot_real[slot].evaluate),
-       reinterpret_cast<void*>(kNgx11EvaluateWrappers[slot])},
+       reinterpret_cast<void*>(kNgx11EvaluateWrappers[slot]),
+       &ngx11_slot_guard[slot].records[1]},
       {"NVSDK_NGX_D3D11_EvaluateFeature_C",
        reinterpret_cast<void**>(&ngx11_slot_real[slot].evaluate_c),
-       reinterpret_cast<void*>(kNgx11EvalCWrappers[slot])},
+       reinterpret_cast<void*>(kNgx11EvalCWrappers[slot]),
+       &ngx11_slot_guard[slot].records[2]},
       {"NVSDK_NGX_D3D11_ReleaseFeature",
        reinterpret_cast<void**>(&ngx11_slot_real[slot].release),
-       reinterpret_cast<void*>(kNgx11ReleaseWrappers[slot])},
-  };
+       reinterpret_cast<void*>(kNgx11ReleaseWrappers[slot]),
+       &ngx11_slot_guard[slot].records[3]},
+  }};
 }
 
+inline const NgxSlotFamily kNgx11Slots = {
+    "D3D11",          ngx11_slot_used,        ngx11_slot_module, ngx11_slot_noncore,
+    ngx11_slot_guard, &ngx11_refused_modules, MakeNgx11HookItems};
+
 // Caller holds runtime_mutex (InstallHooks' phase 2).  Same retry schedule
-// and log budget as TryHookNgxModule.
+// and log budget as TryHookNgxModule, same slot logic (NgxSlotFamily).
 inline bool TryHookNgx11Module(HMODULE module, const std::wstring& module_path) {
-  if (module == nullptr || ngx11_absent_modules.count(module) != 0) return false;
-  int slot = -1;
-  for (int s = 0; s < kMaxNgxSlots; ++s) {
-    if (ngx11_slot_used[s]) {
-      if (ngx11_slot_module[s] == module) return false;
-    } else if (slot < 0) {
-      slot = s;
-    }
+  if (module == nullptr) return false;
+  const auto absent = ngx11_absent_modules.find(module);
+  if (absent != ngx11_absent_modules.end()
+      && absent->second == detour_guard::ImageIdentity(module)) {
+    return false;
   }
-  if (slot < 0) return false;
+  int slot = -1;
+  if (!FindNgxSlot(kNgx11Slots, module, &slot)) return false;
+  if (slot < 0) {
+    NoteNgxSlotsFull(kNgx11Slots, module, module_path);
+    return false;
+  }
   if (GetProcAddress(module, "NVSDK_NGX_D3D11_EvaluateFeature") == nullptr
       && GetProcAddress(module, "NVSDK_NGX_D3D11_EvaluateFeature_C") == nullptr) {
-    ngx11_absent_modules.insert(module);
+    ngx11_absent_modules[module] = detour_guard::ImageIdentity(module);
     return false;
   }
   const auto backing_off = ngx11_failed_modules.find(module);
@@ -2646,8 +1941,7 @@ inline bool TryHookNgx11Module(HMODULE module, const std::wstring& module_path) 
   if (retrying && present_generation < backing_off->second.next_attempt_present) {
     return false;
   }
-  if (!renodx::utils::vtable::Hook(module, MakeNgx11HookItems(slot))) {
-    ngx11_slot_real[slot] = {};
+  if (AttachNgxSlot(kNgx11Slots, slot, module, module_path) == 0) {
     NgxHookRetry& retry = ngx11_failed_modules[module];
     bool announce = false;
     const uint64_t delay = NoteHookInstallFailure(
@@ -2688,24 +1982,23 @@ inline bool TryHookNgx11Module(HMODULE module, const std::wstring& module_path) 
 // UnhookInstalledDetours' D3D11 half.  Fully re-armable.
 inline void UnhookNgx11Detours() {
   for (int s = 0; s < kMaxNgxSlots; ++s) {
-    if (ngx11_slot_used[s]) {
-      renodx::utils::vtable::Unhook(ngx11_slot_module[s], MakeNgx11HookItems(s));
-    }
-    ngx11_slot_used[s] = false;
-    ngx11_slot_module[s] = nullptr;
-    ngx11_slot_real[s] = {};
-    ngx11_slot_noncore[s].store(false, std::memory_order_relaxed);
+    if (ngx11_slot_used[s]) ReleaseNgxSlot(kNgx11Slots, s);
   }
   ngx11_failed_modules.clear();
   ngx11_absent_modules.clear();
+  ngx11_refused_modules.clear();
   ngx11_any_hooked.store(false, std::memory_order_relaxed);
 }
 
 // The telemetry groups, stated only in a session whose D3D11 NGX exports
-// were ever detoured, so every other session's line stays byte-identical.
-// Caller holds runtime_mutex (EmitTelemetry).
+// were ever detoured or whose bridge ever came up (the Present hook point
+// brings it up in a game without DLSS), so every other session's line stays
+// byte-identical.  Caller holds runtime_mutex (EmitTelemetry).
 inline std::string BridgeTelemetry() {
-  if (!ngx11_ever_hooked.load(std::memory_order_relaxed)) return {};
+  if (!ngx11_ever_hooked.load(std::memory_order_relaxed)
+      && !bridge_ever_live.load(std::memory_order_relaxed)) {
+    return {};
+  }
   int copies = 0;
   uint64_t create = 0;
   uint64_t evaluate = 0;
@@ -2721,9 +2014,7 @@ inline std::string BridgeTelemetry() {
   uint64_t bytes = 0;
   for (const auto& [_, set] : bridge_sets) bytes += set.bytes;
   size_t retired = 0;
-  for (const BridgeRetired& entry : bridge_retired) {
-    retired += entry.resources.size() + entry.descriptor_heaps.size();
-  }
+  for (const BridgeRetired& entry : bridge_retired) retired += entry.resources.size();
   const auto declines = [](NrDeclineReason reason) {
     return nr_decline_counts[static_cast<size_t>(reason)].load(
         std::memory_order_relaxed);

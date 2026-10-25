@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Opt-in per-stage GPU timestamps around the injected NR chain
-// ([RenoDX.DLSS5] NRGpuTimers).  Diagnostic only - when disabled the frame
-// path pays nothing, and when enabled it pays a handful of EndQuery calls plus
-// one ResolveQueryData per evaluate.
+// Per-stage GPU timestamps around the injected NR chain: every chain under
+// [RenoDX.DLSS5] NRGpuTimers (diagnostics), one chain every 250 ms under
+// NRCostMeter (on by default since rc11: the panel's NR cost line).  A timed
+// chain pays a handful of EndQuery calls plus one ResolveQueryData per run of
+// written slots; an untimed one pays nothing.
 //
 // Mechanism: every injected evaluate writes up to kSlotCount TIMESTAMP
 // EndQuery markers into one segment of a ringed query heap and resolves its
@@ -236,7 +237,9 @@ inline bool Ensure(ID3D12Device* device) {
 }
 
 // False for a segment the resolve never reached (counted as unexecuted).
-inline bool Publish(const Segment& s) {
+// `log`: the "NR gpu timers" lines, NRGpuTimers' own; the cost meter's
+// samples publish silently (the addon logs their sum as "NR cost:").
+inline bool Publish(const Segment& s, bool log) {
   if (frequency <= 0.0 || mapped == nullptr) return false;
   const uint64_t* q = mapped + s.base;
   if (q[kSlotFrameStart] == kUnwritten) {
@@ -280,7 +283,7 @@ inline bool Publish(const Segment& s) {
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
   int64_t last = last_log_ns.load(std::memory_order_relaxed);
-  if (now_ns - last < 5000000000LL
+  if (!log || now_ns - last < 5000000000LL
       || !last_log_ns.compare_exchange_strong(last, now_ns,
                                               std::memory_order_relaxed)) {
     return true;
@@ -421,8 +424,8 @@ inline void End(ID3D12GraphicsCommandList* command_list) {
 // pruned the tracker: publishes every segment whose completion proof has
 // landed and drops segments whose proof can never land.  `exact_proofs`: the
 // queue hooks are live, so the tracker's release of a segment is the proof
-// (queue_tracking_active).
-inline void Poll(bool exact_proofs) {
+// (queue_tracking_active).  `log`: as Publish's.
+inline void Poll(bool exact_proofs, bool log) {
   internal::poll_ticks.fetch_add(1, std::memory_order_relaxed);
   uint32_t scanned = 0;
   while (scanned++ < kSegmentDepth) {
@@ -444,7 +447,7 @@ inline void Poll(bool exact_proofs) {
     switch (exact ? GpuLeaseState::kCompleted : lease) {
       case GpuLeaseState::kCompleted:
         // Counted: the segments only the exact proof could publish.
-        if (!s.bypass && internal::Publish(s) && lease == GpuLeaseState::kPending) {
+        if (!s.bypass && internal::Publish(s, log) && lease == GpuLeaseState::kPending) {
           ++lease_starved_segments;
         }
         s.recorded = false;

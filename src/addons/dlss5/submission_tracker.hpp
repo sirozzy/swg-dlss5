@@ -153,6 +153,15 @@ inline std::unordered_map<const void*, uint64_t> identity_by_pointer;
 // Live-use refcount per tracked pointer: how many generations can still
 // execute or replay it. Absent/zero means nothing retains the object.
 inline std::unordered_map<const void*, uint64_t> live_uses;
+// What PruneCompletedGenerations may still act on, so the per-present prune
+// skips tracker_mutex and the walk of every tracked list while there is none
+// (NR off or idle).  Exact after each prune (the generations it left; it
+// erases every emptied destroyed list), raised by each change that can add
+// work (a use, a Reset, a destroy), every write under tracker_mutex, so the
+// newest write always covers the newest state.  Read without the lock: a
+// stale 0 defers one prune to the next present, which reads the raised value
+// - a prune is delayed, never lost.
+inline std::atomic_uint64_t generations_outstanding{0};
 
 // Sticky arming for the queue-detour gate (v6.5.3, 007 First Light field
 // log).  The ExecuteCommandLists detour must stay GPU-inert - no per-queue
@@ -220,6 +229,7 @@ inline void TrackUse(ID3D12CommandList* list, const void* resource) {
   }
   generation.uses.push_back(resource);
   ++live_uses[resource];
+  generations_outstanding.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Reset hook: the recorded generation can never be replayed or submitted
@@ -235,7 +245,16 @@ inline void OnCommandListReset(ID3D12CommandList* list) {
   ListState& state = it->second;
   RememberAliasLocked(list, key, state);
   if (native != list) RememberAliasLocked(native, key, state);
-  state.generations[state.current].open = false;
+  // Only a generation that exists (it has uses: BeginSubmission drops empty
+  // ones) has anything to close.  Through rc4 this created an empty closed
+  // one on every Reset of every list NR ever touched, and the next prune
+  // erased it again: with NR off that was one entry per list per frame, so
+  // generations_outstanding could never read 0.
+  if (const auto current = state.generations.find(state.current);
+      current != state.generations.end()) {
+    current->second.open = false;
+    generations_outstanding.fetch_add(1, std::memory_order_relaxed);
+  }
   ++state.current;
 }
 
@@ -256,6 +275,7 @@ inline void OnCommandListDestroyed(ID3D12CommandList* list) {
   for (auto& [id, generation] : it->second.generations) {
     generation.open = false;
   }
+  generations_outstanding.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Phase 1 of the submit protocol, called BEFORE forwarding the real
@@ -325,13 +345,20 @@ inline void CompleteSubmission(
 
 // Present-thread poll: drop closed generations whose submissions all
 // completed. Device removal (fence reports UINT64_MAX) counts as completed -
-// a dead device cannot touch the resources again. Returns generations pruned
-// (diagnostic).
-inline size_t PruneCompletedGenerations() {
+// a dead device cannot touch the resources again. Before a completed use is
+// forgotten, an optional consumer can preserve its exact submission provenance
+// (F5 needs the producing queue even after the guide copy finished). This runs
+// under tracker_mutex and must not re-enter the tracker. Returns generations
+// pruned (diagnostic).
+inline size_t PruneCompletedGenerations(
+    void (*on_pruned_use)(const void*, const std::vector<GenerationSubmission>&) = nullptr) {
+  if (generations_outstanding.load(std::memory_order_relaxed) == 0) return 0;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   size_t pruned = 0;
+  uint64_t left = 0;
   for (auto list_it = tracked_lists.begin(); list_it != tracked_lists.end();) {
     auto& generations = list_it->second.generations;
+    left += generations.size();
     for (auto gen_it = generations.begin(); gen_it != generations.end();) {
       const Generation& generation = gen_it->second;
       bool done = !generation.open;
@@ -354,6 +381,7 @@ inline size_t PruneCompletedGenerations() {
         continue;
       }
       for (const void* use : generation.uses) {
+        if (on_pruned_use != nullptr) on_pruned_use(use, generation.submissions);
         const auto use_it = live_uses.find(use);
         if (use_it != live_uses.end() && --use_it->second == 0) {
           live_uses.erase(use_it);
@@ -361,6 +389,7 @@ inline size_t PruneCompletedGenerations() {
       }
       gen_it = generations.erase(gen_it);
       ++pruned;
+      --left;
     }
     if (list_it->second.destroyed && generations.empty()) {
       for (const void* alias : list_it->second.aliases) {
@@ -375,47 +404,104 @@ inline size_t PruneCompletedGenerations() {
       ++list_it;
     }
   }
+  generations_outstanding.store(left, std::memory_order_relaxed);
   return pruned;
 }
 
 // True when no tracked generation can still execute or replay `resource`.
 // Untracked pointers are releasable by definition (nothing was recorded
-// against them).
+// against them).  Replay-safe: a use leaves live_uses only when its
+// generation is pruned, and PruneCompletedGenerations prunes closed ones.
 inline bool ResourceReleasable(const void* resource) {
   if (resource == nullptr) return true;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   return live_uses.find(resource) == live_uses.end();
 }
 
-// True when every recording that carries addon work has been submitted AND
-// has completed - the proof a whole-session release (Shutdown) needs.  A
-// recording with uses and no submission is still the app's to submit, so it
-// blocks even while open: a game's submission thread can hold a recorded
-// list across the moment its swapchain is destroyed (see
-// OnDestroySwapchain).  An OPEN recording whose submissions all completed
-// does not block: the one thing that can still happen to it is a replay
-// without a Reset, which D3D12 allows and no engine seen so far does.  That
-// is the accepted residue of the proof; ResourceReleasable carries the same
-// one for a single object.
-inline bool RecordedWorkComplete() {
+// What a whole-session release (Shutdown) may assume about the recordings
+// that carry addon work (RecordedWorkState).  One rule decides it, the same
+// one PruneCompletedGenerations applies per object: a recording is done with
+// the addon's objects only when it is CLOSED (Reset or destroyed) AND every
+// submission of it completed.  Completion alone is not the end of a list's
+// use - D3D12 executes a closed list again, as often as the app likes, until
+// it is Reset (LIFE-08, rc11: the hostile harness parked a list that carried
+// NR work, paused, rebuilt the swapchain, then executed the list again; the
+// teardown had released NR state on "every submission completed" and the
+// replay hung the device, DXGI_ERROR_DEVICE_HUNG, on rc10).
+enum class RecordedWork {
+  // Every recording with addon work is closed and its submissions completed.
+  kComplete,
+  // Every submission completed, but a recording was never Reset: the app can
+  // still execute it again, and that execution reaches the addon's objects.
+  kReplayable,
+  // A recording is still unsubmitted (the app's to submit - a game's
+  // submission thread can hold a recorded list across the moment its
+  // swapchain is destroyed, see OnDestroySwapchain), or a submission is in
+  // flight or has no proof.
+  kPending,
+};
+
+inline RecordedWork RecordedWorkState() {
   std::lock_guard<std::mutex> lock(tracker_mutex);
+  bool replayable = false;
   for (const auto& [key, state] : tracked_lists) {
     for (const auto& [id, generation] : state.generations) {
       if (generation.uses.empty()) continue;
       if (generation.submissions.empty()) {
-        if (generation.open) return false;
+        if (generation.open) return RecordedWork::kPending;
         continue;
       }
       for (const GenerationSubmission& submission : generation.submissions) {
-        if (submission.pending || submission.fence.empty()) return false;
+        if (submission.pending || submission.fence.empty()) {
+          return RecordedWork::kPending;
+        }
         const uint64_t completed = submission.fence->GetCompletedValue();
         if (completed != UINT64_MAX && completed < submission.value) {
-          return false;
+          return RecordedWork::kPending;
         }
+      }
+      replayable = replayable || generation.open;
+    }
+  }
+  return replayable ? RecordedWork::kReplayable : RecordedWork::kComplete;
+}
+
+// The completion proofs of the submissions that carried `use`, for a consumer
+// that must order its OWN GPU work after them on another queue (rc11: the
+// Present hook point reads guides a game list copied - present_path.hpp - and
+// the game may evaluate DLSS on a queue other than the one it presents on).
+//   kComplete    - no live generation carries `use`: it was never tracked,
+//                  or its generation closed with every submission complete
+//                  (pruned);
+//   kTokens      - `tokens` holds every submission's (fence, value), each
+//                  with its Signal already enqueued behind the submission
+//                  (CompleteSubmission runs after it), so a queue Wait on
+//                  them never waits for a Signal nobody will enqueue;
+//   kUnsubmitted - a recording that carries it has no completed submission
+//                  reservation (still recording, parked inside a submit, or
+//                  submitted without a proof): nothing can be ordered after
+//                  it yet.
+enum class UseSubmission : uint8_t { kComplete, kTokens, kUnsubmitted };
+inline UseSubmission UseSubmissionTokens(
+    const void* use, std::vector<std::pair<FenceRef, uint64_t>>* tokens) {
+  tokens->clear();
+  std::lock_guard<std::mutex> lock(tracker_mutex);
+  if (live_uses.find(use) == live_uses.end()) return UseSubmission::kComplete;
+  for (const auto& [key, state] : tracked_lists) {
+    for (const auto& [id, generation] : state.generations) {
+      bool carries = false;
+      for (const void* tracked : generation.uses) carries |= tracked == use;
+      if (!carries) continue;
+      if (generation.submissions.empty()) return UseSubmission::kUnsubmitted;
+      for (const GenerationSubmission& submission : generation.submissions) {
+        if (submission.pending || submission.fence.empty()) {
+          return UseSubmission::kUnsubmitted;
+        }
+        tokens->emplace_back(submission.fence, submission.value);
       }
     }
   }
-  return true;
+  return tokens->empty() ? UseSubmission::kComplete : UseSubmission::kTokens;
 }
 
 // Telemetry snapshot of the bookkeeping itself (never a lifetime decision):
@@ -462,6 +548,7 @@ inline void ResetAll() {
   tracked_lists.clear();
   identity_by_pointer.clear();
   live_uses.clear();
+  generations_outstanding.store(0, std::memory_order_relaxed);
   ever_tracked_uses.store(false, std::memory_order_release);
 }
 

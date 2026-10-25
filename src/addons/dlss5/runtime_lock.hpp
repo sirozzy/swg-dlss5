@@ -123,6 +123,17 @@ inline std::atomic<const char*> loader_dll_main_site{nullptr};
 inline std::atomic_uint64_t runtime_lock_contended{0};
 inline std::atomic_uint64_t runtime_lock_wait_max_ns{0};
 
+// rc11 (TIME-06).  Present ticks that found runtime_mutex held and were
+// deferred to the next evaluate instead of waiting: the present runs under
+// ReShade's present-queue lock (D3D12), so every game thread submitting to
+// that queue used to wait behind an evaluate-side hold (SH2: 285 ms).
+inline std::atomic_uint64_t runtime_lock_present_deferred{0};
+// The queue-completion tracker's per-submit section (dlssnr.hpp
+// HookedQueueExecuteCommandLists): submits that had to wait for the tracker
+// map or for their queue's signal lock, and the longest such wait.
+inline std::atomic_uint64_t submit_lock_blocked{0};
+inline std::atomic_uint64_t submit_lock_wait_max_ns{0};
+
 namespace runtime_lock {
 
 class Scope;
@@ -140,17 +151,32 @@ class State {
   static inline thread_local std::uint32_t depth_ = 0;
 };
 
-inline void NoteWait(std::chrono::steady_clock::time_point started) noexcept {
+inline void NoteWait(std::chrono::steady_clock::time_point started,
+                     std::atomic_uint64_t* blocked = &runtime_lock_contended,
+                     std::atomic_uint64_t* wait_max_ns =
+                         &runtime_lock_wait_max_ns) noexcept {
   const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - started)
                           .count();
   const auto ns = waited > 0 ? static_cast<std::uint64_t>(waited) : 0ull;
-  runtime_lock_contended.fetch_add(1, std::memory_order_relaxed);
-  std::uint64_t seen = runtime_lock_wait_max_ns.load(std::memory_order_relaxed);
+  blocked->fetch_add(1, std::memory_order_relaxed);
+  std::uint64_t seen = wait_max_ns->load(std::memory_order_relaxed);
   while (ns > seen
-         && !runtime_lock_wait_max_ns.compare_exchange_weak(
-             seen, ns, std::memory_order_relaxed)) {
+         && !wait_max_ns->compare_exchange_weak(seen, ns,
+                                                std::memory_order_relaxed)) {
   }
+}
+
+// Any lock with try_lock/lock (std::unique_lock, std::shared_lock over a
+// deferred mutex), acquired the way Scope acquires runtime_mutex: no clock
+// on the uncontended path, the wait counted into the given pair otherwise.
+template <typename Lock>
+inline void LockCounted(Lock* lock, std::atomic_uint64_t* blocked,
+                        std::atomic_uint64_t* wait_max_ns) {
+  if (lock->try_lock()) return;
+  const auto started = std::chrono::steady_clock::now();
+  lock->lock();
+  NoteWait(started, blocked, wait_max_ns);
 }
 
 // Blocking acquisition.  Replaces `std::scoped_lock lock(runtime_mutex);`.
@@ -159,11 +185,7 @@ class Scope {
   explicit Scope(std::mutex& mutex) noexcept : mutex_(mutex) {
     // try_lock first so the uncontended path reads no clock: it is the same
     // single atomic exchange std::scoped_lock would have done.
-    if (!mutex_.try_lock()) {
-      const auto started = std::chrono::steady_clock::now();
-      mutex_.lock();
-      NoteWait(started);
-    }
+    LockCounted(&mutex_, &runtime_lock_contended, &runtime_lock_wait_max_ns);
     ++State::depth_;
   }
   ~Scope() noexcept {
@@ -190,6 +212,15 @@ class TryScope {
   }
   ~TryScope() noexcept { unlock(); }
   [[nodiscard]] bool owns_lock() const noexcept { return owns_; }
+  // The blocking acquisition after a refused try, counted like Scope's: a
+  // caller that may defer its work tries first and waits only when it
+  // cannot defer (RunLifecycleTick).
+  void lock() noexcept {
+    if (owns_) return;
+    LockCounted(&mutex_, &runtime_lock_contended, &runtime_lock_wait_max_ns);
+    owns_ = true;
+    ++State::depth_;
+  }
   void unlock() noexcept {
     if (!owns_) return;
     owns_ = false;
@@ -316,6 +347,10 @@ inline const char* DllMainLoaderSiteName() noexcept {
 //   dllmain_unsafe    of those, ones from a family that must not run
 //                     under the loader lock.  The invariant.  Zero.
 //   dllmain_site      the most recent such offender, or "-" for none.
+//   present_deferred  present ticks deferred to an evaluate because
+//                     runtime_mutex was held (rc11).
+//   submit_blocked    submits whose tracker section had to wait (rc11).
+//   submit_wait_max_us  the longest such wait.
 inline std::string LockOrderReport() {
   std::ostringstream out;
   out << "locks[loader_under="
@@ -332,6 +367,12 @@ inline std::string LockOrderReport() {
       << " dllmain_unsafe="
       << loader_unsafe_calls_in_dll_main.load(std::memory_order_relaxed)
       << " dllmain_site=" << DllMainLoaderSiteName()
+      << " present_deferred="
+      << runtime_lock_present_deferred.load(std::memory_order_relaxed)
+      << " submit_blocked="
+      << submit_lock_blocked.load(std::memory_order_relaxed)
+      << " submit_wait_max_us="
+      << (submit_lock_wait_max_ns.load(std::memory_order_relaxed) / 1000)
       << ']';
   return out.str();
 }

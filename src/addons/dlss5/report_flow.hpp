@@ -6,8 +6,8 @@
 // The issue report (rc11): "I'm having issues..." in the panel.
 //
 // Included by dlssnr.hpp INSIDE namespace internal, just before
-// the layouts, so it sees the support report, verdict and rc10 screenshot.
-// It is not a standalone header.
+// DrawHealthIssues, so it sees the support report, the verdict, the health
+// ledger and the F5 capture.  It is not a standalone header.
 //
 // What the player sees, in the panel:
 //   1. a one-line description and six ticks (what went wrong);
@@ -60,7 +60,7 @@ enum class Step : uint8_t {
 };
 
 inline constexpr int64_t kCaptureTimeoutMs = 20'000;
-// Text files longer than this retain their startup and their newest events.
+// A log longer than this is sent as its last kTextTailBytes.
 inline constexpr size_t kTextTailBytes = 16u << 20;
 inline constexpr size_t kKeptZips = 3;
 
@@ -94,28 +94,12 @@ struct Item {
   bool required = false;
 };
 
-struct ActivitySnapshot {
-  uint64_t presents = 0;
-  uint64_t ngx_creates = 0;
-  uint64_t ngx_evaluations = 0;
-  uint64_t eligible_evaluations = 0;
-  uint64_t streamline_evaluations = 0;
-  uint64_t streamline_dlss_evaluations = 0;
-  uint64_t streamline_tags = 0;
-  uint64_t nr_after_evaluations = 0;
-  uint64_t nr_before_evaluations = 0;
-  bool before_selected = false;
-};
-
 inline std::mutex mutex;
 // Under `mutex`.
 inline std::string reason = "button";
 inline std::string description;
 inline uint32_t ticks = 0;  // one bit per kTicks entry
 inline std::string capture_result;
-inline std::string status_at_start;
-inline std::string dx11_at_start;
-inline ActivitySnapshot activity_at_start;
 inline std::vector<Item> items;
 inline std::string summary;  // report.json, open: the send job closes it
 inline std::filesystem::path stage;
@@ -143,68 +127,6 @@ inline int64_t test_timeout_ms = 0;
 inline uint32_t test_stall_from = 0;
 
 }  // namespace issue_report
-
-// This is an observation test over the report's existing capture window. It
-// touches no game resources and works even when no NR frame is available.
-inline issue_report::ActivitySnapshot ReportActivitySnapshot() {
-  return {
-      presents_observed.load(std::memory_order_relaxed),
-      intercepted_creates.load(std::memory_order_relaxed),
-      intercepted_evaluations.load(std::memory_order_relaxed),
-      ComputeNrVerdict(CollectFunnelInputs()).eligible,
-      intercepted_streamline_evaluations.load(std::memory_order_relaxed),
-      intercepted_streamline_dlss_evaluations.load(std::memory_order_relaxed),
-      intercepted_streamline_tag_calls.load(std::memory_order_relaxed),
-      successful_evaluations.load(std::memory_order_relaxed),
-      successful_pre_sr_evaluations.load(std::memory_order_relaxed),
-      nr_before_upscale.load(std::memory_order_relaxed)};
-}
-
-// A live snapshot, independent of the periodic telemetry line. The report
-// takes it twice because a 20-second capture wait can outlive the symptom.
-inline std::string Dx11ReportSnapshot() {
-  const uint32_t source = dx11_source.load(std::memory_order_relaxed);
-  const uint8_t route = dx11_route.load(std::memory_order_acquire);
-  const BridgeMotionDiagnosticSnapshot motion = ReadBridgeMotionDiagnostic();
-  char motion_hr[16], tier_hr[16];
-  std::snprintf(motion_hr, sizeof(motion_hr), "0x%08X", motion.hresult);
-  std::snprintf(tier_hr, sizeof(tier_hr), "0x%08X", motion.shared_resource_tier_hresult);
-  return "{\"session\": " + std::string(D3D11OnlySession() ? "true" : "false")
-      + ", \"source\": " + report::JsonString(
-            source == kDx11SourceNative ? "native"
-            : source == kDx11SourceForeign ? "foreign"
-            : source == kDx11SourceOff ? "off" : "auto")
-      + ", \"route\": " + report::JsonString(
-            route == kDx11RouteNative ? "native"
-            : route == kDx11RouteForeign ? "foreign" : "undecided")
-      + ", \"foreign_tool_seen\": "
-      + (foreign_dx11_tool_seen.load(std::memory_order_relaxed) ? "true" : "false")
-      + ", \"module_scans\": " + std::to_string(module_scans.load(std::memory_order_relaxed))
-      + ", \"bridge_state\": "
-      + report::JsonString(BridgeStateName(bridge_state.load(std::memory_order_acquire)))
-      + ", \"device_removed\": "
-      + (bridge_device_removed.load(std::memory_order_relaxed) ? "true" : "false")
-      + ", \"signals\": " + std::to_string(bridge_signals.load(std::memory_order_relaxed))
-      + ", \"waits\": " + std::to_string(bridge_waits.load(std::memory_order_relaxed))
-      + ", \"submits\": " + std::to_string(bridge_submits.load(std::memory_order_relaxed))
-      + ", \"waits11\": " + std::to_string(bridge_waits11.load(std::memory_order_relaxed))
-      + ", \"timeouts\": " + std::to_string(bridge_timeouts.load(std::memory_order_relaxed))
-       + ", \"skew\": " + std::to_string(bridge_skew.load(std::memory_order_relaxed))
-       + ", \"motion_transport\": {\"source_format\": "
-       + std::to_string(motion.source_format)
-       + ", \"consistent\": " + (motion.consistent ? "true" : "false")
-       + ", \"selected_mode\": " + report::JsonString(BridgeMotionModeName(motion.selected_mode))
-       + ", \"selected_format\": " + std::to_string(motion.selected_transport_format)
-       + ", \"selected_bind_flags\": " + std::to_string(motion.selected_bind_flags)
-       + ", \"failed_format\": " + std::to_string(motion.last_failed_transport_format)
-       + ", \"failed_bind_flags\": " + std::to_string(motion.last_failed_bind_flags)
-       + ", \"failed_step\": " + report::JsonString(BridgeMotionStepName(motion.failed_step))
-       + ", \"hresult\": " + report::JsonString(motion_hr)
-       + ", \"failure_count\": " + std::to_string(motion.failure_count)
-       + ", \"shared_resource_tier\": " + std::to_string(motion.shared_resource_tier)
-       + ", \"shared_resource_tier_hresult\": " + report::JsonString(tier_hr)
-       + "}}";
-}
 
 // Opens the report's first step, as if the player had pressed "I'm having
 // issues...".  reason_slug names what asked: "button", a health ledger row's
@@ -270,25 +192,12 @@ inline void RunReportCaptureJob() {
   using issue_report::Step;
   const int64_t started_ns = SteadyNowNs();
   issue_report::capture_started_ns = started_ns;
+  const uint64_t armed_at = screenshot::internal::capture_serial.load();
+  screenshot::RequestCapture();
   const int64_t timeout_ms = issue_report::test_timeout_ms > 0 ? issue_report::test_timeout_ms
                                                                 : issue_report::kCaptureTimeoutMs;
-  uint64_t armed_at = 0;
-  bool armed = false;
-  while (!armed && !issue_report::cancel && !issue_report::skip_capture
-         && SteadyNowNs() - started_ns < timeout_ms * 1'000'000) {
-    if (!screenshot::IsArmed() && !screenshot::HasPending()) {
-      armed_at = (std::max)(static_cast<uint64_t>(screenshot::internal::capture_serial.load()),
-                            screenshot::internal::finished_serial.load());
-      armed = screenshot::RequestCapture();
-    }
-    if (!armed) Sleep(50);
-  }
   screenshot::internal::FinishedCapture capture;
   std::string result;
-  if (!armed) {
-    result = issue_report::cancel ? "cancelled"
-             : issue_report::skip_capture ? "skipped" : "capture_busy";
-  }
   while (result.empty()) {
     const bool prepared = screenshot::internal::capture_serial.load() != armed_at;
     if (screenshot::internal::finished_serial.load(std::memory_order_acquire) > armed_at) {
@@ -307,18 +216,6 @@ inline void RunReportCaptureJob() {
       Sleep(50);
     }
   }
-  const issue_report::ActivitySnapshot activity_after = ReportActivitySnapshot();
-  const bool sl_common_loaded = GetModuleHandleW(L"sl.common.dll") != nullptr;
-  const bool sl_interposer_loaded = GetModuleHandleW(L"sl.interposer.dll") != nullptr;
-  const bool sl_dlss_loaded = GetModuleHandleW(L"sl.dlss.dll") != nullptr;
-  const bool ngx_core_loaded = GetModuleHandleW(L"_nvngx.dll") != nullptr
-                               || GetModuleHandleW(L"nvngx.dll") != nullptr;
-  const bool ngx_dlss_loaded = GetModuleHandleW(L"nvngx_dlss.dll") != nullptr;
-  const bool ngx11_hooked = ngx11_any_hooked.load(std::memory_order_relaxed);
-  const bool ngx12_hooked = ngx_any_hooked.load(std::memory_order_relaxed);
-  const bool nr_enabled = enabled.load(std::memory_order_relaxed);
-  const bool hooks_active = hooks_enabled.load(std::memory_order_relaxed);
-  const bool streamline_hook_mode = streamline_hooks_enabled.load(std::memory_order_relaxed);
   const int64_t capture_ms = (SteadyNowNs() - started_ns) / 1'000'000;
   Log(reshade::log::level::info,
       "NR-REPORT v1 capture result=" + result + " ms=" + std::to_string(capture_ms)
@@ -345,7 +242,16 @@ inline void RunReportCaptureJob() {
 
   std::vector<issue_report::Item> items;
   const auto read_text = [](const std::filesystem::path& path) {
-    return report::ReadTextExcerpt(path, issue_report::kTextTailBytes).text;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return std::string();
+    const auto size = static_cast<uint64_t>((std::max)(in.tellg(), std::streampos(0)));
+    const uint64_t skipped = size > issue_report::kTextTailBytes ? size - issue_report::kTextTailBytes : 0;
+    std::string text(static_cast<size_t>(size - skipped), '\0');
+    in.seekg(static_cast<std::streamoff>(skipped));
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<size_t>((std::max)(in.gcount(), std::streamsize(0))));
+    return skipped == 0 ? text
+                        : "[the first " + std::to_string(skipped) + " bytes are left out]\n" + text;
   };
   const auto add_text = [&](const char* label, const std::string& entry, std::string_view text) {
     if (text.empty()) return;
@@ -356,24 +262,12 @@ inline void RunReportCaptureJob() {
     if (out.good()) items.push_back({label, entry, file, redacted.size()});
   };
   const std::string support = BuildSupportReport();
-  std::string status_at_start;
-  std::string dx11_at_start;
-  issue_report::ActivitySnapshot activity_at_start;
-  {
-    std::lock_guard lock(issue_report::mutex);
-    status_at_start = issue_report::status_at_start;
-    dx11_at_start = issue_report::dx11_at_start;
-    activity_at_start = issue_report::activity_at_start;
-  }
   // i18n: begin - the review step's file labels, drawn through ui::Tr
   add_text("Support report",
            "support-report.txt", support);  // i18n: skip
-  add_text("Support report",
-           "support-report-at-start.txt", status_at_start);  // i18n: skip
   // i18n: end
   // ReShade writes ReShade.log beside ReShade.ini, or ReShade.log1..9 when
-  // another process holds it. Choose the newest and report evidence of a
-  // game/version match; modification time alone cannot prove ownership.
+  // another process holds it: the newest is this session's.
   std::filesystem::path reshade_log;
   std::filesystem::file_time_type newest{};
   for (int suffix = 0; suffix <= 9; ++suffix) {
@@ -386,52 +280,20 @@ inline void RunReportCaptureJob() {
     }
     ignored.clear();
   }
-  const report::TextExcerpt reshade_excerpt = reshade_log.empty()
-      ? report::TextExcerpt{}
-      : report::ReadTextExcerpt(reshade_log, issue_report::kTextTailBytes);
-  const std::string& log_text = reshade_excerpt.text;
-  bool log_time_checked = false;
-  bool log_written_since_start = false;
-  if (!reshade_log.empty()) {
-    const HANDLE file = CreateFileW(reshade_log.c_str(), FILE_READ_ATTRIBUTES,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-      FILETIME written{}, created{}, exited{}, kernel{}, user{};
-      log_time_checked = GetFileTime(file, nullptr, nullptr, &written) != FALSE
-                         && GetProcessTimes(GetCurrentProcess(), &created, &exited,
-                                            &kernel, &user) != FALSE;
-      if (log_time_checked) log_written_since_start = CompareFileTime(&written, &created) >= 0;
-      CloseHandle(file);
-    }
-  }
-  const bool log_game_seen = log_text.find(GameExeName()) != std::string::npos;
-  const bool log_addon_seen = log_text.find(kAddonVersion) != std::string::npos;
+  const std::string log_text = reshade_log.empty() ? std::string() : read_text(reshade_log);
   // i18n: begin - the review step's file labels, drawn through ui::Tr
   add_text("ReShade log",
            "logs/ReShade.log", log_text);  // i18n: skip
   add_text("ReShade settings (ReShade.ini)",
            "logs/ReShade.ini", read_text(base / "ReShade.ini"));  // i18n: skip
-  add_text("Crash log",
-           "logs/RenoDX-DLSS5-crash.log",  // i18n: skip
-           lastgasp::crash_log_path.empty() ? std::string()
-               : read_text(lastgasp::crash_log_path));
-  if (norm_trace_enabled.load(std::memory_order_relaxed)) {
-    add_text("Normalization trace",
-             "logs/RenoDX-DLSS5-normtrace.csv",  // i18n: skip
-             read_text(AddonDirectory() / "RenoDX-DLSS5-normtrace.csv"));  // i18n: skip
+  // The last-gasp crash reporter's log (lastgasp.hpp), appended sessions and
+  // all.  Skipped when the addon never opened it, so a clean session ships
+  // without the entry.
+  if (!lastgasp::crash_log_path.empty()) {
+    add_text("Crash log (RenoDX-DLSS5)",
+             "logs/RenoDX-DLSS5-crash.log",  // i18n: skip
+             read_text(std::filesystem::path(lastgasp::crash_log_path)));
   }
-  if (edit_trace_enabled.load(std::memory_order_relaxed)) {
-    add_text("Edit trace",
-             "logs/RenoDX-DLSS5-edittrace.csv",  // i18n: skip
-             read_text(AddonDirectory() / "RenoDX-DLSS5-edittrace.csv"));  // i18n: skip
-  }
-#if defined(RENODX_DLSS5_DEBUG)
-  add_text("Debug trace",
-           "logs/RenoDX-DLSS5-debug.log",  // i18n: skip
-           debug::trace_path.empty() ? std::string()
-               : read_text(debug::trace_path));
-#endif
   // The capture's PNG when it wrote one, else its JPEG; the entry keeps the
   // extension (ours: .png or .jpg, ASCII).
   const auto add_image = [&](const char* label, const char* entry, const std::filesystem::path& file) {
@@ -491,6 +353,21 @@ inline void RunReportCaptureJob() {
                        + ", \"eligible\": " + std::to_string(verdict.eligible) + "}");
   field("card", "{\"id\": " + report::JsonString(ui::CardSlug(card.id)) + ", \"tone\": "
                     + report::JsonString(ui::CardToneName(card.tone)) + "}");
+  // The health ledger's active rows, log-tone ones included: the panel
+  // hides those, support wants them.
+  std::string ledger = "[";
+  const uint64_t mask = health_active_mask.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < health::kRowCount; ++i) {
+    if (((mask >> i) & 1u) == 0) continue;
+    const health::Row& row = health::kRows[i];
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.6g",
+                  health_row_values[i].load(std::memory_order_relaxed) * row.measure_scale);
+    ledger += std::string(ledger.size() > 1 ? ", " : "") + "{\"slug\": " + report::JsonString(row.slug)
+              + ", \"tone\": " + report::JsonString(health::ToneName(row.tone))
+              + ", \"value\": " + value + "}";
+  }
+  field("ledger", ledger + "]");
   // The support report's settings/counters lines as objects, its telemetry
   // line as text.
   for (const char* key : {"settings", "counters", "telemetry"}) {
@@ -576,145 +453,13 @@ inline void RunReportCaptureJob() {
                           + ", \"reference_match\": "
                           + (direct_runtime_reference_match ? "true" : "false")
                           + ", \"file_version\": "
-                          + report::JsonString(NgxLoaderView().nr_file_version) + "}");
+                          + report::JsonString(NgxLoaderView().nr_requirements.file_version) + "}");
   field("capture", "{\"result\": " + report::JsonString(result) + ", \"ms\": "
-                       + std::to_string(capture_ms) + ", \"armed\": "
-                       + (armed ? "true" : "false") + ", \"comparison\": "
+                       + std::to_string(capture_ms) + ", \"comparison\": "
                        + report::JsonString(result != "written" ? "none"
                              : capture.model_diagnostic ? "model-pass-input-output"
-                                                        : "dlss-output-same-evaluate-sdr-preview")
-                         + "}");
-  const auto delta = [](uint64_t before, uint64_t after) {
-    return after >= before ? after - before : 0;
-  };
-  const uint64_t new_presents = delta(activity_at_start.presents, activity_after.presents);
-  const uint64_t new_ngx_creates = delta(activity_at_start.ngx_creates, activity_after.ngx_creates);
-  const uint64_t new_ngx_evaluations =
-      delta(activity_at_start.ngx_evaluations, activity_after.ngx_evaluations);
-  const uint64_t new_eligible = delta(activity_at_start.eligible_evaluations,
-                                      activity_after.eligible_evaluations);
-  const uint64_t new_sl_evaluations =
-      delta(activity_at_start.streamline_evaluations, activity_after.streamline_evaluations);
-  const uint64_t new_sl_dlss = delta(activity_at_start.streamline_dlss_evaluations,
-                                     activity_after.streamline_dlss_evaluations);
-  const uint64_t new_sl_tags =
-      delta(activity_at_start.streamline_tags, activity_after.streamline_tags);
-  const uint64_t new_nr_after = delta(activity_at_start.nr_after_evaluations,
-                                      activity_after.nr_after_evaluations);
-  const uint64_t new_nr_before = delta(activity_at_start.nr_before_evaluations,
-                                       activity_after.nr_before_evaluations);
-  const uint64_t new_nr = new_nr_after + new_nr_before;
-  const char* before_result =
-      activity_at_start.before_selected != activity_after.before_selected
-          ? "selection_changed_during_capture"
-      : !activity_after.before_selected ? "not_selected"
-      : new_nr_before > 0 ? "engaged_before_upscaling"
-      : !nr_enabled ? "nr_disabled"
-      : !hooks_active ? "hooks_disabled"
-      : new_nr_after > 0 && logged_pre_sr_rr.load(std::memory_order_relaxed)
-          ? "after_path_with_ray_reconstruction_exception_seen"
-      : new_eligible == 0 ? "no_eligible_evaluate_observed"
-      : "selected_without_before_upscaling_evaluate";
-  const char* activity_result = new_nr > 0 ? "nr_engaged"
-      : new_presents == 0 ? "no_present_observed"
-      : !nr_enabled ? "nr_disabled"
-      : !hooks_active ? "hooks_disabled"
-      : capture_ms < 1000 ? "short_observation"
-      : new_eligible > 0 ? "eligible_evaluate_without_nr"
-      : new_sl_dlss > 0 ? "streamline_dlss_without_nr"
-      : new_ngx_evaluations > 0 ? "ngx_evaluate_seen_no_eligible_nr"
-      : new_ngx_creates > 0 ? "ngx_create_without_evaluate"
-      : "no_dlss_evaluate_observed";
-  const char* log_result = reshade_log.empty() ? "missing"
-      : log_text.empty() ? "unreadable_or_empty"
-      : log_time_checked && !log_written_since_start ? "older_than_process"
-      : !log_time_checked ? "time_unavailable"
-      : !log_game_seen || !log_addon_seen ? "identity_unconfirmed"
-      : "likely_current";
-  Log(reshade::log::level::info,
-      "NR-REPORT v1 self-test activity=" + std::string(activity_result)
-          + " presents=" + std::to_string(new_presents)
-          + " ngx_evaluations=" + std::to_string(new_ngx_evaluations)
-          + " eligible=" + std::to_string(new_eligible)
-          + " streamline_dlss_evaluations=" + std::to_string(new_sl_dlss)
-          + " nr_evaluations=" + std::to_string(new_nr)
-          + " nr_before=" + std::to_string(new_nr_before)
-          + " before_selected=" + std::to_string(activity_after.before_selected)
-          + " before_result=" + before_result
-          + " log=" + log_result);
-  const bool crash_log_included = std::any_of(items.begin(), items.end(),
-      [](const issue_report::Item& item) {
-        return item.entry == "logs/RenoDX-DLSS5-crash.log";
-      });
-  std::ostringstream self_tests;
-  self_tests << std::boolalpha
-             << "{\"activity\": {\"result\": " << report::JsonString(activity_result)
-             << ", \"window_ms\": " << capture_ms
-             << ", \"presents\": " << new_presents
-             << ", \"ngx_creates\": " << new_ngx_creates
-             << ", \"ngx_evaluations\": " << new_ngx_evaluations
-             << ", \"eligible_evaluations\": " << new_eligible
-             << ", \"streamline_evaluations\": " << new_sl_evaluations
-             << ", \"streamline_dlss_evaluations\": " << new_sl_dlss
-             << ", \"streamline_tag_calls\": " << new_sl_tags
-             << ", \"nr_evaluations\": " << new_nr
-             << ", \"nr_before_upscaling_evaluations\": " << new_nr_before
-             << ", \"nr_after_upscaling_evaluations\": " << new_nr_after
-             << ", \"before_upscaling_result\": " << report::JsonString(before_result)
-             << ", \"before_upscaling_selected_at_start\": "
-             << activity_at_start.before_selected
-             << ", \"before_upscaling_selected_after_capture\": "
-             << activity_after.before_selected
-             << ", \"ray_reconstruction_after_exception_seen\": "
-             << logged_pre_sr_rr.load(std::memory_order_relaxed)
-             << "}, \"route\": {\"nr_enabled\": " << nr_enabled
-             << ", \"hooks_enabled\": " << hooks_active
-             << ", \"ngx11_hooked\": " << ngx11_hooked
-             << ", \"ngx12_hooked\": " << ngx12_hooked
-             << ", \"streamline_hook_mode\": " << streamline_hook_mode
-             << ", \"sl_common_loaded\": " << sl_common_loaded
-             << ", \"sl_interposer_loaded\": " << sl_interposer_loaded
-             << ", \"sl_dlss_loaded\": " << sl_dlss_loaded
-             << ", \"ngx_core_loaded\": " << ngx_core_loaded
-             << ", \"ngx_dlss_loaded\": " << ngx_dlss_loaded
-             << "}, \"evidence\": {\"capture\": " << report::JsonString(result)
-             << ", \"reshade_log\": " << report::JsonString(log_result)
-             << ", \"crash_dump_requested\": " << lastgasp::dumps_on.load()
-             << ", \"crash_log_included\": " << crash_log_included
-             << ", \"minidump_writer_ready\": "
-             << (lastgasp::write_minidump.load(std::memory_order_acquire) != nullptr)
-             << "}}";
-  field("self_tests", self_tests.str());
-  field("dx11", "{\"at_start\": " + dx11_at_start
-                  + ", \"after_capture\": " + Dx11ReportSnapshot() + "}");
-  field("diagnostic_options", "{\"crash_dump\": "
-                                  + std::string(lastgasp::dumps_on.load() ? "true" : "false")
-                                  + ", \"gpu_timers\": "
-                                  + (gpu_timers_enabled.load() ? "true" : "false")
-                                  + ", \"norm_trace\": "
-                                  + (norm_trace_enabled.load() ? "true" : "false")
-                                  + ", \"edit_trace\": "
-                                  + (edit_trace_enabled.load() ? "true" : "false")
-                                  + ", \"screenshot_planes\": "
-                                  + (screenshot::diagnostic_planes_enabled.load() ? "true" : "false")
-                                  + "}");
-  field("log_collection", "{\"reshade_file\": "
-                              + report::JsonString(reshade_log.empty() ? ""
-                                    : reshade_log.filename().string())
-                              + ", \"reshade_bytes\": "
-                              + std::to_string(reshade_excerpt.file_bytes)
-                              + ", \"reshade_omitted_bytes\": "
-                              + std::to_string(reshade_excerpt.omitted_bytes)
-                               + ", \"game_seen\": "
-                               + (log_game_seen ? "true" : "false")
-                               + ", \"addon_version_seen\": "
-                               + (log_addon_seen ? "true" : "false")
-                              + "}");
-  std::string available = "[";
-  for (const issue_report::Item& item : items) {
-    available += (available.size() > 1 ? ", " : "") + report::JsonString(item.entry);
-  }
-  field("available_files", available + "]");
+                                                        : "final-present-same-frame")
+                       + "}");
 
   uint64_t total = json.size();
   for (const issue_report::Item& item : items) total += item.bytes;
@@ -916,16 +661,10 @@ inline bool StartReportThread(LPTHREAD_START_ROUTINE main) {
 
 // Step 1 -> 2: keeps what the player typed and starts the capture.
 inline void ContinueIssueReport() {
-  const std::string status = BuildSupportReport();
-  const std::string dx11 = Dx11ReportSnapshot();
-  const issue_report::ActivitySnapshot activity = ReportActivitySnapshot();
   {
     std::lock_guard lock(issue_report::mutex);
     issue_report::description = issue_report::typed;
     issue_report::ticks = issue_report::typed_ticks;
-    issue_report::status_at_start = status;
-    issue_report::dx11_at_start = dx11;
-    issue_report::activity_at_start = activity;
   }
   issue_report::step = issue_report::Step::kCapturing;
   if (!StartReportThread(IssueReportMain)) {
@@ -984,20 +723,29 @@ inline const char* CaptureNote(const std::string& result) {
     return "No capture: the frame's NR pass did not complete.";
   }
   if (result == "skipped") return "No capture: skipped.";
-  if (result == "capture_busy") return "No capture: another capture stayed busy.";
   return "No capture: the files could not be written.";
 }
 
-// The report, drawn under the status card: the button while closed, the
-// current step otherwise. The capture is
+// The report, drawn under the status card and the health ledger's issue
+// list: the button while closed, the current step otherwise.  The capture is
 // named by the key that takes it (NRScreenshotKey), not a fixed F5.
 inline void DrawIssueReport() {
   using issue_report::Step;
   const Step at = issue_report::step.load();
   const std::string capture_key = VirtualKeyName(screenshot_hotkey.load());
   if (at == Step::kClosed) {
-    if (ImGui::Button(ui::Tr("I'm having issues..."))) {
-      BeginIssueReport("button");  // i18n: skip
+    // With a ledger warning active the button names it, and the report
+    // carries the row that asked.
+    const uint64_t mask = health_active_mask.load(std::memory_order_relaxed);
+    const char* row_slug = nullptr;
+    for (size_t i = 0; i < health::kRowCount && row_slug == nullptr; ++i) {
+      if (((mask >> i) & 1u) != 0 && health::kRows[i].tone == health::Tone::kWarn) {
+        row_slug = health::kRows[i].slug;
+      }
+    }
+    if (ImGui::Button(ui::Tr(row_slug != nullptr ? "Send a report about these issues"
+                                                 : "I'm having issues..."))) {
+      BeginIssueReport(row_slug != nullptr ? row_slug : "button");  // i18n: skip
     }
     ui::ItemTooltip(
         ui::Tr("Takes a capture (%s) and collects the logs into one zip. You review every"

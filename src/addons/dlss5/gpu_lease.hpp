@@ -19,7 +19,8 @@
 // could provide a fence". Screenshot diagnostics may settle on a bounded tick
 // window (a torn diagnostic plane beats no plane), but meter readbacks are
 // skip-until-proven, and resource retirement must treat an empty lease as
-// unknown and keep the resource alive until teardown rather than infer GPU
+// unknown and keep the resource alive - until a later lease can be taken
+// (DrainRetiredResources), else until teardown - rather than infer GPU
 // completion from CPU presents.
 
 #pragma once
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,13 +48,24 @@ namespace renodx::addons::dlss5 {
 struct QueueCompletion {
   ID3D12Fence* fence = nullptr;
   std::atomic_uint64_t last_assigned{0};
+  // Written by the submit path under signal_mutex (and the shared map
+  // lock); read under the exclusive map lock, which excludes every submit.
   bool faulted = false;
   // steady_clock time of the latest submission (telemetry): an idle tracked
   // queue can never satisfy the `last_assigned + 1` a new lease waits for.
   std::atomic<int64_t> last_submit_ns{0};
+  // This queue's value assignment and Signal, which must reach the queue in
+  // value order (D3D12 fences advance monotonically).
+  std::mutex signal_mutex;
 };
 
-inline std::mutex queue_completion_mutex;
+// Lock order: queue_completion_mutex (shared or exclusive), then at most one
+// tracker's signal_mutex; nothing holding a signal_mutex takes the map lock.
+// The submit path holds the map lock SHARED (rc11, TIME-06): through v7.0.0
+// one exclusive mutex was held around the Signal of every submit on every
+// queue, so a game's queues serialized on it.  Map changes (a queue's first
+// submit, destroy, teardown) and the readers that walk it take it exclusive.
+inline std::shared_mutex queue_completion_mutex;
 inline std::unordered_map<ID3D12CommandQueue*, QueueCompletion> queue_completions;
 
 // Co-owning fence reference for lease waits (v6 audit issue 14): a lease may
@@ -116,7 +129,7 @@ struct GpuLease {
 // for work already submitted (the teardown's bounded drain).
 inline GpuLease AcquireGpuLease(uint64_t ahead = 1) {
   GpuLease lease;
-  std::lock_guard<std::mutex> lock(queue_completion_mutex);
+  std::lock_guard<std::shared_mutex> lock(queue_completion_mutex);
   if (queue_completions.empty()) return lease;
   lease.coverage_complete = true;
   for (auto& [queue, tracker] : queue_completions) {
@@ -201,11 +214,18 @@ struct RetiredQueueFence {
   uint64_t last_assigned = 0;
 };
 inline std::vector<RetiredQueueFence> retired_queue_fences;
+// retired_queue_fences.size(), written under queue_completion_mutex after
+// every change, so the per-present settle skips the exclusive lock (which
+// every ExecuteCommandLists detour's shared lock then waits on) while no
+// queue was destroyed.  Read without the lock: a stale 0 defers a settle to
+// the next present, and the next read sees the size (the store is never
+// lost), so a fence is settled late, never skipped.
+inline std::atomic_size_t retired_queue_fence_count{0};
 
 // destroy_command_queue, with the queue's native pointer.  False when the
 // queue was never tracked.
 inline bool ForgetQueueCompletion(ID3D12CommandQueue* queue) {
-  std::lock_guard<std::mutex> lock(queue_completion_mutex);
+  std::lock_guard<std::shared_mutex> lock(queue_completion_mutex);
   const auto entry = queue_completions.find(queue);
   if (entry == queue_completions.end()) return false;
   QueueCompletion& tracker = entry->second;
@@ -215,16 +235,25 @@ inline bool ForgetQueueCompletion(ID3D12CommandQueue* queue) {
     } else {
       retired_queue_fences.push_back(
           {tracker.fence, tracker.last_assigned.load(std::memory_order_relaxed)});
+      retired_queue_fence_count.store(retired_queue_fences.size(), std::memory_order_relaxed);
     }
   }
   queue_completions.erase(entry);
   return true;
 }
 
+// Whether any queue that ever submitted since the last teardown is still
+// alive: a recorded list can only run on a queue.
+inline bool AnyQueueTracked() {
+  std::shared_lock lock(queue_completion_mutex);
+  return !queue_completions.empty();
+}
+
 // Lifecycle tick: settles the fences of destroyed queues whose last signalled
 // submission completed (or whose device was removed).
 inline void SettleRetiredQueueFences() {
-  std::lock_guard<std::mutex> lock(queue_completion_mutex);
+  if (retired_queue_fence_count.load(std::memory_order_relaxed) == 0) return;
+  std::lock_guard<std::shared_mutex> lock(queue_completion_mutex);
   std::erase_if(retired_queue_fences, [](const RetiredQueueFence& retired) {
     const uint64_t completed = retired.fence->GetCompletedValue();
     if (completed != UINT64_MAX && completed < retired.last_assigned) return false;
@@ -232,6 +261,7 @@ inline void SettleRetiredQueueFences() {
     retired.fence->Release();
     return true;
   });
+  retired_queue_fence_count.store(retired_queue_fences.size(), std::memory_order_relaxed);
 }
 
 // Teardown (Shutdown): releases the TRACKER's fence references and forgets
@@ -239,13 +269,14 @@ inline void SettleRetiredQueueFences() {
 // holder that still needs to poll - a pending screenshot, an undrained
 // retirement - keeps a live fence instead of a dangling pointer.
 inline void ReleaseQueueCompletions() {
-  std::lock_guard<std::mutex> lock(queue_completion_mutex);
+  std::lock_guard<std::shared_mutex> lock(queue_completion_mutex);
   for (auto& [queue, tracker] : queue_completions) {
     if (tracker.fence != nullptr) tracker.fence->Release();
   }
   queue_completions.clear();
   for (const RetiredQueueFence& retired : retired_queue_fences) retired.fence->Release();
   retired_queue_fences.clear();
+  retired_queue_fence_count.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace renodx::addons::dlss5

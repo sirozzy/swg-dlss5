@@ -71,6 +71,9 @@ inline constexpr float kLabelShare = 0.42f;
 inline constexpr float kColumnEm = 40.f;
 inline constexpr float kValueEm = 3.5f;
 inline constexpr float kStackEm = 24.f;
+// A tooltip's text wraps at this width: ImGui sizes a tooltip to its text and
+// never wraps it, so a paragraph tooltip ran as one line across the screen
+// (Hook point at 2160p, v8.5.0-rc9).
 inline constexpr float kTooltipEm = 35.f;
 
 }  // namespace tokens

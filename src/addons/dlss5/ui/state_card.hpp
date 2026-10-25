@@ -114,6 +114,8 @@ enum class CardId : std::uint8_t {
   kDisabledBySetting,
   kOffByUser,
   kForeignNr,
+  // rc11: engaged at the green ratio, with health ledger warnings active.
+  kActiveWithIssues,
   kCount,
 };
 
@@ -125,6 +127,7 @@ inline const char* const kCardSlugs[kCardIdCount] = {
     "streamline_setting", "not_running",      "runtime_missing",
     "runtime_failed",  "no_dlss",             "dx11_game",
     "disabled_by_setting", "off_by_user", "foreign_nr",
+    "active_with_issues",
 };
 
 inline const char* CardSlug(CardId id) {
@@ -152,7 +155,6 @@ enum class CardAction : std::uint8_t {
 
 // Everything the card may depend on, as plain data.
 struct CardInputs {
-  bool partial_latched = false;
   NrVerdict verdict;
   // The alpha40 hint machine: 0 none, 1 DLSS off, 2 frame generation only,
   // 3 DLSS outside Direct3D 12 (A-4).
@@ -160,6 +162,8 @@ struct CardInputs {
   // Live, not cumulative: the one input that answers "right now".
   std::uint32_t active_features = 0;
   bool pre_sr = false;
+  // The Present hook point: NR runs on the presented frame (present_path.hpp).
+  bool present = false;
   bool streamline_hooks_on = false;
   StreamlineShape streamline_shape = StreamlineShape::kNone;
   RuntimeFault runtime_fault = RuntimeFault::kNone;
@@ -169,6 +173,34 @@ struct CardInputs {
   std::uint32_t input_height = 0;
   std::uint32_t output_width = 0;
   std::uint32_t output_height = 0;
+  // The health ledger's active warnings (health::CountedIssues): NR runs,
+  // but something lowers what it can do.
+  std::uint32_t issues = 0;
+  // ENV-05: the NR runtime's version resource declares a Blackwell GPU
+  // architecture and no NVIDIA adapter in the system is one, so a runtime
+  // that does not start is the GPU's generation, not the driver.
+  bool gpu_older = false;
+  // NR's GPU time per NR evaluate and per presented frame, and the frame
+  // time (NRCostMeter), ms; 0 when unmeasured.
+  float nr_gpu_ms = 0.f;
+  float nr_present_ms = 0.f;
+  float frame_ms = 0.f;
+  // The Present hook point with frame generation detected: the whole-number
+  // multiplier (present_fg_multiplier, with its hysteresis), 0 otherwise;
+  // and whether NR runs on every present (NRPresentFrames=0) or on game
+  // frames only; or once per game frame before frame generation
+  // (NRPresentPreFg, present_prefg_active), which outranks both.
+  std::uint32_t frame_gen_multiplier = 0;
+  bool present_every_frame = true;
+  bool present_before_fg = false;
+  // The flicker a player sees at Present (present_gaps): presents that
+  // reached the screen without NR between NR frames, and the English phrase
+  // of the reason that skipped the most frames (null when none declined).
+  std::uint64_t present_gaps = 0;
+  const char* gap_reason = nullptr;
+  // The last card tick (MaybeEmitStatusCard) said partly active: the ratio
+  // must climb back to kPartialLeaveRatio to leave it.
+  bool partial_latched = false;
 };
 
 inline constexpr std::size_t kMaxFixSteps = 3;
@@ -179,7 +211,11 @@ inline constexpr std::size_t kMaxFixSteps = 3;
 // Measured on the rebind_all lane: starting -> partly_active -> active, an
 // amber flash on a healthy session.  300 is five seconds at 60 fps.
 inline constexpr std::uint64_t kPartialMinEligible = 300;
-// Enter amber below 98%; recover at 99%, avoiding a flickering status card.
+
+// v8.5.0-rc8: a band, not a line.  A session that declines about one frame
+// in a hundred holds its cumulative ratio at 0.99 and crossed a single
+// threshold both ways for minutes (GoWR v8.0.3: partly_active <-> active on
+// every card tick).  Amber below 0.98; green again at 0.99.
 inline constexpr double kPartialEnterRatio = 0.98;
 inline constexpr double kPartialLeaveRatio = 0.99;
 
@@ -202,6 +238,17 @@ struct StatusCard {
   std::uint32_t input_height = 0;
   std::uint32_t output_width = 0;
   std::uint32_t output_height = 0;
+  std::uint32_t issues = 0;
+  // Carried for FormatNrCost: the card's cost line.
+  float nr_gpu_ms = 0.f;
+  float nr_present_ms = 0.f;
+  float frame_ms = 0.f;
+  // Carried for the card's Present lines: frame generation and the gaps.
+  std::uint32_t frame_gen_multiplier = 0;
+  bool present_every_frame = true;
+  bool present_before_fg = false;
+  std::uint64_t present_gaps = 0;
+  const char* gap_reason = nullptr;
 };
 
 namespace card_internal {
@@ -242,6 +289,19 @@ inline constexpr const char* kDx11ForeignBody =
 inline constexpr const char* kDx11ForeignFix =
     "To serve the game's own DLSS, set DX11Source=native in [RenoDX.DLSS5] in "
     "ReShade.ini and restart the game.";
+
+// ENV-05: the runtime's version resource declares a Blackwell GPU
+// architecture and no NVIDIA GPU in the system is one.  Named before any
+// driver advice, which cannot help: the reference runtime runs on RTX 50
+// only, and it is the build the README names.
+inline constexpr const char* kGpuOlderTitle = "NR runtime does not support this GPU";
+inline constexpr const char* kGpuOlderBody =
+    "This nvngx_dlssnr.dll is built for GeForce RTX 50-series (Blackwell) "
+    "GPUs, and this GPU is an earlier generation. A driver update cannot "
+    "change that.";
+inline constexpr const char* kGpuOlderFix =
+    "Use an nvngx_dlssnr.dll build that supports this GPU, then restart the "
+    "game.";
 
 // The NOT_ENGAGED rungs past the hint machine, in plain language.  Every one
 // is amber with a fix: DLSS is loaded, so something the player or a support
@@ -378,16 +438,26 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
   StatusCard card;
   card.frames_enhanced = in.verdict.injected;
   card.frames_eligible = in.verdict.eligible;
+  card.nr_gpu_ms = in.nr_gpu_ms;
+  card.nr_present_ms = in.nr_present_ms;
+  card.frame_ms = in.frame_ms;
+  card.frame_gen_multiplier = in.present ? in.frame_gen_multiplier : 0;
+  card.present_every_frame = in.present_every_frame;
+  card.present_before_fg = in.present_before_fg;
+  card.present_gaps = in.present ? in.present_gaps : 0;
+  card.gap_reason = in.gap_reason;
   card.input_width = in.input_width;
   card.input_height = in.input_height;
   card.output_width = in.output_width;
   card.output_height = in.output_height;
+  const bool d3d11 = Equal(in.verdict.api, "d3d11");
   if (Equal(in.verdict.path, "foreign")) {
     card.path_note = "Running through a third-party tool's Direct3D 12 DLSS.";
-  } else if (Equal(in.verdict.path, "bridge")) {
+  } else if (Equal(in.verdict.path, "bridge")
+             || (Equal(in.verdict.path, "present") && d3d11)) {
+    // The Present hook point on Direct3D 11 runs through the bridge too.
     card.path_note = "Running through the Direct3D 11 bridge.";
   }
-  const bool d3d11 = Equal(in.verdict.api, "d3d11");
 
   switch (in.verdict.state) {
     case NrState::kOff:
@@ -436,6 +506,10 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
                "Place nvngx_dlssnr.dll in the game's folder, next to the "
                "addon.",
                "Restart the game.");
+      } else if (in.gpu_older) {
+        Set(card, CardId::kRuntimeFailed, CardTone::kBad, CardGlyph::kCross,
+            card_internal::kGpuOlderTitle, card_internal::kGpuOlderBody);
+        SetFix(card, card_internal::kGpuOlderFix);
       } else {
         Set(card, CardId::kRuntimeFailed, CardTone::kBad, CardGlyph::kCross,
             "NR runtime could not be used",
@@ -448,7 +522,7 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
       }
       return card;
 
-    case NrState::kEngaged:
+    case NrState::kEngaged: {
       if (in.active_features == 0) {
         Set(card, CardId::kWaitingForDlss, CardTone::kIdle, CardGlyph::kWaiting,
             "NR is waiting for DLSS",
@@ -456,23 +530,42 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
             "after a resolution or quality change.");
         return card;
       }
-      if (in.verdict.ratio >= (in.partial_latched ? kPartialLeaveRatio : kPartialEnterRatio)
-          || in.verdict.eligible < kPartialMinEligible) {
+      card.issues = in.issues;
+      const bool whole =
+          in.verdict.eligible < kPartialMinEligible
+          || in.verdict.ratio
+                 >= (in.partial_latched ? kPartialLeaveRatio : kPartialEnterRatio);
+      if (whole && in.issues != 0) {
+        // Engaged is not the same as well: the SH2 session ran its
+        // stabilizer without motion on 80.5% of frames under a green card.
+        // The issues themselves, each with its fix, are listed below it.
+        Set(card, CardId::kActiveWithIssues, CardTone::kWarn, CardGlyph::kWarning,
+            in.issues == 1 ? "Neural Rendering is active, with 1 issue"
+                           : "Neural Rendering is active, with %u issues",
+            "NR is enhancing frames, but the issues listed below lower what "
+            "it can do.");
+        SetFix(card, "Each issue below names what to change.");
+        return card;
+      }
+      if (whole) {
         Set(card, CardId::kActive, CardTone::kGood, CardGlyph::kCheck,
             "Neural Rendering is active",
-            in.pre_sr ? "Enhancing the game's DLSS input before upscaling"
-                      : "Replacing the game's DLSS output");
+            in.present  ? "Enhancing the frame the game presents"
+            : in.pre_sr ? "Enhancing the game's DLSS input before upscaling"
+                        : "Replacing the game's DLSS output");
         return card;
       }
       Set(card, CardId::kPartlyActive, CardTone::kWarn, CardGlyph::kWarning,
           "Neural Rendering is partly active",
-          in.pre_sr ? "Enhancing the game's DLSS input before upscaling"
-                    : "Replacing the game's DLSS output");
+          in.present  ? "Enhancing the frame the game presents"
+          : in.pre_sr ? "Enhancing the game's DLSS input before upscaling"
+                      : "Replacing the game's DLSS output");
       SetFix(card,
              "Open Diagnostics: 'Skipped because' names why the other frames "
              "were skipped.");
       card.action = CardAction::kOpenDiagnostics;
       return card;
+    }
 
     case NrState::kNotEngaged:
     default:
@@ -489,12 +582,34 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
         SetFix(card, card_internal::kDx11ForeignFix);
         return card;
       }
-      Set(card, CardId::kDx11Game, CardTone::kIdle, CardGlyph::kIdle,
-          "DLSS on an API NR does not serve",
-          "This game runs DLSS without presenting through Direct3D 12 or "
-          "Direct3D 11, the two APIs Neural Rendering serves. The addon is "
-          "loaded and safe; nothing is wrong.");
-      return card;
+      break;
+    case 2u:
+    case 1u:
+    default:
+      break;
+  }
+  // ENV-07: a game that presents through Vulkan or another API and never
+  // through Direct3D (api=other) ended at "DLSS has not started - turn on
+  // DLSS / set EnableHooks=1", and neither can help.  Nothing is wrong, and
+  // the one thing the player can change is the game's API.  Only once an
+  // NGX module is loaded (past ngx_hooked, which says "this game isn't using
+  // DLSS" and is true of most Vulkan games) and past the starting grace.
+  const bool other_api = Equal(in.verdict.api, "other") && !in.starting
+                         && in.verdict.stage != FunnelStage::kNgxHooked;
+  if (in.dlss_hint == 3u || other_api) {
+    Set(card, CardId::kDx11Game, CardTone::kIdle, CardGlyph::kIdle,
+        "DLSS on an API NR does not serve",
+        "This game runs DLSS without presenting through Direct3D 12, "
+        "Direct3D 11, or Vulkan. The addon is "
+        "loaded and safe; nothing is wrong.");
+    if (other_api) {
+      SetFix(card,
+             "If the game offers DirectX 12 in its graphics settings, switch "
+             "to it and restart the game.");
+    }
+    return card;
+  }
+  switch (in.dlss_hint) {
     case 2u:
       Set(card, CardId::kFrameGenOnly, CardTone::kWarn, CardGlyph::kWarning,
           "NR is idle - only Frame Generation is on",
@@ -546,16 +661,33 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
         "Nothing is broken.");
     return card;
   }
+  if (in.gpu_older && in.verdict.stage == FunnelStage::kNrFeatureReady) {
+    Set(card, CardId::kNotRunning, CardTone::kWarn, CardGlyph::kWarning,
+        card_internal::kGpuOlderTitle, card_internal::kGpuOlderBody);
+    SetFix(card, card_internal::kGpuOlderFix);
+    return card;
+  }
   card_internal::NotRunningRung(card, in.verdict);
   return card;
 }
 
 // U4: the HUD pill shows a card only while NR is not working.  Gray (at rest,
-// or off by choice) and green stay silent, and so does "partly active", which
-// is working: a pill that is always there trains a player to ignore it.
+// or off by choice) and green stay silent, and so do "partly active" and
+// "active, with issues", which are working: a pill that is always there
+// trains a player to ignore it.  The issues have their own fading notice.
 inline bool ShowsOnHud(const StatusCard& card) {
   return card.tone == CardTone::kBad
-         || (card.tone == CardTone::kWarn && card.id != CardId::kPartlyActive);
+         || (card.tone == CardTone::kWarn && card.id != CardId::kPartlyActive
+             && card.id != CardId::kActiveWithIssues);
+}
+
+// The card's title in the panel's language; the issue count is the one
+// title with a number in it.
+inline int FormatCardTitle(char* buffer, std::size_t size, const StatusCard& card) {
+  if (card.id == CardId::kActiveWithIssues) {
+    return std::snprintf(buffer, size, Tr(card.title), card.issues);
+  }
+  return std::snprintf(buffer, size, "%s", Tr(card.title));
 }
 
 // The card's second line: counts and sizes, for the cards that have them,
@@ -575,6 +707,7 @@ inline int FormatCardDetail(char* buffer, std::size_t size,
   }
   switch (card.id) {
     case CardId::kActive:
+    case CardId::kActiveWithIssues:
       return std::snprintf(
           buffer, size, Tr("%s%s%llu frames enhanced this session"), sizes,
           sized ? " | " : "",
@@ -588,6 +721,30 @@ inline int FormatCardDetail(char* buffer, std::size_t size,
     default:
       return 0;
   }
+}
+
+// NR's cost (rc11, NRCostMeter): its GPU time per frame NR enhances
+// (`gpu_ms`, per NR evaluate since rc5) and, while NR's share of each
+// presented frame (`present_ms`) is under 90 % of the frame, the frame rate
+// without it beside the one now.  The estimate subtracts the per-present
+// share, not gpu_ms: under frame generation a present carries half an
+// evaluate, and frame_ms is the present interval.  An estimate, and worded as
+// one: it holds while the GPU limits the frame.  `translate`: the panel's
+// language; the log's "NR cost:" line is English.  Writes nothing (returns
+// 0) while the cost is unmeasured.
+inline int FormatNrCost(char* buffer, std::size_t size, float gpu_ms, float present_ms,
+                        float frame_ms, bool translate) {
+  if (size == 0) return 0;
+  buffer[0] = '\0';
+  if (gpu_ms <= 0.f || present_ms <= 0.f || frame_ms <= 0.f) return 0;
+  if (present_ms >= 0.9f * frame_ms) {
+    const char* format = "NR: %.1f ms of GPU time per frame";
+    return std::snprintf(buffer, size, translate ? Tr(format) : format, gpu_ms);
+  }
+  const char* format =
+      "NR: %.1f ms of GPU time per frame (estimate: %.0f fps without NR, %.0f fps with it)";
+  return std::snprintf(buffer, size, translate ? Tr(format) : format, gpu_ms,
+                       1000.f / (frame_ms - present_ms), 1000.f / frame_ms);
 }
 
 // i18n: end

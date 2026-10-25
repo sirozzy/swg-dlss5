@@ -1,15 +1,19 @@
-Texture2D<float4> Original : register(t0);
-Texture2D<float4> Proxy : register(t1);
-Texture2D<float4> Neural : register(t2);
-Texture2D<float4> OutputOriginal : register(t3);
-RWTexture2D<float4> Output : register(u0);
+// Vulkan (v8.1): vk_binding.hlsli (std430 puts Padding at byte 64, as the
+// D3D12 cbuffer does).
+#include "vk_binding.hlsli"
+VK_BINDING(0) Texture2D<float4> Original : register(t0);
+VK_BINDING(1) Texture2D<float4> Proxy : register(t1);
+VK_BINDING(2) Texture2D<float4> Neural : register(t2);
+VK_BINDING(3) Texture2D<float4> OutputOriginal : register(t3);
+VK_BINDING(4) RWTexture2D<float4> Output : register(u0);
 
-// Legacy cbuffer view: dwords 0..14 named, dwords 15..18 the float4 padding.
-// Declared size 76 B (rounded to 80 by HLSL); the root signature carries 24
-// dwords (96 B) and the legacy shaders never read beyond dword 19, so the
-// v9 Phase 6 extension (dwords 20..23, see the map at kV6CBuffer) is inert
-// here.
-cbuffer CodecConstants : register(b0) {
+// Legacy cbuffer view: dwords 0..14 named, dword 15 unread, dwords 16..19 the
+// float4 padding (a float4 starts on a 16-byte register: fxc /Fc places it at
+// offset 64).  Declared size 80 B; the root signature carries 28
+// dwords (112 B; v8.0.1 grew it from 24 for the v6 style highlight guard at
+// dword 24) and the legacy shaders never read beyond dword 19, so every
+// extension dword past this view is inert here.
+PUSH_CONSTANTS(CodecConstants) {
   uint2 Size;
   uint2 SourceSize;
   uint2 SourceBase;
@@ -23,16 +27,14 @@ cbuffer CodecConstants : register(b0) {
   // float4 (not float[]) so the declared cbuffer size stays 16-byte aligned
   // (76 -> 80 B) - a scalar array would 16-byte-stride past it and trip the
   // debug layer's undersized-root-constant check against the root signature.
+  // Padding.x (dword 16) is one program's own extension, written after the
+  // shared bind (BindCodec leaves it 0): legacy_apply's dark gate, and
+  // legacy_encode's area-footprint switch.
+  // Padding.y (dword 17): legacy_apply's smooth dark-gate switch (mode 2).
   float4 Padding;
-  // dwords 20..23 unused; the foveated grid (foveation.hlsli) is dwords
-  // 24..27 in every codec view.  0 = uniform axis.
-  float4 Padding2;
-  uint2 Foveation;
-  float2 FoveationGmax;
 };
 
 #include "codec_math.hlsli"
-#include "foveation.hlsli"
 
 // ST.2084 (PQ) transfer, reference white normalized to 1.0 = 10000 nits.
 float3 LinearToPQ(float3 lin) {
@@ -145,28 +147,16 @@ float3 UpgradeToneMap(float3 original, float3 proxy, float3 neural) {
 // black-level restore measuring NR's own lift while the look shapes).
 float3 ResolvePixel(uint2 pixel, float3 source) {
   const uint2 proxy_size = max(ProxySize, uint2(1, 1));
-  uint2 proxy_pixel = min(
+  const uint2 proxy_pixel = min(
       uint2(((float2(pixel) + 0.5) * float2(proxy_size)) / float2(Size)),
       proxy_size - 1);
-  [branch] if (FovAny(Foveation)) {
-    proxy_pixel = min(
-        uint2(max(FovFullToWorkPos(pixel, Size, proxy_size, Foveation, FoveationGmax) + 0.5,
-                  0.0)),
-        proxy_size - 1u);
-  }
   // The neural surface can run below the output resolution (v5 NR resolution
   // control): sample it with the same scaled mapping as the proxy.  At
   // 1:1 (native) the mapping collapses to the identity.
   const uint2 neural_size = max(NeuralSize, uint2(1, 1));
-  uint2 neural_pixel = min(
+  const uint2 neural_pixel = min(
       uint2(((float2(pixel) + 0.5) * float2(neural_size)) / float2(Size)),
       neural_size - 1);
-  [branch] if (FovAny(Foveation)) {
-    neural_pixel = min(
-        uint2(max(FovFullToWorkPos(pixel, Size, neural_size, Foveation, FoveationGmax) + 0.5,
-                  0.0)),
-        neural_size - 1u);
-  }
 
   float3 original;
   float3 proxy;
@@ -186,7 +176,13 @@ float3 ResolvePixel(uint2 pixel, float3 source) {
     original = source;
     proxy = Proxy.Load(int3(proxy_pixel, 0)).rgb;
     neural = Neural.Load(int3(neural_pixel, 0)).rgb;
-    upgraded = lerp(original, neural, TransferStrength);
+    // An SDR frame has no HDR to transfer to: NR's result goes in whole, and
+    // HDR Transfer Strength (greyed out in the panel) does not fade it.  It
+    // used to, so a value saved for an HDR path zeroed NR here: Alan Wake 2
+    // at the Present hook point on an SDR swapchain with
+    // NRTransferStrength=0 changed no pixel while the verdict said ENGAGED
+    // (v8.0.0).
+    upgraded = neural;
   }
 
   const float original_y = Luminance(original);

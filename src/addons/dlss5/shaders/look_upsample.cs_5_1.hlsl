@@ -27,22 +27,43 @@
 static const float kSpatialSigma = 0.5;  // NR pixels
 static const float kRangeSigma = 0.5;    // stops
 
-float3 EditAt(int2 pixel, out float guide) {
-  const float4 neural = Neural.Load(int3(pixel, 0));
-  guide = neural.a;
-  return log2(max(SrgbDecode(neural.rgb), kRatioFloor))
-      - log2(max(SrgbDecode(Proxy.Load(int3(pixel, 0)).rgb), kRatioFloor));
+// The group's NR tile (v8.0.2, when Auto made this the default): the edit
+// and the decoded P of every NR pixel its 16x16 output pixels read, each
+// computed once - at 2x every NR pixel was decoded for 16 taps (0.65 ms of
+// the 0.72 ms look stage at 3840x2160).  A pixel's window is base - 1 ..
+// base + 2, and base moves at most 16 NR pixels across the group while NR's
+// grid is not larger than the output (look::TransportWanted), so a 20x20
+// tile from the group's first base - 1 holds every tap and the bilinear P.
+// Every value is the per-tap arithmetic unchanged; the index is clamped so a
+// grid outside that contract reads wrong taps, never outside the tile.
+static const int kTile = 20;
+groupshared float4 tile_edit[kTile * kTile];   // e per channel, .a = G_low
+groupshared float3 tile_proxy[kTile * kTile];  // P, sRGB-decoded
+
+uint TileIndex(int2 local) {
+  const int2 at = clamp(local, 0, kTile - 1);
+  return uint(at.y * kTile + at.x);
 }
 
 [numthreads(16, 16, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID) {
+void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
+          uint group_index : SV_GroupIndex) {
+  const int2 last = int2(NrSize) - 1;
+  const int2 origin = int2(floor((float2(group_id.xy * 16u) + 0.5) * float2(NrSize)
+                                 / float2(Size) - 0.5)) - 1;
+  for (uint i = group_index; i < uint(kTile * kTile); i += 256u) {
+    const int2 tap = clamp(origin + int2(i % uint(kTile), i / uint(kTile)), 0, last);
+    const float4 neural = Neural.Load(int3(tap, 0));
+    const float3 proxy = SrgbDecode(Proxy.Load(int3(tap, 0)).rgb);
+    tile_proxy[i] = proxy;
+    tile_edit[i] = float4(log2(max(SrgbDecode(neural.rgb), kRatioFloor))
+                              - log2(max(proxy, kRatioFloor)),
+                          neural.a);
+  }
+  GroupMemoryBarrierWithGroupSync();
   const int2 pixel = int2(dispatch_id.xy);
   if (any(dispatch_id.xy >= Size)) return;
-  const int2 last = int2(NrSize) - 1;
-  float2 position = (float2(pixel) + 0.5) * float2(NrSize) / float2(Size) - 0.5;
-  [branch] if (FovAny(Foveation)) {
-    position = FovFullToWorkPos(uint2(pixel), Size, NrSize, Foveation, FoveationGmax);
-  }
+  const float2 position = (float2(pixel) + 0.5) * float2(NrSize) / float2(Size) - 0.5;
   const int2 base = int2(floor(position));
   const bool linear_reference = (Flags & kFlagRefLinear) != 0u;
   const float3 reference = Reference.Load(int3(pixel, 0)).rgb;
@@ -59,14 +80,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       const float2 distance = float2(tap) - position;
       const float ws = exp(-dot(distance, distance)
                            / (2.0 * kSpatialSigma * kSpatialSigma));
-      float guide_low;
-      const float3 edit = EditAt(clamp(tap, 0, last), guide_low);
-      const float difference = guide_full - guide_low;
+      const float4 edit = tile_edit[TileIndex(tap - origin)];
+      const float difference = guide_full - edit.a;
       const float wr = exp(-(difference * difference)
                            / (2.0 * kRangeSigma * kRangeSigma));
-      joint += ws * wr * edit;
+      joint += ws * wr * edit.rgb;
       joint_weight += ws * wr;
-      spatial += ws * edit;
+      spatial += ws * edit.rgb;
       spatial_weight += ws;
     }
   }
@@ -79,10 +99,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const int2 b1 = min(b0 + 1, last);
   const float2 f = clamped - float2(b0);
   const float3 proxy_up =
-      SrgbDecode(Proxy.Load(int3(b0, 0)).rgb) * (1.0 - f.x) * (1.0 - f.y)
-      + SrgbDecode(Proxy.Load(int3(int2(b1.x, b0.y), 0)).rgb) * f.x * (1.0 - f.y)
-      + SrgbDecode(Proxy.Load(int3(int2(b0.x, b1.y), 0)).rgb) * (1.0 - f.x) * f.y
-      + SrgbDecode(Proxy.Load(int3(b1, 0)).rgb) * f.x * f.y;
+      tile_proxy[TileIndex(b0 - origin)] * (1.0 - f.x) * (1.0 - f.y)
+      + tile_proxy[TileIndex(int2(b1.x, b0.y) - origin)] * f.x * (1.0 - f.y)
+      + tile_proxy[TileIndex(int2(b0.x, b1.y) - origin)] * (1.0 - f.x) * f.y
+      + tile_proxy[TileIndex(b1 - origin)] * f.x * f.y;
   const float3 gain = exp2(edit_up);
   const float3 neural_up = linear_reference
       ? max(proxy_up, kRatioFloor) * gain

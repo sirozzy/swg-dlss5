@@ -192,43 +192,6 @@ inline std::string FileDigestHex(const std::filesystem::path& path, const wchar_
 // report.json
 // ---------------------------------------------------------------------------
 
-struct TextExcerpt {
-  std::string text;
-  uint64_t file_bytes = 0;
-  uint64_t omitted_bytes = 0;
-};
-
-// Keep the startup contract and the events nearest the report together. A
-// tail-only excerpt hides loader, hook and route decisions in long sessions.
-inline TextExcerpt ReadTextExcerpt(const std::filesystem::path& path, size_t limit,
-                                   size_t startup_bytes = 256u << 10) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in || limit == 0) return {};
-  const std::streamoff end = in.tellg();
-  if (end < 0) return {};
-  TextExcerpt result;
-  result.file_bytes = static_cast<uint64_t>(end);
-  const auto read_at = [&](uint64_t offset, size_t bytes) {
-    std::string part(bytes, '\0');
-    in.clear();
-    in.seekg(static_cast<std::streamoff>(offset));
-    in.read(part.data(), static_cast<std::streamsize>(part.size()));
-    part.resize(static_cast<size_t>((std::max)(in.gcount(), std::streamsize(0))));
-    return part;
-  };
-  if (result.file_bytes <= limit) {
-    result.text = read_at(0, static_cast<size_t>(result.file_bytes));
-  } else {
-    const size_t head = (std::min)(startup_bytes, limit / 2);
-    const size_t tail = limit - head;
-    result.omitted_bytes = result.file_bytes - head - tail;
-    result.text = read_at(0, head) + "\n[middle " + std::to_string(result.omitted_bytes)
-                  + " bytes omitted from source file]\n"
-                  + read_at(result.file_bytes - tail, tail);
-  }
-  return result;
-}
-
 inline std::string JsonString(std::string_view text) {
   std::string out = "\"";
   for (const char c : text) {

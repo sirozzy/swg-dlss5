@@ -10,6 +10,10 @@
 //     TraceHistogram[129]     |a| > 1 stop
 //     TraceHistogram[130]     halo: more than 2 stops below the block's
 //                             brightest input and darkened by over 0.1 stop
+//     TraceHistogram[131]     halo2: darkened by over 0.1 stop and more than
+//                             2 stops ABOVE the block's darkest input - the
+//                             min-polarity twin, the bright-side skirt's
+//                             signature (v8)
 //     TraceBlocks[block]      mean a, mean I, mean |c_r|_w, mean |c_t|_w
 // edit_trace.hpp reads both back; look_reference.py (trace) mirrors them.
 
@@ -20,6 +24,7 @@ static const float kTraceStep = 1.0 / 16.0;
 
 groupshared uint g_histogram[kTraceWords];
 groupshared uint g_peak;
+groupshared uint g_trough;
 groupshared float4 g_sum[256];
 
 // Order-preserving float -> uint, so InterlockedMax finds the float maximum.
@@ -40,7 +45,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
     return;
   }
   if (index < kTraceWords) g_histogram[index] = 0u;
-  if (index == 0u) g_peak = 0u;
+  if (index == 0u) {
+    g_peak = 0u;
+    g_trough = 0xFFFFFFFFu;  // above every OrderedFloat input
+  }
   GroupMemoryBarrierWithGroupSync();
 
   const int2 origin = int2(group.xy) * 32 + int2(thread.xy) * 2;
@@ -68,6 +76,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
       InterlockedAdd(g_histogram[kTraceBins], 1u);
       if (abs(x.a) > 1.0) InterlockedAdd(g_histogram[kTraceBins + 1u], 1u);
       InterlockedMax(g_peak, OrderedFloat(x.I));
+      InterlockedMin(g_trough, OrderedFloat(x.I));
       sum += float4(x.a, x.I, sqrt(dot(kW, c_r * c_r)), sqrt(dot(kW, c_t * c_t)));
     }
   }
@@ -75,10 +84,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID,
   GroupMemoryBarrierWithGroupSync();
 
   const float peak = UnorderedFloat(g_peak);
+  const float trough = UnorderedFloat(g_trough);
   [unroll]
   for (uint j = 0; j < 4u; ++j) {
     if (valid[j] && peak - I[j] > 2.0 && a[j] < -0.1) {
       InterlockedAdd(g_histogram[kTraceBins + 2u], 1u);
+    }
+    if (valid[j] && I[j] - trough > 2.0 && a[j] < -0.1) {
+      InterlockedAdd(g_histogram[kTraceBins + 3u], 1u);
     }
   }
   for (uint stride = 128u; stride > 0u; stride >>= 1) {
