@@ -87,6 +87,17 @@ static const uint kFlagTransport = 1u << 4;
 static const uint kFlagRefLinear = 1u << 5;
 static const uint kFlagHistoryValid = 1u << 6;
 static const uint kFlagRangeConfidence = 1u << 7;
+// Turbo (SWG edition): NR did not run this frame; the compose carries the
+// history's edit over to this frame's input (look_compose).
+static const uint kFlagHold = 1u << 8;
+// How much better the still candidate's 3x3 patch must match, in stops of
+// input summed over the patch.
+static const float kStillMargin = 0.1;
+// A held frame's fallback weights: exp2(-sharpness * input mismatch in
+// stops), so 0.1 stop weighs 0.5 and a stop next to nothing; the plain mean
+// at the pixel keeps the prior's weight where no sample matches (dark noise).
+static const float kFallbackSharpness = 7.0;
+static const float kFallbackPrior = 0.25;
 
 static const float kRatioFloor = 1.0 / 1024.0;  // v6_resolve's N/P floor
 static const float3 kW = float3(0.212639, 0.715169, 0.072192);

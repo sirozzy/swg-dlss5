@@ -29,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -67,6 +68,8 @@
 #include "../../utils/float16.hpp"
 #include "../../utils/path.hpp"
 #include "../../utils/vtable.hpp"
+#include "renodx_compat.hpp"
+#include "patch_notes.h"
 #include "arg_plausibility.hpp"
 #include "bridge_params.hpp"
 #include "cmd_slots.hpp"
@@ -289,6 +292,9 @@ struct NrFeatureSlot {
   float logged_model[9] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
   int64_t model_logged_ns = 0;
   LookHistory look_history;
+  // Turbo (SWG edition): frames since this slot's last evaluate that carried
+  // its edit over instead, so the next evaluate's motion spans them too.
+  uint32_t turbo_held = 0;
 };
 
 // Where a relative-HDR frame's NR input scale comes from (NRFeedMode; the
@@ -861,7 +867,18 @@ struct PresentTarget {
   bool ui_correction = false;
   // True only for the final swapchain pass, never the pre-FG/HUD-less pass.
   bool capture_display = false;
+  // Turbo asks this frame to carry NR's last edit over instead of evaluating
+  // (ProcessInline decides whether every pass can).
+  bool turbo_hold = false;
 };
+
+// Turbo (SWG edition, the simple panel's switch): NR evaluates every second
+// game frame at the Present hook point, and the frame between reuses its
+// last edit along the motion vectors (look_compose, kFlagHold).  Measured
+// 2026-10-26 on an RTX 4090: each pass costs about 2.4 ms that no working
+// resolution removes, so skipping whole evaluates is the only way past it.
+inline std::atomic_bool swg_turbo{false};
+inline std::atomic_uint64_t turbo_held_frames{0};
 
 inline HMODULE addon_module = nullptr;
 inline DirectApi direct_api;
@@ -7959,7 +7976,10 @@ inline LookRoute RunLookStage(
     NrFeatureSlot& slot,
     uint32_t pass,
     const LookChain& chain,
-    const EvaluationContract& frame) {
+    const EvaluationContract& frame,
+    // Turbo: NR did not evaluate this pass; the compose carries the history's
+    // edit over (ProcessInline only asks where the history is live).
+    bool hold) {
   const uint32_t codec_set = pass * kCodecSrvSetStride;
   const LookRoute unchanged{
       codec_set, res.input_width, res.input_height, res.input_width, res.input_height};
@@ -8004,6 +8024,7 @@ inline LookRoute RunLookStage(
       .full_height = res.height,
       .reference_linear = res.hdr_mode != 0,
       .transport = transport,
+      .hold = hold,
   };
 
   if ((live & kLookSurfaceTrace) != 0) {
@@ -8045,7 +8066,9 @@ inline LookRoute RunLookStage(
   }
   const bool whole_edit = settings.stabilize_alpha > 0.f;
   if (temporal) {
-    PlanLookHistory(history, slot.model_reset, whole_edit, now_ns, &look_frame);
+    // A held frame sent no Reset: the slot's flag is the last evaluate's,
+    // whose restart that evaluate already made.
+    PlanLookHistory(history, slot.model_reset && !hold, whole_edit, now_ns, &look_frame);
     bindings.history_in = history.buffers[history.written]->GetGPUVirtualAddress();
     bindings.history_out = history.buffers[history.written ^ 1u]->GetGPUVirtualAddress();
     submission::TrackUse(command_list, history.buffers[0]);
@@ -9539,6 +9562,29 @@ inline bool ProcessInline(
   float final_pass_transfer = 0.f;
   float final_pass_color = 0.f;
   bool final_pass_shaped = false;
+  // Turbo (present_path.hpp asks on every second game frame): carry NR's
+  // last edit over instead of evaluating, where every pass can - a matured
+  // handle with nothing to reset, and a live history of the same filter at
+  // this NR resolution.  Anything else evaluates as usual.
+  const bool turbo_hold =
+      present != nullptr && present->turbo_hold && !capture_this_eval
+      && look_chain.settings.stabilize != 0
+      && (look_chain.wanted & res.look_surfaces & kLookSurfaceOutput) != 0
+      && codec_pipeline.look.compose != nullptr
+      && std::all_of(feature.slots, feature.slots + requested_stack, [&](const NrFeatureSlot& slot) {
+           const LookHistory& history = slot.look_history;
+           return slot.handle != nullptr && !slot.failed && !slot.pending_reset
+                  && slot.acknowledged_reset_epoch == chain_reset_epoch && history.valid
+                  && history.whole_edit == (look_chain.settings.stabilize_alpha > 0.f)
+                  && history.width == res.input_width && history.height == res.input_height
+                  && SteadyNowNs() - history.last_ns
+                         < static_cast<int64_t>(look::kHistoryMaxGapSeconds * 1e9f);
+         });
+  if (turbo_hold && turbo_held_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
+    Log(reshade::log::level::info,
+        "Turbo engaged: NR evaluates every second frame, and the frames between carry its last"
+        " edit over along the game's motion vectors");
+  }
   for (uint32_t pass = 0; pass < requested_stack; ++pass) {
     // Encode source and decode reference for this pass: the copied DLSS
     // output for the first pass, the previous pass's decoded result after.
@@ -9737,94 +9783,118 @@ inline bool ProcessInline(
     }
     res.proxy_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    Transition(
-        command_list, res.nr_output,
-        res.nr_output_state,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    res.nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    SetEvaluationParameters(
-        feature,
-        feature.slots[pass],
-        pass,
-        chain_reset_epoch,
-        res,
-        frame,
-        nr_input_width,
-        nr_input_height,
-        feature_out_width,
-        feature_out_height);
-
-    if (timers_active) {
-      gpu_timers::Mark(command_list, gpu_timers::PassEvalStart(pass));
-    }
-    // The NGX runtime records this handle's work into the game's list: a
-    // tracked use, so a later retirement waits for exactly this submission.
-    submission::TrackUse(command_list, feature.slots[pass].handle);
-    NVSDK_NGX_Result nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
-    {
-      DirectCallScope ngx_direct_call;
-      try {
-        nr_result = feature.slots[pass].via_core
-            ? core_evaluate_feature(
-                  command_list,
-                  feature.slots[pass].handle,
-                  feature.slots[pass].parameters,
-                  nullptr)
-            : direct_api.evaluate(
-                  command_list,
-                  feature.slots[pass].handle,
-                  feature.slots[pass].parameters,
-                  nullptr);
-      } catch (...) {
-        // The shared failure path below retains the game DLSS output,
-        // releases the handle, and arms the correct retry policy; the
-        // exception only substitutes the result code.
-        Log(reshade::log::level::error, "feature 18 evaluate raised an exception");
-        nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+    if (turbo_hold) {
+      // No evaluate: nr_output keeps the last one's result (resting as a
+      // shader resource, where the look set expects it), which the held
+      // compose does not read.  The empty mark pair keeps the timers' pass
+      // layout, so the cost meter averages held frames in at no model time.
+      if (timers_active) {
+        gpu_timers::Mark(command_list, gpu_timers::PassEvalStart(pass));
+        gpu_timers::Mark(command_list, gpu_timers::PassEvalEnd(pass));
       }
-    }
-    last_result = static_cast<uint32_t>(nr_result);
-    if (NVSDK_NGX_FAILED(nr_result)) {
-      stack_failure = nr_result;
-      failed_pass = pass;
-      break;
-    }
-    last_model_pass = static_cast<int32_t>(pass);
-    // Decode pass: blend the neural result over this pass's reference image
-    // and upscale from the NR working resolution to the output resolution.
-    // v6 HDR resolves in LINEAR source units onto the work ping-pong
-    // surface (no transfer function until the single commit below).
-    UavBarrier(command_list, res.nr_output);
-    if (timers_active) {
-      gpu_timers::Mark(command_list, gpu_timers::PassEvalEnd(pass));
-    }
-    if (capture_this_eval) {
-      // Diagnostics: the RAW neural output, before any transfer - evidence
-      // of what the model actually returns for the conditioned proxy.  With
-      // a multi-pass stack each pass records its own plane.
-      Transition(
-          command_list, res.nr_output,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_COPY_SOURCE);
-      screenshot::RecordStackPlaneCopy(
-          device, command_list, res.nr_output,
-          res.input_width, res.input_height,
-          "neural", pass, requested_stack);
-      Transition(
-          command_list, res.nr_output,
-          D3D12_RESOURCE_STATE_COPY_SOURCE,
-          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ++feature.slots[pass].turbo_held;
     } else {
       Transition(
           command_list, res.nr_output,
-          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          res.nr_output_state,
+          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      res.nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      // After Turbo's held frames NR's own history is that many frames older
+      // than these motion vectors reach: scale them to span the gap
+      // (constant velocity).  The look history moved every frame and keeps
+      // the game's scale.
+      // (The 2026-10-27 lab: one frame of motion, or a reset on every
+      // evaluate instead, changed nothing visible; the ghost was the held
+      // frames', kFlagHold's still candidate.)
+      const float motion_frames = 1.f + static_cast<float>(feature.slots[pass].turbo_held);
+      feature.slots[pass].turbo_held = 0;
+      EvaluationContract nr_frame = frame;
+      nr_frame.motion_scale_x *= motion_frames;
+      nr_frame.motion_scale_y *= motion_frames;
+      SetEvaluationParameters(
+          feature,
+          feature.slots[pass],
+          pass,
+          chain_reset_epoch,
+          res,
+          nr_frame,
+          nr_input_width,
+          nr_input_height,
+          feature_out_width,
+          feature_out_height);
+
+      if (timers_active) {
+        gpu_timers::Mark(command_list, gpu_timers::PassEvalStart(pass));
+      }
+      // The NGX runtime records this handle's work into the game's list: a
+      // tracked use, so a later retirement waits for exactly this submission.
+      submission::TrackUse(command_list, feature.slots[pass].handle);
+      NVSDK_NGX_Result nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+      {
+        DirectCallScope ngx_direct_call;
+        try {
+          nr_result = feature.slots[pass].via_core
+              ? core_evaluate_feature(
+                    command_list,
+                    feature.slots[pass].handle,
+                    feature.slots[pass].parameters,
+                    nullptr)
+              : direct_api.evaluate(
+                    command_list,
+                    feature.slots[pass].handle,
+                    feature.slots[pass].parameters,
+                    nullptr);
+        } catch (...) {
+          // The shared failure path below retains the game DLSS output,
+          // releases the handle, and arms the correct retry policy; the
+          // exception only substitutes the result code.
+          Log(reshade::log::level::error, "feature 18 evaluate raised an exception");
+          nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+        }
+      }
+      last_result = static_cast<uint32_t>(nr_result);
+      if (NVSDK_NGX_FAILED(nr_result)) {
+        stack_failure = nr_result;
+        failed_pass = pass;
+        break;
+      }
+      last_model_pass = static_cast<int32_t>(pass);
+      // Decode pass: blend the neural result over this pass's reference image
+      // and upscale from the NR working resolution to the output resolution.
+      // v6 HDR resolves in LINEAR source units onto the work ping-pong
+      // surface (no transfer function until the single commit below).
+      UavBarrier(command_list, res.nr_output);
+      if (timers_active) {
+        gpu_timers::Mark(command_list, gpu_timers::PassEvalEnd(pass));
+      }
+      if (capture_this_eval) {
+        // Diagnostics: the RAW neural output, before any transfer - evidence
+        // of what the model actually returns for the conditioned proxy.  With
+        // a multi-pass stack each pass records its own plane.
+        Transition(
+            command_list, res.nr_output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        screenshot::RecordStackPlaneCopy(
+            device, command_list, res.nr_output,
+            res.input_width, res.input_height,
+            "neural", pass, requested_stack);
+        Transition(
+            command_list, res.nr_output,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      } else {
+        Transition(
+            command_list, res.nr_output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      }
+      res.nr_output_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     }
-    res.nr_output_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // The look stage reshapes the model's edit (or measures it) before the
     // resolve, which then reads the route it returns.
-    const LookRoute route =
-        RunLookStage(command_list, device, res, feature.slots[pass], pass, look_chain, frame);
+    const LookRoute route = RunLookStage(
+        command_list, device, res, feature.slots[pass], pass, look_chain, frame, turbo_hold);
     Transition(
         command_list, write_surface,
         *write_state,
@@ -9889,7 +9959,9 @@ inline bool ProcessInline(
         frame_diffuse_white,
         pass_transfer,
         pass_color,
-        route.shaped);
+        // Held, the codec set's N is the last evaluate's: the restore
+        // measures the lift in the carried-over result instead.
+        route.shaped && !turbo_hold);
     if (timers_active) {
       gpu_timers::Mark(command_list, gpu_timers::PassResolveEnd(pass));
     }
@@ -11046,7 +11118,7 @@ inline bool ProcessInlinePreSR(
     last_model_pass = static_cast<int32_t>(pass);
     // The look stage, as on the after path.
     const LookRoute route =
-        RunLookStage(command_list, device, res, feature.slots[pass], pass, look_chain, frame);
+        RunLookStage(command_list, device, res, feature.slots[pass], pass, look_chain, frame, false);
     Transition(
         command_list,
         write_surface,
@@ -16223,6 +16295,19 @@ inline void ToggleNrFromHotkey(uint32_t toggle_key, bool overlay_open) {
   if (next) RecreateFeatures();
 }
 
+// The SWG simple panel (simple_panel.hpp): its open flag, and the entry
+// points PollHotkeys, OnReshadeOpenOverlay and OnPresent call.  Declared
+// here because the panel is defined after OnOverlay, whose settings,
+// widgets and helpers it uses.
+inline std::atomic_bool simple_panel_open{false};
+// This version's patch notes are unread: the panel shows them first, and the
+// session's toast says so.
+inline std::atomic_bool simple_panel_news{false};
+inline void SimplePanelPoll(bool focused);
+inline bool SimplePanelTakesOverlayKey(bool open, reshade::api::input_source source);
+inline bool SimplePanelDue();
+inline void OnSimplePanel(reshade::api::effect_runtime* runtime);
+
 // Edge-polled once per present, after the generation bump. Toggles NR with the
 // configured key and forwards the screenshot key to the screenshot module.
 // These gameplay polls use GetAsyncKeyState, which ReShade's input hook
@@ -16249,6 +16334,7 @@ inline void PollHotkeys() {
 
   screenshot::PollHotkey(screenshot_hotkey.load(std::memory_order_relaxed),
                          focused);
+  SimplePanelPoll(focused);
   // The e2e lanes' stand-ins for keys and overlay clicks (a test host cannot
   // drive GetAsyncKeyState without taking the desktop's focus, nor the
   // overlay at all): 0 when unset.
@@ -17171,7 +17257,9 @@ inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns) {
     hud_pill.store(ui::ShowsOnHud(card), std::memory_order_relaxed);
   } else if (hud_pill.exchange(false, std::memory_order_relaxed)
              || hud_toast_until_ns.load(std::memory_order_relaxed) == 0) {
-    hud_toast_until_ns.store(now_ns + kHudToastNs, std::memory_order_relaxed);
+    // Long enough to read the line about unread patch notes under it.
+    const int64_t toast_ns = (simple_panel_news.load(std::memory_order_relaxed) ? 3 * kHudToastNs : kHudToastNs);
+    hud_toast_until_ns.store(now_ns + toast_ns, std::memory_order_relaxed);
   }
   if (card_line_refill_ns != 0) {
     card_line_tokens = std::min(
@@ -17194,7 +17282,10 @@ inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns) {
 // capture lane sets hud_overlay_open by hand for that reason.
 inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/,
                                  bool open,
-                                 reshade::api::input_source /*source*/) {
+                                 reshade::api::input_source source) {
+  // SWG edition: Home opens the simple panel instead (true keeps ReShade's
+  // overlay closed).
+  if (SimplePanelTakesOverlayKey(open, source)) return true;
   hud_overlay_open.store(open, std::memory_order_relaxed);
   return false;
 }
@@ -17421,6 +17512,12 @@ inline void OnHudOverlay(reshade::api::effect_runtime* /*runtime*/) {
           .Color(ImGuiCol_Text, ui::tokens::kTextSecondary);
       ImGui::Text(ui::Tr(ui::text::kHudHint), kOverlayTitle,
                   VirtualKeyName(toggle_hotkey.load()).c_str());
+    } else if (!notice && simple_panel_news.load(std::memory_order_relaxed)) {
+      ui::StyleScope news;
+      news.FontSize(ui::SmallFontSize())
+          .Color(ImGuiCol_Text, ui::tokens::kTextSecondary);
+      ImGui::Text("Updated to %s - press Home (or Ctrl+Shift+D) to see what's new.",
+                  patch_notes::kReleases[0].version);
     }
     ImGui::PopTextWrapPos();
   }
@@ -18626,6 +18723,8 @@ inline void OnPresent(
                    || present_ns < health_notice_until_ns.load(std::memory_order_relaxed)),
            OnHudOverlay);
     listen(&hotkeys_listening, overlay_open, OnOverlayHotkeys);
+    static std::atomic_bool simple_panel_listening{false};
+    listen(&simple_panel_listening, SimplePanelDue(), OnSimplePanel);
     // A dock whose tab-select frame never came (the overlay closed first)
     // is done: the next open must not pull this tab to the front.
     if (!overlay_open) {
@@ -21746,6 +21845,9 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
   }
 }
 
+// The SWG simple panel (Ctrl+Shift+D).
+#include "simple_panel.hpp"
+
 // ---------------------------------------------------------------------------
 // The panel capture (test only, U0)
 // ---------------------------------------------------------------------------
@@ -23597,6 +23699,11 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
                             : " | EnableHooks=2: NGX hooks only, "
                               "Streamline modules left unpatched")
                      : " | SAFE MODE: EnableHooks=0, all hooks off (no NR)"));
+      internal::LoadSimplePanelConfig();
+      internal::Log(reshade::log::level::info,
+                    std::string("DLSS 5 for SWG Restoration ") + patch_notes::kReleases[0].version
+                        + " (SWG edition, simple panel on Home / Ctrl+Shift+D)"
+                        + (internal::simple_panel_news.load() ? ", patch notes not read yet" : ""));
       internal::Log(
           reshade::log::level::info,
           "For support, share this ReShade.log and a screenshot of the addon's"
@@ -23669,6 +23776,8 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
           internal::OnOverlayHotkeys);
       reshade::unregister_event<reshade::addon_event::reshade_overlay>(
           internal::OnDockOverlayWindow);
+      reshade::unregister_event<reshade::addon_event::reshade_overlay>(
+          internal::OnSimplePanel);
       if (!internal::ui_capture_dir.empty()) {
         reshade::unregister_event<reshade::addon_event::reshade_overlay>(
             internal::OnUiCaptureOverlay);

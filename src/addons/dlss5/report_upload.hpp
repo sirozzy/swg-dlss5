@@ -77,7 +77,10 @@ inline constexpr Host kHosts[] = {
      4'000'000'000ull},
 };
 
-inline constexpr char kDefaultHosts[] = "litterbox,tempsh";
+// SWG edition: the issue report never leaves the PC.  It is saved as a zip
+// only, whatever NRReportHost says (ParseHosts returns no host); upstream
+// uploads to kHosts on request.
+inline constexpr char kDefaultHosts[] = "none";
 
 // NRReportHost as written: tokens split on ',', ';', white space and the
 // '\0' ReShade's ini reader joins comma-split elements with.  "none" means
@@ -85,7 +88,6 @@ inline constexpr char kDefaultHosts[] = "litterbox,tempsh";
 // for the log; an empty value is the default list.
 inline std::vector<const Host*> ParseHosts(std::string_view raw, std::string* unknown) {
   std::vector<const Host*> hosts;
-  bool any = false;
   for (size_t at = 0; at <= raw.size();) {
     size_t end = at;
     while (end < raw.size() && raw[end] != ',' && raw[end] != ';' && raw[end] != ' '
@@ -96,7 +98,6 @@ inline std::vector<const Host*> ParseHosts(std::string_view raw, std::string* un
     for (char& c : token) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
     at = end + 1;
     if (token.empty()) continue;
-    any = true;
     if (token == "none") return {};
     if (token == "temp.sh") token = "tempsh";
     bool known = false;
@@ -107,7 +108,9 @@ inline std::vector<const Host*> ParseHosts(std::string_view raw, std::string* un
     }
     if (!known && unknown != nullptr) *unknown += (unknown->empty() ? "" : ",") + token;
   }
-  return any ? hosts : ParseHosts(kDefaultHosts, nullptr);
+  // SWG edition: never a host.  The parse above still reports unknown
+  // tokens for the log.
+  return {};
 }
 
 // ---------------------------------------------------------------------------

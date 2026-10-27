@@ -1,0 +1,224 @@
+# Helper script for the SWG DLSS5 installer.
+# install:   extracts the downloaded files and takes the bundled ones, verifies SHA256,
+#            backs up existing files, writes ReShade.ini
+# uninstall: removes exactly the installed files and restores the backups
+param(
+    [Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Action,
+    [Parameter(Mandatory)][string]$DataDir,
+    [string]$Swg,
+    [string]$Tmp,
+    [string]$ModelSha,
+    [string]$Version = '',
+    [switch]$ResetIni
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$ReShadeSha = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7'
+# SWG edition of the add-on and its licence notice, both bundled in the installer
+$AddonSha   = '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002'
+$LicenseSha = 'e4dcc99ff2c03a53c504644354185bc9171d724ec6f38228a5f39be7f24c764c'
+# Files earlier versions of this installer put there: replaced without a backup
+$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc') }
+
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+$LogFile      = Join-Path $DataDir 'install.log'
+$ManifestFile = Join-Path $DataDir 'manifest.json'
+$BackupDir    = Join-Path $DataDir 'backup'
+
+function Log([string]$msg) {
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $msg
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+}
+
+function Get-Sha([string]$path) { (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+function Expand-Entry([string]$zip, [string]$entry, [string]$dest, [string]$sha) {
+    $z = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $e = $z.GetEntry($entry)
+        if (-not $e) { throw "$entry missing in $zip" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+    } finally { $z.Dispose() }
+    $got = Get-Sha $dest
+    if ($got -ne $sha) { throw "Checksum mismatch for ${entry}: $got" }
+}
+
+function Copy-Verified([string]$src, [string]$dest, [string]$sha) {
+    Copy-Item $src $dest -Force
+    $got = Get-Sha $dest
+    if ($got -ne $sha) { throw "Checksum mismatch for $(Split-Path $src -Leaf): $got" }
+}
+
+# The ReShade setup is an EXE with an appended ZIP; .NET cannot open that directly,
+# so the ZIP part is cut out using the end-of-central-directory record.
+function Get-ZipFromSfx([string]$exe, [string]$outZip) {
+    $b = [IO.File]::ReadAllBytes($exe)
+    $stop = [Math]::Max(0, $b.Length - 65557)
+    for ($i = $b.Length - 22; $i -ge $stop; $i--) {
+        if ($b[$i] -eq 0x50 -and $b[$i + 1] -eq 0x4b -and $b[$i + 2] -eq 0x05 -and $b[$i + 3] -eq 0x06) {
+            $cdSize = [BitConverter]::ToUInt32($b, $i + 12)
+            $cdOff  = [BitConverter]::ToUInt32($b, $i + 16)
+            $start  = $i - $cdSize - $cdOff
+            $fs = [IO.File]::Create($outZip)
+            try { $fs.Write($b, $start, $b.Length - $start) } finally { $fs.Close() }
+            return
+        }
+    }
+    throw 'No ZIP found inside the ReShade setup'
+}
+
+function New-ReShadeIni([string]$dx12) {
+    @"
+[ADDON]
+AddonPath=$dx12
+
+[GENERAL]
+EffectSearchPaths=$dx12\reshade-shaders\Shaders\**
+TextureSearchPaths=$dx12\reshade-shaders\Textures\**
+PresetPath=$dx12\ReShadePreset.ini
+NoEffectCache=0
+PerformanceMode=0
+
+[INPUT]
+KeyOverlay=36,0,0,0
+KeyScreenshot=44,0,0,0
+
+[OVERLAY]
+ShowFPS=2
+TutorialProgress=4
+
+[STYLE]
+FontScale=1.500000
+
+[RenoDX.DLSS5]
+ConfigVersion=7
+EnableHooks=2
+NRHookPoint=2
+NRIntensity=0.74
+NRResolutionScale=0.67
+NRStyle=2
+NRPreset=3
+NRLocalTone=1.13
+NRLocalStructure=1
+NRSkinStructure=1
+NRDetailStability=2
+NRPasses=1
+NRUICorrection=1
+NRCostMeter=1
+NRToggleKey=117
+
+[SWG.SimplePanel]
+PatchNotesSeen=$Version
+"@ -replace "`r?`n", "`r`n"
+}
+
+function Install-Dlss5 {
+    $dx12 = Join-Path $Swg 'x64\dx12'
+    if (-not (Test-Path (Join-Path $dx12 'SwgClient_r.exe')) -and -not (Test-Path (Join-Path $dx12 'SwgClient_TC.exe'))) {
+        throw "No DX12 client in $dx12"
+    }
+    Log "Installing $Version into $dx12"
+
+    $work = Join-Path $Tmp 'extract'
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+    $rsZip = Join-Path $work 'reshade.zip'
+    Get-ZipFromSfx (Join-Path $Tmp 'ReShade_Setup_6.8.0_Addon.exe') $rsZip
+    # Zip entries are downloaded, the rest comes with the installer (Tmp)
+    $staged = [ordered]@{
+        'dxgi.dll'              = @{ Zip = $rsZip; Entry = 'ReShade64.dll'; Sha = $ReShadeSha }
+        'renodx-dlss5.addon64'  = @{ Entry = 'renodx-dlss5.addon64'; Sha = $AddonSha }
+        'SWG-DLSS5-LICENSE.txt' = @{ Entry = 'SWG-DLSS5-LICENSE.txt'; Sha = $LicenseSha }
+        'nvngx_dlssnr.dll'      = @{ Zip = (Join-Path $Tmp 'dlssnr.zip'); Entry = 'nvngx_dlssnr.dll'; Sha = $ModelSha }
+    }
+    foreach ($name in $staged.Keys) {
+        $s = $staged[$name]
+        if ($s.Zip) {
+            Expand-Entry $s.Zip $s.Entry (Join-Path $work $name) $s.Sha
+        } else {
+            Copy-Verified (Join-Path $Tmp $s.Entry) (Join-Path $work $name) $s.Sha
+        }
+        Log "verified: $name"
+    }
+
+    # An earlier run (repair after a SWG update) keeps its backups
+    $manifest = @{ Swg = $Swg; Version = $Version; Files = @{}; Backups = @(); IniWritten = $false }
+    if (Test-Path $ManifestFile) {
+        $old = Get-Content $ManifestFile -Raw | ConvertFrom-Json
+        if ($old.Backups) { $manifest.Backups = @($old.Backups) }
+        if ($old.IniWritten) { $manifest.IniWritten = $true }
+    }
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+
+    foreach ($name in $staged.Keys) {
+        $dst = Join-Path $dx12 $name
+        $src = Join-Path $work $name
+        $existing = if (Test-Path $dst) { Get-Sha $dst } else { $null }
+        $ours = ($existing -eq $staged[$name].Sha) -or ($EarlierOwn[$name] -contains $existing)
+        if ($existing -and -not $ours -and ($manifest.Backups -notcontains $name)) {
+            Copy-Item $dst (Join-Path $BackupDir $name) -Force
+            $manifest.Backups += $name
+            Log "backed up: $name"
+        }
+        Copy-Item $src "$dst.dlss5new" -Force
+        Move-Item "$dst.dlss5new" $dst -Force
+        $manifest.Files[$name] = $staged[$name].Sha
+        Log "installed: $name"
+    }
+
+    $ini = Join-Path $dx12 'ReShade.ini'
+    if (-not (Test-Path $ini) -or $ResetIni) {
+        if ((Test-Path $ini) -and ($manifest.Backups -notcontains 'ReShade.ini') -and -not $manifest.IniWritten) {
+            Copy-Item $ini (Join-Path $BackupDir 'ReShade.ini') -Force
+            $manifest.Backups += 'ReShade.ini'
+            Log 'backed up: ReShade.ini'
+        }
+        [IO.File]::WriteAllText($ini, (New-ReShadeIni $dx12), (New-Object Text.UTF8Encoding $false))
+        $manifest.IniWritten = $true
+        Log 'ReShade.ini written'
+    } else {
+        Log 'ReShade.ini already present, left unchanged'
+    }
+
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestFile -Encoding UTF8
+    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    Log 'done'
+}
+
+function Uninstall-Dlss5 {
+    if (-not (Test-Path $ManifestFile)) { Log 'no manifest, nothing to do'; return }
+    $m = Get-Content $ManifestFile -Raw | ConvertFrom-Json
+    $dx12 = Join-Path $m.Swg 'x64\dx12'
+    Log "Uninstalling from $dx12"
+    foreach ($p in $m.Files.PSObject.Properties) {
+        $f = Join-Path $dx12 $p.Name
+        if ((Test-Path $f) -and ((Get-Sha $f) -eq $p.Value)) { Remove-Item $f -Force; Log "removed: $($p.Name)" }
+    }
+    if ($m.IniWritten) {
+        Remove-Item (Join-Path $dx12 'ReShade.ini') -Force -ErrorAction SilentlyContinue
+        Log 'removed: ReShade.ini'
+    }
+    foreach ($name in @($m.Backups)) {
+        $b = Join-Path $BackupDir $name
+        $t = Join-Path $dx12 $name
+        if ((Test-Path $b) -and -not (Test-Path $t)) { Copy-Item $b $t; Log "restored: $name" }
+    }
+    # Remove ReShade/RenoDX runtime files only if there was no ReShade before
+    if (@($m.Backups) -notcontains 'dxgi.dll') {
+        foreach ($f in 'ReShade.log', 'ReShade.log1', 'ReShadePreset.ini', 'RenoDX-DLSS5-crash.log') {
+            Remove-Item (Join-Path $dx12 $f) -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem $dx12 -Filter 'ReShade.ini.renodx-dlss5-*' -ErrorAction SilentlyContinue | Remove-Item -Force
+    }
+    Log 'uninstall done'
+}
+
+try {
+    if ($Action -eq 'install') { Install-Dlss5 } else { Uninstall-Dlss5 }
+    exit 0
+} catch {
+    Log "ERROR: $($_.Exception.Message)"
+    exit 1
+}

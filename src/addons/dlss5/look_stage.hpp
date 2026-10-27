@@ -36,6 +36,7 @@ constexpr uint32_t kFlagTransport = 1u << 4;
 constexpr uint32_t kFlagRefLinear = 1u << 5;
 constexpr uint32_t kFlagHistoryValid = 1u << 6;
 constexpr uint32_t kFlagRangeConfidence = 1u << 7;
+constexpr uint32_t kFlagHold = 1u << 8;
 
 // Root parameters.
 enum : uint32_t {
@@ -208,6 +209,8 @@ struct Frame {
   float motion_scale[2] = {0.f, 0.f};  // MV texel -> NR pixels
   uint32_t motion_base[2] = {0, 0};
   uint32_t motion_grid[2] = {1, 1};
+  // Turbo (SWG edition): NR did not run, the history's edit is carried over.
+  bool hold = false;
 };
 
 inline uint32_t BandRadius(const Settings& s, uint32_t nr_height) {
@@ -231,7 +234,8 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
       | (f.transport ? kFlagTransport : 0u)
       | (f.reference_linear ? kFlagRefLinear : 0u)
       | (temporal && f.history_valid ? kFlagHistoryValid : 0u)
-      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u);
+      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u)
+      | (temporal && f.hold ? kFlagHold : 0u);
   c.strength = s.strength;
   c.brighten = s.brighten;
   c.darken = s.darken;
@@ -365,7 +369,8 @@ inline void UavBarrierAll(ID3D12GraphicsCommandList* list) {
 inline void RecordCompose(
     ID3D12GraphicsCommandList* list, const Pipeline& pipeline,
     const Bindings& bindings, Constants constants) {
-  if ((constants.flags & kFlagBands) != 0u) {
+  // A held frame has no edit of its own to split into bands.
+  if ((constants.flags & kFlagBands) != 0u && (constants.flags & kFlagHold) == 0u) {
     Constants band = constants;
     band.size[0] = (constants.nr_size[0] + 1) / 2;
     band.size[1] = (constants.nr_size[1] + 1) / 2;

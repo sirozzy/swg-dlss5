@@ -51,6 +51,20 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   float trough;
   float aM;
   float4 current = BandValues(pixel, x, peak, trough, aM);
+  // Turbo's frame between two evaluates: Neural still holds the last
+  // evaluate's output, so this frame has no edit of its own.  The input is
+  // the network output (e = 0) and the edit comes from the history alone.
+  const bool hold = (Flags & kFlagHold) != 0u;
+  if (hold) {
+    x.n = SrgbDecode(Proxy.Load(int3(pixel, 0)).rgb);
+    x.e = 0.0;
+    x.a = 0.0;
+    x.c = 0.0;
+    current = 0.0;
+    aM = 0.0;
+    peak = x.I;
+    trough = x.I;
+  }
   float3 c = x.c;
 
   if ((Flags & kFlagTemporal) != 0u) {
@@ -67,7 +81,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         previous += Motion.Load(int3(texel, 0)).xy * MotionScale;
       }
       const float2 limit = float2(NrSize) - 0.5;
-      const bool onscreen = all(previous >= -0.5) && all(previous <= limit);
+      bool onscreen = all(previous >= -0.5) && all(previous <= limit);
       const float2 pos = clamp(previous, 0.0, float2(NrSize - 1u));
       const uint2 h0 = uint2(floor(pos));
       const uint2 h1 = min(h0 + 1u, NrSize - 1u);
@@ -78,12 +92,76 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       const float4 q10 = LoadHistory(uint2(h1.x, h0.y), i10, m10);
       const float4 q01 = LoadHistory(uint2(h0.x, h1.y), i01, m01);
       const float4 q11 = LoadHistory(h1, i11, m11);
-      const float4 history = q00 * (1.0 - f.x) * (1.0 - f.y) + q10 * f.x * (1.0 - f.y)
+      float4 history = q00 * (1.0 - f.x) * (1.0 - f.y) + q10 * f.x * (1.0 - f.y)
           + q01 * (1.0 - f.x) * f.y + q11 * f.x * f.y;
-      const float history_i = i00 * (1.0 - f.x) * (1.0 - f.y) + i10 * f.x * (1.0 - f.y)
+      float history_i = i00 * (1.0 - f.x) * (1.0 - f.y) + i10 * f.x * (1.0 - f.y)
           + i01 * (1.0 - f.x) * f.y + i11 * f.x * f.y;
-      const float history_m = m00 * (1.0 - f.x) * (1.0 - f.y) + m10 * f.x * (1.0 - f.y)
+      float history_m = m00 * (1.0 - f.x) * (1.0 - f.y) + m10 * f.x * (1.0 - f.y)
           + m01 * (1.0 - f.x) * f.y + m11 * f.x * f.y;
+      // A held frame's fallback where the history is not trusted: the edits
+      // of both candidates' 3x3 history, weighted by how well each sample's
+      // stored input matches this pixel's, over a small share of the plain
+      // mean at the pixel itself.  Falling back to no edit made a rejected
+      // pixel alternate between NR's look and the plain input every frame -
+      // the darks, whose noise fails the test most, flickered - a softer
+      // test kept the ghosts instead, and the plain mean alone mixed the
+      // character's edit and the background's into a seam at its outline.
+      float4 fallback = 0.0;
+      float fallback_m = 0.0;
+      if (hold) {
+        // The second candidate: the history at this very pixel.  What stays
+        // put on screen whatever the motion vectors say - SWG's third-person
+        // character carries the camera's vectors, the HUD at Present any -
+        // takes its own edit from here instead of one displaced by the
+        // camera's motion, which flashed as a ghost of the character on
+        // every held frame.  The candidate whose stored inputs match this
+        // pixel's 3x3 neighbourhood clearly better carries the edit: a patch
+        // tells the character's edge from the background behind it where one
+        // pixel's luminance alone could not.
+        float still_i;
+        float still_m;
+        const float4 still = LoadHistory(uint2(pixel), still_i, still_m);
+        const int2 moved = int2(round(pos));
+        float moved_cost = 0.0;
+        float still_cost = 0.0;
+        float4 matched = 0.0;
+        float matched_m = 0.0;
+        float matched_weight = 0.0;
+        float4 still_mean = 0.0;
+        float still_mean_m = 0.0;
+        for (int py = -1; py <= 1; ++py) {
+          for (int px = -1; px <= 1; ++px) {
+            const int2 offset = int2(px, py);
+            const int2 here = clamp(pixel + offset, 0, int2(NrSize) - 1);
+            const float input_i = log2(max(dot(kW, SrgbDecode(Proxy.Load(int3(here, 0)).rgb)), kRatioFloor));
+            float stored_i;
+            float stored_m;
+            const float4 moved_edit =
+                LoadHistory(uint2(clamp(moved + offset, 0, int2(NrSize) - 1)), stored_i, stored_m);
+            moved_cost += abs(input_i - stored_i);
+            float weight = exp2(-kFallbackSharpness * abs(x.I - stored_i));
+            matched += weight * moved_edit;
+            matched_m += weight * stored_m;
+            matched_weight += weight;
+            const float4 still_edit = LoadHistory(uint2(here), stored_i, stored_m);
+            still_cost += abs(input_i - stored_i);
+            weight = exp2(-kFallbackSharpness * abs(x.I - stored_i));
+            matched += weight * still_edit;
+            matched_m += weight * stored_m;
+            matched_weight += weight;
+            still_mean += still_edit;
+            still_mean_m += stored_m;
+          }
+        }
+        fallback = (matched + kFallbackPrior * still_mean / 9.0) / (matched_weight + kFallbackPrior);
+        fallback_m = (matched_m + kFallbackPrior * still_mean_m / 9.0) / (matched_weight + kFallbackPrior);
+        if (!onscreen || still_cost + kStillMargin < moved_cost) {
+          history = still;
+          history_i = still_i;
+          history_m = still_m;
+          onscreen = true;
+        }
+      }
       // Neighbourhood clipping: history may not leave the 3x3 range of the
       // current frame's values.
       float4 lo = current;
@@ -122,12 +200,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
           ? max(max(i_lo - history_i, history_i - i_hi), 0.0)
           : abs(x.I - history_i);
       const float confidence = onscreen ? 1.0 - smoothstep(0.1, 0.3, input_change) : 0.0;
-      const float beta = max(Alpha, 1.0 - confidence);
-      const float4 clipped = clamp(history, lo, hi);
-      filtered = clipped + beta * (current - clipped);
-      const float clipped_m = clamp(history_m, lo_m, hi_m);
-      filtered_m = clipped_m + beta * (aM - clipped_m);
-      if ((Flags & kFlagTemporalDetail) == 0u) {
+      // Held, there is no current edit to clip against or blend toward: the
+      // history passes whole where the input still matches it, and fades
+      // to the local mean edit where it does not (a disocclusion, a ghost).
+      const float beta = hold ? 1.0 - confidence : max(Alpha, 1.0 - confidence);
+      const float4 clipped = hold ? history : clamp(history, lo, hi);
+      filtered = clipped + beta * ((hold ? fallback : current) - clipped);
+      const float clipped_m = hold ? history_m : clamp(history_m, lo_m, hi_m);
+      filtered_m = clipped_m + beta * ((hold ? fallback_m : aM) - clipped_m);
+      if ((Flags & kFlagTemporalDetail) == 0u && !hold) {
         filtered.y = current.y;
         filtered_m = aM;
       }
@@ -150,6 +231,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     c = float3(current.z, -(kW.x * current.z + kW.z * current.w) / kW.y, current.w);
   }
 
+  if (hold) {
+    // Near black the floor trust t < 1 keeps part of NR's own edit in the
+    // output (N' = n * 2^(t * (e' - e))).  Held, the carried edit stands in
+    // for it, so dark areas keep the lift or drop the evaluated frames give
+    // them instead of alternating with the plain input.
+    const float3 carried = (current.x + current.y) + c;
+    x.e = carried;
+    x.n *= exp2(carried);
+  }
   const float3 shaped = ShapeEdit(x, current.x, current.y, aM, c, peak, trough);
   float guide = 1.0;
   if ((Flags & kFlagTransport) != 0u) {
