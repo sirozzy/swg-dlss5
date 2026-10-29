@@ -134,8 +134,10 @@ $helper = [IO.File]::ReadAllText($HelperPath)
 if ($helper -notmatch "\`$AddonSha\s*=\s*'([0-9a-f]{64})'") { throw '$AddonSha nicht in helper.ps1 gefunden' }
 $oldSha = $Matches[1]
 if ($oldSha -ne $newSha) {
+    # Eine vorhandene Sicherung (zweiter Bau derselben Version) bleibt, wie sie ist
     $backup = Join-Path $InstallerDir "backup\vor-$Version"
-    New-Item -ItemType Directory -Force -Path $backup | Out-Null
+    if (Test-Path -LiteralPath $backup) { $backup += '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') }
+    New-Item -ItemType Directory -Path $backup | Out-Null
     Copy-Item -LiteralPath $HelperPath, $Payload -Destination $backup
     $helper = [regex]::Replace($helper, "(\`$AddonSha\s*=\s*')[0-9a-f]{64}'", "`${1}$newSha'")
     if ($helper -notmatch $oldSha) {

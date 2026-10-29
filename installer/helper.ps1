@@ -17,10 +17,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $ReShadeSha = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7'
 # SWG edition of the add-on and its licence notice, both bundled in the installer
-$AddonSha   = '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002'
+$AddonSha   = 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5'
 $LicenseSha = 'e4dcc99ff2c03a53c504644354185bc9171d724ec6f38228a5f39be7f24c764c'
 # Files earlier versions of this installer put there: replaced without a backup
-$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc') }
+$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0') }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $LogFile      = Join-Path $DataDir 'install.log'
@@ -95,7 +95,7 @@ FontScale=1.500000
 [RenoDX.DLSS5]
 ConfigVersion=7
 EnableHooks=2
-NRHookPoint=2
+NRHookPoint=0
 NRIntensity=0.74
 NRResolutionScale=0.67
 NRStyle=2

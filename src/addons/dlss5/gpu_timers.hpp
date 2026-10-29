@@ -129,6 +129,10 @@ struct Stats {
 inline Stats stats;
 inline uint64_t dropped_segments = 0;
 inline uint64_t published_segments = 0;
+// Every published total, summed (runtime_mutex): a reader that polls less
+// often than segments publish (two in one Poll) still counts each of them.
+inline uint64_t published_totals = 0;
+inline uint64_t published_total_us = 0;
 inline uint64_t unexecuted_segments = 0;
 inline uint64_t lease_starved_segments = 0;
 
@@ -278,6 +282,8 @@ inline bool Publish(const Segment& s, bool log) {
   std::memcpy(next.path, s.path, sizeof(next.path));
   next.valid = true;
   stats = next;
+  ++published_totals;
+  published_total_us += next.total_us;
 
   const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())

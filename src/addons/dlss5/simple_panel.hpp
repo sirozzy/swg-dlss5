@@ -105,13 +105,15 @@ struct PresetValue {
   const char* key;
   float value;
 };
-// Prock's own tuning (SWG, RTX 4090, 2026-10), Present hook point included.
+// Prock's own tuning (SWG, RTX 4090, 2026-10), hook point included: Upscaled
+// since 1.1.2 (Present through 1.1.1), where SWG draws its HUD after DLSS 5
+// and Turbo runs too.
 inline constexpr PresetValue kPresetProcksCinematic[] = {
     {"NRIntensity", 0.74f}, {"NRStyle", 2.f}, {"NRLocalTone", 1.13f}, {"NRSkinStructure", 1.f},
     {"NRPreset", 3.f}, {"NRDetailStability", 2.f}, {"NRUICorrection", 1.f}, {"NRResolutionScale", 0.67f},
-    {"NRHookPoint", 2.f}};
+    {"NRHookPoint", 0.f}};
 // Prock's favourite (2026-10-25): his complete setup, every preset setting
-// listed - Cinematic, two passes, Present hook point.
+// listed - Cinematic, two passes, the Upscaled hook point as above.
 inline constexpr PresetValue kPresetProcksFavourite[] = {
     {"NRIntensity", 0.68f}, {"NRPreset", 3.0f}, {"NRStyle", 2.0f}, {"NRLocalTone", 1.13f},
     {"NRLocalStructure", 1.0f}, {"NRSkinStructure", 1.0f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f},
@@ -129,7 +131,7 @@ inline constexpr PresetValue kPresetProcksFavourite[] = {
     {"NRPass2Structure", 1.0f}, {"NRPass3Structure", 1.0f}, {"NRPass4Structure", 1.0f}, {"NRPass2Skin", -1.0f},
     {"NRPass3Skin", -1.0f}, {"NRPass4Skin", -1.0f}, {"NRPass2AutoMask", 0.0f}, {"NRPass3AutoMask", 0.0f},
     {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f}, {"NRPass4UICorrection", 0.0f},
-    {"NRHookPoint", 2.0f}, {"NRPresentGuides", 0.0f}, {"NRPresentEncoding", 0.0f}, {"NRPresentWhiteNits", 0.0f},
+    {"NRHookPoint", 0.0f}, {"NRPresentGuides", 0.0f}, {"NRPresentEncoding", 0.0f}, {"NRPresentWhiteNits", 0.0f},
     {"NRPresentUICorrection", 1.0f}, {"NRPresentFrames", 0.0f}, {"NRPresentFgSource", 0.0f}, {"NRCodecMode", 2.0f},
     {"NRProxyAnchor", 4.0f}, {"NRSourceEncoding", 0.0f}, {"NRLinearUnitNits", 0.0f}, {"NRSourcePrimaries", 0.0f},
     {"NRPQCalibration", 1.0f}, {"NRDiffuseWhiteNits", 203.0f}, {"NRPaperWhiteScale", 2.5375f}, {"NRTransferStrength", 1.0f},
@@ -934,6 +936,22 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
         flow.SettingSlider("Light", kSetLocalTone, 0.f, 2.f, "%.0f %%", 100.f,
                            "Light & contrast: how strongly DLSS 5 reshapes brightness area by area."
                            " 100 % is the default.");
+        // Colour: Adjust look's colour gain, which counts only with the look
+        // on - off, the model's colours pass whole and the row shows 100 %,
+        // and moving the slider switches it on.  0 % keeps SWG's own
+        // saturation (2026-10-29: a player found DLSS 5 washed the colours
+        // out and turned Strength down instead, losing light and detail).
+        center = flow.Row(24.f);
+        flow.Label("##sp_colour_label", center, "Colour",
+                   "How much DLSS 5 changes the colours' saturation: 0 % keeps SWG's own colours, 100 % is the"
+                   " default. Unlike Strength, light and detail stay.");
+        float colour_value = kSetLookMode.Get() != 0.f ? kSetLookColour.Get() : 1.f;
+        if (flow.Slider("##sp_colour", center, &colour_value, 0.f, 2.f, "%.0f %%", 100.f)) {
+          if (kSetLookMode.Get() == 0.f) kSetLookMode.Commit(1.f);
+          if (slider_pending != &kSetLookColour) SettleSlider(true);
+          kSetLookColour.Store(colour_value);
+          slider_pending = &kSetLookColour;
+        }
 
         // Speed: the working resolution presets.
         center = flow.Row(34.f);
@@ -965,8 +983,9 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           flow.Note(custom);
         }
 
-        // Turbo: present_path.hpp and ProcessInline do the work; it needs the
-        // Present hook point and Detail stability's history.
+        // Turbo: ProcessInline does the work; it needs the Upscaled or
+        // Present hook point (Render runs its own path) and Detail
+        // stability's history.
         if (flow.SwitchRow("##sp_turbo", "Turbo", swg_turbo.load(),
                            "Experimental. DLSS 5 runs on every second frame and carries its result over to the"
                            " frames between: up to about 1.5 to 2 times the FPS.")) {
@@ -974,8 +993,8 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           reshade::set_config_value(nullptr, kSimplePanelSection, "Turbo", swg_turbo.load());
           Log(reshade::log::level::info, std::string("simple panel: Turbo ") + (swg_turbo.load() ? "on" : "off"));
         }
-        if (swg_turbo.load() && kSetHookPoint.Get() != 2.f) {
-          flow.Note("Turbo works only when DLSS 5 runs on Present (Advanced > Runs on).", true);
+        if (swg_turbo.load() && kSetHookPoint.Get() == 1.f) {
+          flow.Note("Turbo does not work on Render: pick Upscaled or Present (Advanced > Runs on).", true);
         } else if (swg_turbo.load() && kSetDetailStability.Get() == 1.f) {
           flow.Note("Turbo needs Stability on Auto or Always (Advanced).", true);
         } else if (swg_turbo.load()) {
@@ -1138,7 +1157,7 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
                           kPassShares[passes]);
           } else if (!nr_follow_input_res.load() && nr_resolution_scale.load() > kResolutionPresets[1].scale + 0.005f) {
             std::snprintf(tip, sizeof(tip), "Speed Quality (67 %%): DLSS 5 costs about a third less");
-          } else if (!swg_turbo.load() && kSetHookPoint.Get() == 2.f && kSetDetailStability.Get() != 1.f) {
+          } else if (!swg_turbo.load() && kSetHookPoint.Get() != 1.f && kSetDetailStability.Get() != 1.f) {
             std::snprintf(tip, sizeof(tip), "Turbo: DLSS 5 on every second frame, up to twice the FPS");
           }
           if (tip[0] != '\0') {
@@ -1198,13 +1217,15 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           flow.Section("PERFORMANCE");
           constexpr const char* kHookPoints[] = {"Upscaled", "Render", "Present"};
           flow.SettingChoice("Runs on", kSetHookPoint, kHookPoints,
-                             "Where DLSS 5 runs. Upscaled: on the game's DLSS output. Render: on the image before"
-                             " DLSS upscales it. Present: on the finished frame, after the HUD.");
+                             "Where DLSS 5 runs. Upscaled (recommended): on the game's DLSS output, before SWG"
+                             " draws the HUD. Render: on the image before DLSS upscales it. Present: on the"
+                             " finished frame, HUD included.");
           // Measured 2026-10-26 (RTX 4090, 2560x1600): SWG evaluates DLSS
           // twice per frame into alternating outputs, so Render ran NR twice -
           // 22.4 ms and 37 fps against Present's 11.7 ms and 61 fps.
           if (kSetHookPoint.Get() == 1.f) {
-            flow.Note("SWG runs DLSS twice per frame, so Render can cost twice as much as Present.", true);
+            flow.Note("SWG runs DLSS twice per frame, so Render can cost twice as much as Upscaled or Present.",
+                      true);
           }
           if (flow.SwitchRow("##sp_follow", "Match game", nr_follow_input_res.load(),
                              "Works at the game's own render resolution instead of a share of the output.")) {

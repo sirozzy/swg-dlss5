@@ -483,9 +483,6 @@ struct PresentStream {
   // Presents this stream ran NR on (present[gaps=] counts the ones after
   // the first that did not).
   uint64_t nr_presents = 0;
-  // Turbo asked the last game frame to carry NR's edit over: this one
-  // evaluates.
-  bool turbo_held_last = false;
 };
 
 struct PresentRetired {
@@ -3056,17 +3053,14 @@ inline void RunPresentPath(
   const float motion_share = guides != nullptr && present_frames.load() == 0
       ? 1.f / static_cast<float>(stream.fg_multiplier)
       : 1.f;
-  // Turbo: every second game frame asks ProcessInline to carry NR's last
-  // edit over instead of evaluating.  Only a new frame of the game's own
-  // motion: not a repeated or generated present (its motion is a share of a
-  // frame), not the game's Reset (it must reach NR), not neutral guides (no
-  // motion to carry the edit along), not the D3D11 bridge or a clean
-  // comparison frame.
-  const bool turbo = swg_turbo.load(std::memory_order_relaxed) && guides != nullptr && new_frame
-                     && motion_share == 1.f && contract.frame_reset == 0 && !d3d11
-                     && !comparing_clean_frame;
-  target.turbo_hold = turbo && !stream.turbo_held_last;
-  stream.turbo_held_last = target.turbo_hold;
+  // Turbo: ProcessInline may carry NR's last edit over on every second of
+  // these frames.  Only a new frame of the game's own motion: not a repeated
+  // or generated present (its motion is a share of a frame), not the game's
+  // Reset (it must reach NR), not neutral guides (no motion to carry the
+  // edit along), not the D3D11 bridge or a clean comparison frame.
+  target.turbo_allowed = swg_turbo.load(std::memory_order_relaxed) && guides != nullptr
+                         && new_frame && motion_share == 1.f && contract.frame_reset == 0
+                         && !d3d11 && !comparing_clean_frame;
   // The game's Reset rides the first present of its frame only.
   bridge::OwnedParameters& block = FillPresentBlock(
       &stream, d3d11 ? static_cast<void*>(back11) : back,

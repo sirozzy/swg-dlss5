@@ -14,14 +14,16 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
-    {.version = "1.1.1",
-     .date = "2026-10-27",
-     .notes = "New: Turbo (experimental, off by default, below Speed). DLSS 5 runs on every second frame and carries its result over to the frames between: about 1.5 to 2 times the FPS (RTX 4090 with Prock's Favourite: 98 instead of 63 FPS). A faint ghost can show around moving characters.\n"
+    {.version = "1.1.2",
+     .date = "2026-10-29",
+     .notes = "New: Turbo (experimental, off by default, below Speed). DLSS 5 runs on every second frame and carries its result over to the frames between: about 1.5 to 2 times the FPS (RTX 4090 with Prock's Favourite: 98 instead of 63 FPS). Works on Upscaled and Present, not on Render. A faint ghost can show around moving characters.\n"
+              "Changed: DLSS 5 now runs on Upscaled by default, before SWG draws its HUD, so the HUD is left as it is. New installs and the built-in presets use it. Your own settings stay as they are: pick a built-in preset again, or Advanced > Runs on > Upscaled, to switch.\n"
+              "New: Colour slider below Light. 0 % keeps SWG's own colours, 100 % is DLSS 5's (the default). Turn it down if DLSS 5 looks washed out to you: unlike Strength, light and detail stay.\n"
               "New: patch notes. After an update the panel shows what's new once; every release is listed under Advanced > Patch notes.\n"
               "New: the version number is shown in the panel header, in the installer and in Windows' list of apps.\n"
               "New: \"Make it faster\". When DLSS 5 takes a big share of the frame time, the panel offers the step that helps most: 1 pass instead of 2 (about twice as fast), then Speed Quality, then Turbo.\n"
               "Changed: clearer speed tips. Below Quality (67 %) DLSS 5 gets only a little faster, because every pass has a fixed cost - fewer passes help far more.\n"
-              "Changed: Advanced > Runs on warns when \"Render\" is picked: SWG runs DLSS twice per frame there, so it can cost twice as much as \"Present\"."},
+              "Changed: Advanced > Runs on warns when \"Render\" is picked: SWG runs DLSS twice per frame there, so it can cost twice as much as \"Upscaled\" or \"Present\"."},
     {.version = "1.1.0",
      .date = "2026-10-25",
      .notes = "New: the DLSS 5 panel in game. Press Home or Ctrl+Shift+D.\n"

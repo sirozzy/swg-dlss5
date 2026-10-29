@@ -423,6 +423,9 @@ struct FeatureState {
   // evaluation commits immediately instead of running the debounce window on
   // stale stored render dims (the startup double-workset recreation).
   bool working_resolution_committed = false;
+  // Turbo: this stream's last frame carried NR's edit over, so the next one
+  // evaluates.
+  bool turbo_held_last = false;
   NrFeatureSlot slots[kMaxNrPasses];
 };
 
@@ -867,16 +870,18 @@ struct PresentTarget {
   bool ui_correction = false;
   // True only for the final swapchain pass, never the pre-FG/HUD-less pass.
   bool capture_display = false;
-  // Turbo asks this frame to carry NR's last edit over instead of evaluating
-  // (ProcessInline decides whether every pass can).
-  bool turbo_hold = false;
+  // Turbo may carry NR's last edit over on this frame: a new game frame of
+  // the game's own motion (ProcessInline alternates and decides whether
+  // every pass can).
+  bool turbo_allowed = false;
 };
 
 // Turbo (SWG edition, the simple panel's switch): NR evaluates every second
-// game frame at the Present hook point, and the frame between reuses its
-// last edit along the motion vectors (look_compose, kFlagHold).  Measured
-// 2026-10-26 on an RTX 4090: each pass costs about 2.4 ms that no working
-// resolution removes, so skipping whole evaluates is the only way past it.
+// game frame at the Upscaled and Present hook points, and the frame between
+// reuses its last edit along the motion vectors (look_compose, kFlagHold).
+// Measured 2026-10-26 on an RTX 4090: each pass costs about 2.4 ms that no
+// working resolution removes, so skipping whole evaluates is the only way
+// past it.  Render runs its own pre-SR path and is not served.
 inline std::atomic_bool swg_turbo{false};
 inline std::atomic_uint64_t turbo_held_frames{0};
 
@@ -2606,7 +2611,13 @@ struct CostWindow {
 inline CostWindow cost_window;
 // The last window's mean chain, carried into a window without a sample.
 inline double cost_chain_ms = 0.0;
-inline uint64_t cost_seen_published = 0;
+inline uint64_t cost_seen_totals = 0;
+inline uint64_t cost_seen_total_us = 0;
+// Under Turbo every second chain is held and costs the look stage alone, so
+// a sample times two chains in a row: one of each, whatever the sampling
+// phase.  A lone chain every kCostSampleNs locked onto one phase for whole
+// windows (2026-10-29: 1.2 ms or 7 ms at the same settings).
+inline bool cost_sample_follow = false;
 
 // Starts this chain's stage timers when it is timed (evaluate hooks,
 // runtime_mutex): every chain under NRGpuTimers, one per kCostSampleNs under
@@ -2617,12 +2628,14 @@ inline bool BeginChainTimers(ID3D12GraphicsCommandList* command_list, ID3D12Devi
                              const char* path, uint32_t width, uint32_t height) {
   const bool profiling = gpu_timers_enabled.load(std::memory_order_relaxed);
   const int64_t now_ns = SteadyNowNs();
+  const bool follow = cost_sample_follow;
   if (!profiling
       && (!cost_meter_enabled.load(std::memory_order_relaxed) || cost_meter_unavailable
-          || now_ns < cost_sample_due_ns)) {
+          || (now_ns < cost_sample_due_ns && !follow))) {
     return false;
   }
   cost_sample_due_ns = now_ns + kCostSampleNs;
+  cost_sample_follow = !follow && swg_turbo.load(std::memory_order_relaxed);
   if (gpu_timers::Begin(command_list, device, path, width, height)) return true;
   if (!profiling && !cost_meter_unavailable) {
     cost_meter_unavailable = true;
@@ -9562,12 +9575,15 @@ inline bool ProcessInline(
   float final_pass_transfer = 0.f;
   float final_pass_color = 0.f;
   bool final_pass_shaped = false;
-  // Turbo (present_path.hpp asks on every second game frame): carry NR's
-  // last edit over instead of evaluating, where every pass can - a matured
+  // Turbo: every second frame carries NR's last edit over instead of
+  // evaluating - at Upscaled any frame without the game's Reset, at Present
+  // the frames present_path.hpp allows - where every pass can: a matured
   // handle with nothing to reset, and a live history of the same filter at
   // this NR resolution.  Anything else evaluates as usual.
   const bool turbo_hold =
-      present != nullptr && present->turbo_hold && !capture_this_eval
+      (present != nullptr ? present->turbo_allowed
+                          : swg_turbo.load(std::memory_order_relaxed) && frame.frame_reset == 0)
+      && !feature.turbo_held_last && !capture_this_eval
       && look_chain.settings.stabilize != 0
       && (look_chain.wanted & res.look_surfaces & kLookSurfaceOutput) != 0
       && codec_pipeline.look.compose != nullptr
@@ -9580,10 +9596,12 @@ inline bool ProcessInline(
                   && SteadyNowNs() - history.last_ns
                          < static_cast<int64_t>(look::kHistoryMaxGapSeconds * 1e9f);
          });
+  feature.turbo_held_last = turbo_hold;
   if (turbo_hold && turbo_held_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
     Log(reshade::log::level::info,
-        "Turbo engaged: NR evaluates every second frame, and the frames between carry its last"
-        " edit over along the game's motion vectors");
+        std::string("Turbo engaged (") + path_name
+            + "): NR evaluates every second frame, and the frames between carry its last"
+              " edit over along the game's motion vectors");
   }
   for (uint32_t pass = 0; pass < requested_stack; ++pass) {
     // Encode source and decode reference for this pass: the copied DLSS
@@ -17061,12 +17079,11 @@ inline void EmitHealthSummary() {
 // the window; the window out once it is kCostWindowNs old.  A window needs 8
 // presents to be paced, as the health ledger's windows do.
 inline void TickNrCost(int64_t now_ns, double interval_ms) {
-  if (gpu_timers::published_segments != cost_seen_published) {
-    cost_seen_published = gpu_timers::published_segments;
-    if (gpu_timers::stats.valid) {
-      cost_window.chain_ms += gpu_timers::stats.total_us / 1000.0;
-      ++cost_window.samples;
-    }
+  if (gpu_timers::published_totals != cost_seen_totals) {
+    cost_window.chain_ms += (gpu_timers::published_total_us - cost_seen_total_us) / 1000.0;
+    cost_window.samples += static_cast<uint32_t>(gpu_timers::published_totals - cost_seen_totals);
+    cost_seen_totals = gpu_timers::published_totals;
+    cost_seen_total_us = gpu_timers::published_total_us;
   }
   if (interval_ms > 0.0 && enabled.load(std::memory_order_relaxed)) {
     ++cost_window.presents;
