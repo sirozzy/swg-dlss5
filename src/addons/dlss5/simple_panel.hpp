@@ -83,13 +83,14 @@ inline constexpr const char* kSimpleSpeedTips[] = {
 
 // What a preset holds: every setting that shapes the picture.  The look
 // groups are a built-in preset's to set (the ones it does not list go to
-// their defaults).  The environment groups - where DLSS 5 runs and the
-// colour fixes - keep their current value unless a preset lists them, so
-// "Natural" does not move the player's hook point; Default resets them too.
-// On/off, the hotkeys and the diagnostics are not part of a look.
+// their defaults).  The environment groups - where DLSS 5 runs, the working
+// resolution (Speed, the player's hardware choice) and the colour fixes -
+// keep their current value unless a preset lists them, so a built-in look
+// does not undo the player's Speed; Default resets them too.  On/off, the
+// hotkeys and the diagnostics are not part of a look.
 inline constexpr SettingGroup kPresetLookGroups[] = {
-    kStrengthSettings, kLookSettings, kLookResultSettings, kPerformanceSettings, kStackingSettings};
-inline constexpr SettingGroup kPresetEnvironmentGroups[] = {kHookPointSettings, kFixesSettings};
+    kStrengthSettings, kLookSettings, kLookResultSettings, kStackingSettings};
+inline constexpr SettingGroup kPresetEnvironmentGroups[] = {kHookPointSettings, kPerformanceSettings, kFixesSettings};
 
 template <typename Visit>
 void ForEachPresetSetting(Visit&& visit) {
@@ -101,46 +102,203 @@ void ForEachPresetSetting(Visit&& visit) {
   }
 }
 
+// A finish stage slider (finish_stage.hpp): the config key, the value it
+// sets, its row, and the value that leaves the picture as DLSS 5 made it.
+struct FinishSlider {
+  const char* key;
+  std::atomic<float>* setting;
+  const char* label;
+  float min;
+  float max;
+  float neutral;
+  const char* format;
+  float shown_scale;
+  const char* tooltip;
+  // Describes the player's setup, not a look: a built-in preset leaves it as
+  // it is unless it lists it (Default resets it), like the hook point.
+  bool environment = false;
+};
+// Below Colour, in panel order.
+inline constexpr FinishSlider kPictureSliders[] = {
+    {"Sharpen", &swg_sharpen, "Sharpen", 0.f, 2.f, 0.f, "%.0f %%", 100.f,
+     "Crisper edges and fine detail. It holds back where there is contrast already, so edges get no"
+     " halo. 0 % is off."},
+    {"Clarity", &swg_clarity, "Clarity", 0.f, 2.f, 0.f, "%.0f %%", 100.f,
+     "Brings out the structure of surfaces - rock, ground, cloth - with local contrast. 0 % is off."},
+    {"Bloom", &swg_bloom, "Bloom", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
+     "A soft glow around lamps, fire and the bright sky. 0 % is off."},
+    {"Vibrance", &swg_vibrance, "Vibrance", 0.f, 2.f, 1.f, "%.0f %%", 100.f,
+     "Stronger colours, the muted ones first, as a Technicolor filter does. 100 % leaves them as they are."},
+    {"Vignette", &swg_vignette, "Vignette", 0.f, 1.f, 0.f, "%.0f %%", 100.f,
+     "Darkens the corners a little, as a camera lens does. 0 % is off."},
+    {"Brightness", &swg_brightness, "Brightness", 0.25f, 2.f, 1.f, "%.0f %%", 100.f,
+     "The whole picture brighter or darker - a night that looks like a night. 100 % leaves it as it is."},
+    {"Warmth", &swg_warmth, "Warmth", -1.f, 1.f, 0.f, "%+.0f %%", 100.f,
+     "Colder toward moonlight blue, warmer toward lamplight and sun. 0 % leaves the colours as they are."},
+    {"WaterReflections", &swg_water_reflections, "Water reflections", 0.f, 2.f, 0.f, "%.0f %%", 100.f,
+     "Lakes, rivers and the sea mirror the banks, trees and sky above them - the more, the flatter you look"
+     " across the water. Above 100 % they also show when you look down more steeply. 0 % is off."},
+    {"WaterBlur", &swg_water_blur, "Reflection blur", 0.f, 2.f, 0.6f, "%.0f %%", 100.f,
+     "Softens the reflections the way a real water surface does, the more for what lies further from"
+     " the water. 0 % is a mirror."},
+    {"WaterRipples", &swg_water_ripples, "Water ripples", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
+     "Moving waves on lakes, rivers and the sea: the reflections ripple and the bottom wavers beneath."
+     " 0 % is still water."},
+    {"WaterTint", &swg_water_tint, "Water tint", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
+     "Deep water takes on a blue-green colour of its own and hides the bottom, while the shallows stay"
+     " clear. 0 % is SWG's own water."},
+    {"WaterMurk", &swg_water_murk, "Water murk", 0.f, 1.f, 0.f, "%.0f %%", 100.f,
+     "How quickly the water swallows the bottom: turquoise in the shallows, deep blue-teal a few metres out."
+     " 50 % is a lake, 100 % hides the bottom within a metre. 0 % is SWG's clear water."},
+    {"WaterWake", &swg_water_wake, "Water wake", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
+     "Rings and a wake behind whatever moves through the water - you, creatures. Reeds and plants that"
+     " stand still leave it calm. 0 % is off."},
+};
+// Bounce light's, below its switch.
+inline constexpr FinishSlider kBounceLightSliders[] = {
+    {"BounceStrength", &swg_bounce, "Bounce", 0.f, 3.f, 1.f, "%.0f %%", 100.f,
+     "How much light lit surfaces throw onto what is around them."},
+    {"BounceShadow", &swg_bounce_shadow, "Contact shadow", 0.f, 3.f, 1.f, "%.0f %%", 100.f,
+     "Soft shadow where surfaces meet and in creases (ambient occlusion). 0 % is off."},
+    {"BounceReach", &swg_bounce_reach, "Reach", 0.01f, 0.2f, 0.06f, "%.0f %%", 100.f,
+     "How far the light travels, as a share of the screen height. Further is softer and can show halos."},
+    {"BounceColour", &swg_bounce_colour, "Bounce colour", 0.f, 2.f, 1.f, "%.0f %%", 100.f,
+     "How strongly the bounce light takes on the colour of the surface it comes from."},
+    {"BounceFov", &swg_bounce_fov, "Camera FOV", 30.f, 100.f, 60.f, "%.0f\xC2\xB0", 1.f,
+     "SWG's vertical field of view. The game does not tell DLSS, so the light assumes this one:"
+     " change it only if surfaces look lit from the wrong side. Water ripples start here and measure the"
+     " real one themselves while you turn.",
+     true},
+};
+
+// The panel's own values a preset holds: Turbo (the setup's, as the hook
+// point is: a built-in leaves it as it is), and the finish stage's (1.2) -
+// Bounce light's switch, both as 0 or 1, and every slider; Show is a tuning
+// view, not a look.  `visit` gets the key, the value now, its default,
+// whether it is an environment value (FinishSlider::environment) and a
+// store for a new value.
+template <typename Visit>
+void ForEachPanelPresetValue(Visit&& visit) {
+  visit("Turbo", swg_turbo.load() ? 1.f : 0.f, 0.f, true, [](float value) { swg_turbo = value >= 0.5f; });
+  visit("BounceLight", swg_bounce_light.load() ? 1.f : 0.f, 0.f, false,
+        [](float value) { swg_bounce_light = value >= 0.5f; });
+  for (const std::span<const FinishSlider> table : {std::span<const FinishSlider>(kPictureSliders), std::span<const FinishSlider>(kBounceLightSliders)}) {
+    for (const FinishSlider& slider : table) {
+      visit(slider.key, slider.setting->load(), slider.neutral, slider.environment,
+            [&slider](float value) { *slider.setting = std::clamp(value, slider.min, slider.max); });
+    }
+  }
+}
+
 struct PresetValue {
   const char* key;
   float value;
 };
-// Prock's own tuning (SWG, RTX 4090, 2026-10), hook point included: Upscaled
-// since 1.1.2 (Present through 1.1.1), where SWG draws its HUD after DLSS 5
-// and Turbo runs too.
-inline constexpr PresetValue kPresetProcksCinematic[] = {
-    {"NRIntensity", 0.74f}, {"NRStyle", 2.f}, {"NRLocalTone", 1.13f}, {"NRSkinStructure", 1.f},
-    {"NRPreset", 3.f}, {"NRDetailStability", 2.f}, {"NRUICorrection", 1.f}, {"NRResolutionScale", 0.67f},
-    {"NRHookPoint", 0.f}};
-// Prock's favourite (2026-10-25): his complete setup, every preset setting
-// listed - Cinematic, two passes, the Upscaled hook point as above.
-inline constexpr PresetValue kPresetProcksFavourite[] = {
-    {"NRIntensity", 0.68f}, {"NRPreset", 3.0f}, {"NRStyle", 2.0f}, {"NRLocalTone", 1.13f},
-    {"NRLocalStructure", 1.0f}, {"NRSkinStructure", 1.0f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f},
-    {"NRUICorrection", 1.0f}, {"NRDetailStability", 0.0f}, {"NRLookMode", 0.0f}, {"NRLookStrength", 1.0f},
-    {"NRLookBrighten", 1.0f}, {"NRLookDarken", 1.0f}, {"NRLookColour", 1.0f}, {"NRLookHue", 1.0f},
-    {"NRLookShadows", 1.0f}, {"NRLookMidtones", 1.0f}, {"NRLookHighlights", 1.0f}, {"NRLookMaxBrighten", 0.0f},
-    {"NRLookMaxDarken", 0.0f}, {"NRLookMaxColour", 0.0f}, {"NRLookTone", 1.0f}, {"NRLookDetail", 1.0f},
-    {"NRLookDetailRadius", 1.0f}, {"NRLookHalo", 0.0f}, {"NRLookHaloBrightSide", 0.0f}, {"NRLookStabilize", 0.0f},
-    {"NRLookStabilizeMs", 60.0f}, {"NRLookStabilizeDetail", 0.0f}, {"NRFollowInputRes", 0.0f}, {"NRResolutionScale", 1.0f},
-    {"NRLookUpsample", 0.0f}, {"NRPasses", 2.0f}, {"NRPass2Intensity", 1.0f}, {"NRPass3Intensity", 1.0f},
+// The built-in looks (1.2, 2026-10-30): tuned by Prock in the places they
+// are named for, every look setting listed; their water is one for all,
+// tuned against a reference photograph of a lake (1.2.1).  Where DLSS 5 runs stays
+// Upscaled (the finish stage runs there only); Speed, Turbo and Camera FOV
+// are the player's setup and stay as they are.
+inline constexpr PresetValue kPresetKashyyyk[] = {
+    {"NRIntensity", 1.0f}, {"NRPreset", 0.0f}, {"NRStyle", 1.0f}, {"NRLocalTone", 1.2f}, {"NRLocalStructure", 1.0f},
+    {"NRSkinStructure", 0.5f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f}, {"NRUICorrection", 0.0f},
+    {"NRDetailStability", 0.0f}, {"NRLookMode", 0.0f}, {"NRLookStrength", 1.0f}, {"NRLookBrighten", 1.0f},
+    {"NRLookDarken", 1.0f}, {"NRLookColour", 1.0f}, {"NRLookHue", 1.0f}, {"NRLookShadows", 1.0f},
+    {"NRLookMidtones", 1.0f}, {"NRLookHighlights", 1.0f}, {"NRLookMaxBrighten", 0.0f}, {"NRLookMaxDarken", 0.0f},
+    {"NRLookMaxColour", 0.0f}, {"NRLookTone", 1.0f}, {"NRLookDetail", 1.0f}, {"NRLookDetailRadius", 1.0f},
+    {"NRLookHalo", 0.0f}, {"NRLookHaloBrightSide", 0.0f}, {"NRLookStabilize", 0.0f}, {"NRLookStabilizeMs", 60.0f},
+    {"NRLookStabilizeDetail", 0.0f}, {"NRPasses", 2.0f}, {"NRPass2Intensity", 1.0f}, {"NRPass3Intensity", 1.0f},
     {"NRPass4Intensity", 1.0f}, {"NRPass2Transfer", 1.0f}, {"NRPass3Transfer", 1.0f}, {"NRPass4Transfer", 1.0f},
     {"NRPass2Color", 1.0f}, {"NRPass3Color", 1.0f}, {"NRPass4Color", 1.0f}, {"NRPass2FollowPass1", 1.0f},
     {"NRPass3FollowPass1", 1.0f}, {"NRPass4FollowPass1", 1.0f}, {"NRPass2Style", 0.0f}, {"NRPass3Style", 0.0f},
     {"NRPass4Style", 0.0f}, {"NRPass2LocalTone", 1.0f}, {"NRPass3LocalTone", 1.0f}, {"NRPass4LocalTone", 1.0f},
     {"NRPass2Structure", 1.0f}, {"NRPass3Structure", 1.0f}, {"NRPass4Structure", 1.0f}, {"NRPass2Skin", -1.0f},
     {"NRPass3Skin", -1.0f}, {"NRPass4Skin", -1.0f}, {"NRPass2AutoMask", 0.0f}, {"NRPass3AutoMask", 0.0f},
-    {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f}, {"NRPass4UICorrection", 0.0f},
-    {"NRHookPoint", 0.0f}, {"NRPresentGuides", 0.0f}, {"NRPresentEncoding", 0.0f}, {"NRPresentWhiteNits", 0.0f},
-    {"NRPresentUICorrection", 1.0f}, {"NRPresentFrames", 0.0f}, {"NRPresentFgSource", 0.0f}, {"NRCodecMode", 2.0f},
-    {"NRProxyAnchor", 4.0f}, {"NRSourceEncoding", 0.0f}, {"NRLinearUnitNits", 0.0f}, {"NRSourcePrimaries", 0.0f},
-    {"NRPQCalibration", 1.0f}, {"NRDiffuseWhiteNits", 203.0f}, {"NRPaperWhiteScale", 2.5375f}, {"NRTransferStrength", 1.0f},
-    {"NRColorStrength", 1.0f}, {"NRChromaClamp", 1.0f}, {"NRTransferMode", 0.0f}, {"NRStyleHighlightGuard", 0.0f},
-    {"NRDisplayPedestal", 0.0f}, {"NRNeuralFloorGuard", 1.0f}, {"NRFeedMode", 0.0f}, {"NRNormGovernor", 2.0f},
-    {"NRNormAttackStops", 4.0f}, {"NRNormReleaseStops", 0.5f}, {"NRNormCutAware", 1.0f}, {"NRNormSlewStops", 0.02f},
-    {"NRDepthMode", 0.0f}, {"NRMVecScaleX", 1.0f}, {"NRMVecScaleY", 1.0f}, {"NRChainedHistory", 1.0f}};
-inline constexpr PresetValue kPresetNatural[] = {{"NRStyle", 1.f}};
-inline constexpr PresetValue kPresetPerformance[] = {{"NRResolutionScale", 0.5f}};
+    {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f},
+    {"NRPass4UICorrection", 0.0f}, {"NRHookPoint", 0.0f}, {"BounceLight", 1.0f}, {"Sharpen", 0.3f},
+    {"Clarity", 0.4f}, {"Bloom", 0.4f}, {"Vibrance", 1.25f}, {"Vignette", 0.3f}, {"Brightness", 1.0f},
+    {"Warmth", 0.0f}, {"WaterReflections", 1.1f}, {"WaterBlur", 0.57f}, {"WaterRipples", 1.07f}, {"WaterTint", 0.0f},
+    {"WaterMurk", 0.5f}, {"WaterWake", 3.0f}, {"BounceStrength", 1.3f}, {"BounceShadow", 1.5f}, {"BounceReach", 0.06f},
+    {"BounceColour", 1.0f}};
+inline constexpr PresetValue kPresetTatooineDay[] = {
+    {"NRIntensity", 1.0f}, {"NRPreset", 0.0f}, {"NRStyle", 1.0f}, {"NRLocalTone", 1.0f}, {"NRLocalStructure", 1.0f},
+    {"NRSkinStructure", 0.5f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f}, {"NRUICorrection", 0.0f},
+    {"NRDetailStability", 0.0f}, {"NRLookMode", 0.0f}, {"NRLookStrength", 1.0f}, {"NRLookBrighten", 1.0f},
+    {"NRLookDarken", 1.0f}, {"NRLookColour", 1.0f}, {"NRLookHue", 1.0f}, {"NRLookShadows", 1.0f},
+    {"NRLookMidtones", 1.0f}, {"NRLookHighlights", 1.0f}, {"NRLookMaxBrighten", 0.0f}, {"NRLookMaxDarken", 0.0f},
+    {"NRLookMaxColour", 0.0f}, {"NRLookTone", 1.0f}, {"NRLookDetail", 1.0f}, {"NRLookDetailRadius", 1.0f},
+    {"NRLookHalo", 0.0f}, {"NRLookHaloBrightSide", 0.0f}, {"NRLookStabilize", 0.0f}, {"NRLookStabilizeMs", 60.0f},
+    {"NRLookStabilizeDetail", 0.0f}, {"NRPasses", 2.0f}, {"NRPass2Intensity", 1.0f}, {"NRPass3Intensity", 1.0f},
+    {"NRPass4Intensity", 1.0f}, {"NRPass2Transfer", 1.0f}, {"NRPass3Transfer", 1.0f}, {"NRPass4Transfer", 1.0f},
+    {"NRPass2Color", 1.0f}, {"NRPass3Color", 1.0f}, {"NRPass4Color", 1.0f}, {"NRPass2FollowPass1", 1.0f},
+    {"NRPass3FollowPass1", 1.0f}, {"NRPass4FollowPass1", 1.0f}, {"NRPass2Style", 0.0f}, {"NRPass3Style", 0.0f},
+    {"NRPass4Style", 0.0f}, {"NRPass2LocalTone", 1.0f}, {"NRPass3LocalTone", 1.0f}, {"NRPass4LocalTone", 1.0f},
+    {"NRPass2Structure", 1.0f}, {"NRPass3Structure", 1.0f}, {"NRPass4Structure", 1.0f}, {"NRPass2Skin", -1.0f},
+    {"NRPass3Skin", -1.0f}, {"NRPass4Skin", -1.0f}, {"NRPass2AutoMask", 0.0f}, {"NRPass3AutoMask", 0.0f},
+    {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f},
+    {"NRPass4UICorrection", 0.0f}, {"NRHookPoint", 0.0f}, {"BounceLight", 1.0f}, {"Sharpen", 0.3f},
+    {"Clarity", 0.55f}, {"Bloom", 0.6f}, {"Vibrance", 1.1f}, {"Vignette", 0.3f}, {"Brightness", 1.25f},
+    {"Warmth", 0.4f}, {"WaterReflections", 1.1f}, {"WaterBlur", 0.57f}, {"WaterRipples", 1.07f}, {"WaterTint", 0.0f},
+    {"WaterMurk", 0.5f}, {"WaterWake", 3.0f}, {"BounceStrength", 1.3f}, {"BounceShadow", 1.5f}, {"BounceReach", 0.06f},
+    {"BounceColour", 1.0f}};
+inline constexpr PresetValue kPresetTatooineNight[] = {
+    {"NRIntensity", 1.0f}, {"NRPreset", 0.0f}, {"NRStyle", 1.0f}, {"NRLocalTone", 1.0f}, {"NRLocalStructure", 1.0f},
+    {"NRSkinStructure", 0.5f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f}, {"NRUICorrection", 0.0f},
+    {"NRDetailStability", 0.0f}, {"NRLookMode", 1.0f}, {"NRLookStrength", 1.0f}, {"NRLookBrighten", 1.0f},
+    {"NRLookDarken", 1.0f}, {"NRLookColour", 0.5f}, {"NRLookHue", 1.0f}, {"NRLookShadows", 0.5f},
+    {"NRLookMidtones", 1.0f}, {"NRLookHighlights", 1.0f}, {"NRLookMaxBrighten", 0.0f}, {"NRLookMaxDarken", 0.0f},
+    {"NRLookMaxColour", 0.0f}, {"NRLookTone", 1.0f}, {"NRLookDetail", 1.0f}, {"NRLookDetailRadius", 1.0f},
+    {"NRLookHalo", 0.0f}, {"NRLookHaloBrightSide", 0.0f}, {"NRLookStabilize", 0.0f}, {"NRLookStabilizeMs", 60.0f},
+    {"NRLookStabilizeDetail", 0.0f}, {"NRPasses", 2.0f}, {"NRPass2Intensity", 1.0f}, {"NRPass3Intensity", 1.0f},
+    {"NRPass4Intensity", 1.0f}, {"NRPass2Transfer", 1.0f}, {"NRPass3Transfer", 1.0f}, {"NRPass4Transfer", 1.0f},
+    {"NRPass2Color", 1.0f}, {"NRPass3Color", 1.0f}, {"NRPass4Color", 1.0f}, {"NRPass2FollowPass1", 1.0f},
+    {"NRPass3FollowPass1", 1.0f}, {"NRPass4FollowPass1", 1.0f}, {"NRPass2Style", 0.0f}, {"NRPass3Style", 0.0f},
+    {"NRPass4Style", 0.0f}, {"NRPass2LocalTone", 1.0f}, {"NRPass3LocalTone", 1.0f}, {"NRPass4LocalTone", 1.0f},
+    {"NRPass2Structure", 1.0f}, {"NRPass3Structure", 1.0f}, {"NRPass4Structure", 1.0f}, {"NRPass2Skin", -1.0f},
+    {"NRPass3Skin", -1.0f}, {"NRPass4Skin", -1.0f}, {"NRPass2AutoMask", 0.0f}, {"NRPass3AutoMask", 0.0f},
+    {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f},
+    {"NRPass4UICorrection", 0.0f}, {"NRHookPoint", 0.0f}, {"BounceLight", 1.0f}, {"Sharpen", 0.3f},
+    {"Clarity", 0.0f}, {"Bloom", 0.8f}, {"Vibrance", 1.0f}, {"Vignette", 0.5f}, {"Brightness", 0.45f},
+    {"Warmth", -0.3f}, {"WaterReflections", 1.1f}, {"WaterBlur", 0.57f}, {"WaterRipples", 1.07f}, {"WaterTint", 0.0f},
+    {"WaterMurk", 0.5f}, {"WaterWake", 3.0f}, {"BounceStrength", 1.3f}, {"BounceShadow", 1.5f}, {"BounceReach", 0.06f},
+    {"BounceColour", 1.0f}};
+inline constexpr PresetValue kPresetInterior[] = {
+    {"NRIntensity", 1.0f}, {"NRPreset", 0.0f}, {"NRStyle", 1.0f}, {"NRLocalTone", 1.0f}, {"NRLocalStructure", 1.0f},
+    {"NRSkinStructure", 0.5f}, {"NRSkinIndependent", 1.0f}, {"NRAutoMask", 1.0f}, {"NRUICorrection", 0.0f},
+    {"NRDetailStability", 0.0f}, {"NRLookMode", 0.0f}, {"NRLookStrength", 1.0f}, {"NRLookBrighten", 1.0f},
+    {"NRLookDarken", 1.0f}, {"NRLookColour", 1.0f}, {"NRLookHue", 1.0f}, {"NRLookShadows", 1.0f},
+    {"NRLookMidtones", 1.0f}, {"NRLookHighlights", 1.0f}, {"NRLookMaxBrighten", 0.0f}, {"NRLookMaxDarken", 0.0f},
+    {"NRLookMaxColour", 0.0f}, {"NRLookTone", 1.0f}, {"NRLookDetail", 1.0f}, {"NRLookDetailRadius", 1.0f},
+    {"NRLookHalo", 0.0f}, {"NRLookHaloBrightSide", 0.0f}, {"NRLookStabilize", 0.0f}, {"NRLookStabilizeMs", 60.0f},
+    {"NRLookStabilizeDetail", 0.0f}, {"NRPasses", 2.0f}, {"NRPass2Intensity", 1.0f}, {"NRPass3Intensity", 1.0f},
+    {"NRPass4Intensity", 1.0f}, {"NRPass2Transfer", 1.0f}, {"NRPass3Transfer", 1.0f}, {"NRPass4Transfer", 1.0f},
+    {"NRPass2Color", 1.0f}, {"NRPass3Color", 1.0f}, {"NRPass4Color", 1.0f}, {"NRPass2FollowPass1", 1.0f},
+    {"NRPass3FollowPass1", 1.0f}, {"NRPass4FollowPass1", 1.0f}, {"NRPass2Style", 0.0f}, {"NRPass3Style", 0.0f},
+    {"NRPass4Style", 0.0f}, {"NRPass2LocalTone", 1.0f}, {"NRPass3LocalTone", 1.0f}, {"NRPass4LocalTone", 1.0f},
+    {"NRPass2Structure", 1.0f}, {"NRPass3Structure", 1.0f}, {"NRPass4Structure", 1.0f}, {"NRPass2Skin", -1.0f},
+    {"NRPass3Skin", -1.0f}, {"NRPass4Skin", -1.0f}, {"NRPass2AutoMask", 0.0f}, {"NRPass3AutoMask", 0.0f},
+    {"NRPass4AutoMask", 0.0f}, {"NRPass2UICorrection", 0.0f}, {"NRPass3UICorrection", 0.0f},
+    {"NRPass4UICorrection", 0.0f}, {"NRHookPoint", 0.0f}, {"BounceLight", 1.0f}, {"Sharpen", 0.3f},
+    {"Clarity", 0.4f}, {"Bloom", 0.8f}, {"Vibrance", 1.2f}, {"Vignette", 0.4f}, {"Brightness", 1.1f},
+    {"Warmth", 0.55f}, {"WaterReflections", 1.1f}, {"WaterBlur", 0.57f}, {"WaterRipples", 1.07f}, {"WaterTint", 0.0f},
+    {"WaterMurk", 0.5f}, {"WaterWake", 3.0f}, {"BounceStrength", 1.6f}, {"BounceShadow", 1.5f}, {"BounceReach", 0.06f},
+    {"BounceColour", 1.0f}};
+
+// A built-in look's tile on the Looks page: a hint and two swatch colours,
+// sky over ground, of the place it was made for.
+struct LookTile {
+  const char* name;
+  const char* hint;
+  ImVec4 sky;
+  ImVec4 ground;
+};
+inline constexpr LookTile kLookTiles[] = {
+    {"Default", "DLSS 5 alone, no extras", Hex(0x3A4258), Hex(0x232A3D)},
+    {"Kashyyyk", "Forest, deep shadows", Hex(0x4E6B4A), Hex(0x26361F)},
+    {"Tatooine Day", "Hot, bright sand", Hex(0xC9B48C), Hex(0xB07B45)},
+    {"Tatooine Night", "Dark, lamps glow", Hex(0x1E2742), Hex(0x4A4033)},
+    {"Interior", "Cantinas, warm light", Hex(0x6E5A44), Hex(0x3B2E22)},
+};
 
 struct PanelPreset {
   std::string name;
@@ -163,10 +321,10 @@ inline void LoadPanelPresets() {
     panel_presets.push_back(std::move(preset));
   };
   add_built_in("Default", {}, true);
-  add_built_in("Prock's Favourite", kPresetProcksFavourite, false);
-  add_built_in("Prock's Cinematic", kPresetProcksCinematic, false);
-  add_built_in("Natural", kPresetNatural, false);
-  add_built_in("Performance", kPresetPerformance, false);
+  add_built_in("Kashyyyk", kPresetKashyyyk, false);
+  add_built_in("Tatooine Day", kPresetTatooineDay, false);
+  add_built_in("Tatooine Night", kPresetTatooineNight, false);
+  add_built_in("Interior", kPresetInterior, false);
   const size_t built_in_count = panel_presets.size();
 
   std::ifstream file(PanelPresetPath());
@@ -201,16 +359,18 @@ inline void SavePanelPresets() {
   }
 }
 
-// The value a preset gives a setting.  One it does not list: a built-in
-// preset's look goes to the default, as does everything under Default;
-// otherwise the setting keeps its value - which also lets presets saved
-// before a group joined them apply without resetting that group.
-inline float PresetTarget(const PanelPreset& preset, const Setting& setting, bool environment) {
-  for (const auto& [key, value] : preset.values) {
-    if (key == setting.key) return value;
+// The value a preset gives a setting (or a finish value, which is part of
+// the look).  One it does not list: a built-in preset's look goes to the
+// default, as does everything under Default; otherwise the setting keeps its
+// value - which also lets presets saved before a group joined them apply
+// without resetting that group.
+inline float PresetTarget(const PanelPreset& preset, const char* key, float current, float fallback,
+                          bool environment) {
+  for (const auto& [listed, value] : preset.values) {
+    if (listed == key) return value;
   }
-  if (preset.built_in && (!environment || preset.resets_environment)) return setting.fallback;
-  return setting.Get();
+  if (preset.built_in && (!environment || preset.resets_environment)) return fallback;
+  return current;
 }
 
 // The first preset every preset setting matches, or -1 (the values are the
@@ -218,9 +378,14 @@ inline float PresetTarget(const PanelPreset& preset, const Setting& setting, boo
 inline int MatchingPanelPreset() {
   for (int i = 0; i < static_cast<int>(panel_presets.size()); ++i) {
     bool matches = true;
+    const auto compare = [&](float current, float target) {
+      if (std::abs(current - target) > 1e-3f * (std::max)(1.f, std::abs(target))) matches = false;
+    };
     ForEachPresetSetting([&](const Setting& setting, bool environment) {
-      const float target = PresetTarget(panel_presets[i], setting, environment);
-      if (std::abs(setting.Get() - target) > 1e-3f * (std::max)(1.f, std::abs(target))) matches = false;
+      compare(setting.Get(), PresetTarget(panel_presets[i], setting.key, setting.Get(), setting.fallback, environment));
+    });
+    ForEachPanelPresetValue([&](const char* key, float current, float fallback, bool environment, auto /*store*/) {
+      compare(current, PresetTarget(panel_presets[i], key, current, fallback, environment));
     });
     if (matches) return i;
   }
@@ -231,7 +396,7 @@ inline void ApplyPanelPreset(const PanelPreset& preset) {
   SettleSlider(true);
   SettingEffect effect = SettingEffect::kNone;
   ForEachPresetSetting([&](const Setting& setting, bool environment) {
-    const float target = PresetTarget(preset, setting, environment);
+    const float target = PresetTarget(preset, setting.key, setting.Get(), setting.fallback, environment);
     if (setting.Get() != target) {
       setting.Store(target);
       effect = (std::max)(effect, setting.effect);
@@ -240,6 +405,11 @@ inline void ApplyPanelPreset(const PanelPreset& preset) {
     DropIniIssue(setting.key);
   });
   ApplySettingEffect(effect);
+  ForEachPanelPresetValue([&](const char* key, float current, float fallback, bool environment, auto store) {
+    const float target = PresetTarget(preset, key, current, fallback, environment);
+    store(target);
+    reshade::set_config_value(nullptr, kSimplePanelSection, key, target);
+  });
   int mode = 2;
   if (nr_follow_input_res.load()) {
     mode = 1;
@@ -254,6 +424,10 @@ inline void SaveCurrentAsPanelPreset(std::string name) {
   PanelPreset preset{std::move(name), {}, false};
   ForEachPresetSetting(
       [&](const Setting& setting, bool /*environment*/) { preset.values.emplace_back(setting.key, setting.Get()); });
+  ForEachPanelPresetValue(
+      [&](const char* key, float current, float /*fallback*/, bool /*environment*/, auto /*store*/) {
+        preset.values.emplace_back(key, current);
+      });
   const auto existing = std::find_if(panel_presets.begin(), panel_presets.end(),
                                      [&](const PanelPreset& other) { return other.name == preset.name; });
   if (existing == panel_presets.end()) {
@@ -270,8 +444,20 @@ inline void SaveCurrentAsPanelPreset(std::string name) {
 inline bool simple_panel_config_loaded = false;
 inline int simple_panel_skin = 0;
 inline bool simple_panel_advanced = false;
+// The page under Advanced: 0 the Looks, 1 Fine-tune, and Fine-tune's tab.
+inline int simple_panel_page = 0;
+inline int simple_panel_tab = 0;
+// The Looks page: the five tiles in front (Advanced > Front page), and
+// whether More shows the others.
+inline std::string simple_panel_front[5] = {"Default", "Kashyyyk", "Tatooine Day", "Tatooine Night", "Interior"};
+inline bool simple_panel_more = false;
+// The info widget: the look and the FPS in a corner while the panel is
+// closed (0 top left, 1 top right, 2 bottom left, 3 bottom right).
+inline std::atomic_bool simple_panel_info{false};
+inline int simple_panel_info_corner = 0;
 // Home opens ReShade's overlay again (an expert switch in Advanced).
 inline bool simple_panel_reshade_on_home = false;
+
 
 inline void LoadSimplePanelConfig() {
   if (simple_panel_config_loaded) return;
@@ -279,11 +465,37 @@ inline void LoadSimplePanelConfig() {
   uint32_t skin = 0;
   reshade::get_config_value(nullptr, kSimplePanelSection, "Skin", skin);
   simple_panel_skin = static_cast<int>((std::min)(skin, static_cast<uint32_t>(std::size(kPanelSkins) - 1)));
-  reshade::get_config_value(nullptr, kSimplePanelSection, "Advanced", simple_panel_advanced);
+  // Advanced is not kept: the panel opens on the Looks.
+  for (int slot = 0; slot < static_cast<int>(std::size(simple_panel_front)); ++slot) {
+    char key[16];
+    std::snprintf(key, sizeof(key), "Front%d", slot + 1);
+    char name[64] = "";
+    size_t size = sizeof(name);
+    if (reshade::get_config_value(nullptr, kSimplePanelSection, key, name, &size) && name[0] != '\0') {
+      simple_panel_front[slot] = name;
+    }
+  }
   reshade::get_config_value(nullptr, kSimplePanelSection, "ReShadeMenuOnHome", simple_panel_reshade_on_home);
+  bool info = false;
+  reshade::get_config_value(nullptr, kSimplePanelSection, "InfoWidget", info);
+  simple_panel_info = info;
+  uint32_t corner = 0;
+  reshade::get_config_value(nullptr, kSimplePanelSection, "InfoCorner", corner);
+  simple_panel_info_corner = static_cast<int>((std::min)(corner, 3u));
   bool turbo = false;
   reshade::get_config_value(nullptr, kSimplePanelSection, "Turbo", turbo);
   swg_turbo = turbo;
+  // The finish stage; Bounce light's Show choice starts on the picture.
+  bool bounce_light = false;
+  reshade::get_config_value(nullptr, kSimplePanelSection, "BounceLight", bounce_light);
+  swg_bounce_light = bounce_light;
+  for (const std::span<const FinishSlider> table : {std::span<const FinishSlider>(kPictureSliders), std::span<const FinishSlider>(kBounceLightSliders)}) {
+    for (const FinishSlider& slider : table) {
+      float value = slider.setting->load();
+      reshade::get_config_value(nullptr, kSimplePanelSection, slider.key, value);
+      *slider.setting = std::clamp(value, slider.min, slider.max);
+    }
+  }
   // The version whose notes the player closed; a fresh install writes its own.
   char seen[32] = "";
   size_t seen_size = sizeof(seen);
@@ -327,7 +539,11 @@ inline double simple_panel_delete_armed_until = 0.0;
 inline double simple_panel_copied_until = 0.0;
 inline char simple_panel_save_name[40] = {};
 
-inline bool SimplePanelDue() { return simple_panel_open.load(std::memory_order_relaxed); }
+// The panel's overlay listener: while it is open, or the info widget shows.
+inline bool SimplePanelDue() {
+  LoadSimplePanelConfig();
+  return simple_panel_open.load(std::memory_order_relaxed) || simple_panel_info.load(std::memory_order_relaxed);
+}
 
 inline void OpenSimplePanel(const char* how) {
   simple_panel_just_opened.store(true, std::memory_order_relaxed);
@@ -390,6 +606,151 @@ inline bool SimplePanelTakesOverlayKey(bool open, reshade::api::input_source sou
     OpenSimplePanel("Home");
   }
   return true;
+}
+
+// ---- thumbnails ----------------------------------------------------------------
+
+// A look's picture on its tile, taken from the game's view (Advanced > Front
+// page) and kept beside the presets as raw RGBA: SWG-DLSS5-Thumbs\<look>.rgba,
+// "SWGT", the width and the height, then the pixels.  Shown through a texture
+// of ReShade's device, which its overlay draws.
+inline constexpr uint32_t kThumbnailWidth = 360;
+inline constexpr uint32_t kThumbnailHeight = 160;  // a tile's shape
+struct PanelThumbnail {
+  reshade::api::resource texture{0};
+  reshade::api::resource_view view{0};
+};
+// Per look; a zero view is none, or none readable (tried once).
+inline std::map<std::string, PanelThumbnail> panel_thumbnails;
+// Replaced ones: frames in flight may still draw them, so they go with the
+// device.
+inline std::vector<PanelThumbnail> panel_thumbnails_retired;
+inline reshade::api::device* panel_thumbnail_device = nullptr;
+
+inline std::filesystem::path PanelThumbnailPath(const std::string& look) {
+  std::string file;
+  for (const char c : look) {
+    const bool kept = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == ' ' || c == '-' || c == '_';
+    file.push_back(kept ? c : '_');
+  }
+  return AddonDirectory() / "SWG-DLSS5-Thumbs" / (file + ".rgba");
+}
+
+// A texture and its view from kThumbnailWidth x kThumbnailHeight RGBA
+// pixels; zero handles if the device refuses.
+inline PanelThumbnail MakePanelThumbnail(reshade::api::device* device, std::vector<uint8_t>* pixels) {
+  using namespace reshade::api;
+  PanelThumbnail thumbnail;
+  subresource_data data{pixels->data(), kThumbnailWidth * 4, kThumbnailWidth * kThumbnailHeight * 4};
+  if (!device->create_resource(resource_desc(kThumbnailWidth, kThumbnailHeight, 1, 1, format::r8g8b8a8_unorm, 1,
+                                             memory_heap::gpu_only, resource_usage::shader_resource),
+                               &data, resource_usage::shader_resource, &thumbnail.texture)) {
+    return {};
+  }
+  if (!device->create_resource_view(thumbnail.texture, resource_usage::shader_resource,
+                                    resource_view_desc(format::r8g8b8a8_unorm), &thumbnail.view)) {
+    device->destroy_resource(thumbnail.texture);
+    return {};
+  }
+  return thumbnail;
+}
+
+// A look's thumbnail view (an ImTextureID), loaded on first use; 0 for none.
+inline uint64_t PanelThumbnailView(reshade::api::device* device, const std::string& look) {
+  panel_thumbnail_device = device;
+  const auto found = panel_thumbnails.find(look);
+  if (found != panel_thumbnails.end()) return found->second.view.handle;
+  PanelThumbnail& thumbnail = panel_thumbnails[look];
+  std::ifstream file(PanelThumbnailPath(look), std::ios::binary);
+  char magic[4] = {};
+  uint32_t size[2] = {};
+  file.read(magic, sizeof(magic));
+  file.read(reinterpret_cast<char*>(size), sizeof(size));
+  if (!file || std::string_view(magic, sizeof(magic)) != "SWGT" || size[0] != kThumbnailWidth
+      || size[1] != kThumbnailHeight) {
+    return 0;
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(kThumbnailWidth) * kThumbnailHeight * 4);
+  file.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+  if (!file) return 0;
+  thumbnail = MakePanelThumbnail(device, &pixels);
+  return thumbnail.view.handle;
+}
+
+// Takes a look's thumbnail from the game's view as it is now (the panel is
+// drawn after it): a band a little above the middle, where the HUD rarely
+// sits, at the tile's shape and box-filtered down.
+inline bool TakePanelThumbnail(reshade::api::effect_runtime* runtime, const std::string& look) {
+  using namespace reshade::api;
+  device* const device = runtime->get_device();
+  const format back_buffer = device->get_resource_desc(runtime->get_current_back_buffer()).texture.format;
+  const bool bgra = back_buffer == format::b8g8r8a8_unorm || back_buffer == format::b8g8r8a8_unorm_srgb
+                    || back_buffer == format::b8g8r8x8_unorm || back_buffer == format::b8g8r8x8_unorm_srgb;
+  const bool rgba = back_buffer == format::r8g8b8a8_unorm || back_buffer == format::r8g8b8a8_unorm_srgb;
+  if (!bgra && !rgba) {
+    Log(reshade::log::level::warning, "simple panel: a thumbnail needs an 8-bit back buffer");
+    return false;
+  }
+  uint32_t width = 0;
+  uint32_t height = 0;
+  runtime->get_screenshot_width_and_height(&width, &height);
+  std::vector<uint8_t> screen(static_cast<size_t>(width) * height * 4);
+  if (width == 0 || height == 0 || !runtime->capture_screenshot(screen.data())) return false;
+  const float crop_width = static_cast<float>(width) * 0.55f;
+  const float crop_height = crop_width * kThumbnailHeight / kThumbnailWidth;
+  const float crop_x = (static_cast<float>(width) - crop_width) * 0.5f;
+  const float crop_y = (std::max)(0.f, static_cast<float>(height) * 0.4f - crop_height * 0.5f);
+  const float step = crop_width / kThumbnailWidth;
+  std::vector<uint8_t> pixels(static_cast<size_t>(kThumbnailWidth) * kThumbnailHeight * 4);
+  for (uint32_t y = 0; y < kThumbnailHeight; ++y) {
+    for (uint32_t x = 0; x < kThumbnailWidth; ++x) {
+      const auto left = static_cast<uint32_t>(crop_x + x * step);
+      const auto top = static_cast<uint32_t>(crop_y + y * step);
+      const uint32_t right = (std::min)(width, static_cast<uint32_t>(crop_x + (x + 1) * step));
+      const uint32_t bottom = (std::min)(height, static_cast<uint32_t>(crop_y + (y + 1) * step));
+      uint32_t sum[3] = {};
+      uint32_t count = 0;
+      for (uint32_t sy = top; sy < bottom; ++sy) {
+        for (uint32_t sx = left; sx < right; ++sx) {
+          const uint8_t* source = &screen[(static_cast<size_t>(sy) * width + sx) * 4];
+          for (int c = 0; c < 3; ++c) sum[c] += source[c];
+          ++count;
+        }
+      }
+      uint8_t* target = &pixels[(static_cast<size_t>(y) * kThumbnailWidth + x) * 4];
+      for (int c = 0; c < 3; ++c) target[c] = static_cast<uint8_t>(sum[bgra ? 2 - c : c] / (std::max)(count, 1u));
+      target[3] = 255;
+    }
+  }
+  const std::filesystem::path path = PanelThumbnailPath(look);
+  std::error_code ignored;
+  std::filesystem::create_directories(path.parent_path(), ignored);
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  const uint32_t size[2] = {kThumbnailWidth, kThumbnailHeight};
+  file.write("SWGT", 4);
+  file.write(reinterpret_cast<const char*>(size), sizeof(size));
+  file.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+  if (!file) return false;
+  const auto found = panel_thumbnails.find(look);
+  if (found != panel_thumbnails.end() && found->second.view.handle != 0) panel_thumbnails_retired.push_back(found->second);
+  panel_thumbnail_device = device;
+  panel_thumbnails[look] = MakePanelThumbnail(device, &pixels);
+  Log(reshade::log::level::info, "simple panel: thumbnail of \"" + look + "\" taken");
+  return true;
+}
+
+// With the device they were made on (OnDestroyDevice).
+inline void ReleasePanelThumbnails(reshade::api::device* device) {
+  if (device != panel_thumbnail_device) return;
+  panel_thumbnails_retired.reserve(panel_thumbnails_retired.size() + panel_thumbnails.size());
+  for (const auto& [look, thumbnail] : panel_thumbnails) panel_thumbnails_retired.push_back(thumbnail);
+  for (const PanelThumbnail& thumbnail : panel_thumbnails_retired) {
+    if (thumbnail.view.handle != 0) device->destroy_resource_view(thumbnail.view);
+    if (thumbnail.texture.handle != 0) device->destroy_resource(thumbnail.texture);
+  }
+  panel_thumbnails.clear();
+  panel_thumbnails_retired.clear();
+  panel_thumbnail_device = nullptr;
 }
 
 // ---- drawing -------------------------------------------------------------------
@@ -516,20 +877,20 @@ struct PanelFlow {
     y += paint.Paragraph(kPanelColumn, y - 6.f, kPanelRight - kPanelColumn, 12.f, color, text) - 2.f;
   }
 
-  // A switch at the value column; true when clicked.
-  bool Switch(const char* id, float center, bool on, float knob) const {
-    paint.Rect(kPanelColumn, center - 13.f, 54.f, 26.f, 13.f, skin.control);
-    paint.Rect(kPanelColumn, center - 13.f, 54.f, 26.f, 13.f, skin.accent, knob);
-    if (!on) paint.Outline(kPanelColumn, center - 13.f, 54.f, 26.f, 13.f, skin.stroke, 1.f);
-    paint.Circle(kPanelColumn + 13.f + 28.f * knob, center, 10.f, (on ? skin.on_accent : skin.text_secondary));
-    paint.Text(kPanelColumn + 66.f, center, 15.f, skin.text, (on ? "On" : "Off"), 0.f, true);
-    return paint.Hit(id, kPanelColumn, center - 14.f, 100.f, 28.f);
+  // A switch at x; true when clicked.  `state` writes On or Off beside it.
+  bool Switch(const char* id, float x, float center, bool on, float knob, bool state = true) const {
+    paint.Rect(x, center - 13.f, 54.f, 26.f, 13.f, skin.control);
+    paint.Rect(x, center - 13.f, 54.f, 26.f, 13.f, skin.accent, knob);
+    if (!on) paint.Outline(x, center - 13.f, 54.f, 26.f, 13.f, skin.stroke, 1.f);
+    paint.Circle(x + 13.f + 28.f * knob, center, 10.f, (on ? skin.on_accent : skin.text_secondary));
+    if (state) paint.Text(x + 66.f, center, 15.f, skin.text, (on ? "On" : "Off"), 0.f, true);
+    return paint.Hit(id, x, center - 14.f, (state ? 100.f : 54.f), 28.f);
   }
   bool SwitchRow(const char* id, const char* label, bool on, const char* tooltip) {
     const float center = Row(28.f);
     ImGui::PushID(id);
     Label("##label", center, label, tooltip);
-    const bool clicked = Switch("##switch", center, on, (on ? 1.f : 0.f));
+    const bool clicked = Switch("##switch", kPanelColumn, center, on, (on ? 1.f : 0.f));
     ImGui::PopID();
     return clicked;
   }
@@ -624,8 +985,56 @@ struct PanelFlow {
   }
 };
 
+// The info widget (Looks > Info widget): the look, the FPS and what DLSS 5
+// costs in a corner while the panel is closed - for walking around and
+// watching the frame rate.  Drawn on the foreground, it takes no input.
+inline void DrawInfoWidget() {
+  if (!panel_presets_loaded) LoadPanelPresets();
+  // MatchingPanelPreset compares every setting of every preset: twice a
+  // second is enough for a name.
+  static double next_match = 0.0;
+  static int matched = -1;
+  if (ImGui::GetTime() >= next_match) {
+    matched = MatchingPanelPreset();
+    next_match = ImGui::GetTime() + 0.5;
+  }
+  const PanelSkin& skin = kPanelSkins[simple_panel_skin];
+  const float unit = ImGui::GetFontSize() / 13.f;
+  constexpr float kWidth = 236.f;
+  constexpr float kHeight = 54.f;
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const bool right = (simple_panel_info_corner & 1) != 0;
+  const bool bottom = (simple_panel_info_corner & 2) != 0;
+  const PanelPainter paint{
+      ImGui::GetForegroundDrawList(),
+      ImVec2((right ? display.x - (kWidth + 16.f) * unit : 16.f * unit),
+             (bottom ? display.y - (kHeight + 16.f) * unit : 16.f * unit)),
+      unit, ui::BaseFontSize() / 13.f};
+  paint.Rect(0.f, 0.f, kWidth, kHeight, skin.radius, skin.window);
+  paint.Outline(0.f, 0.f, kWidth, kHeight, skin.radius, skin.stroke, 1.f);
+  const float title_width = paint.Text(12.f, 17.f, 13.f, skin.accent, "DLSS 5", 0.f, true);
+  const char* look = "off";
+  if (enabled.load()) look = (matched >= 0 ? panel_presets[matched].name.c_str() : "own mix");
+  paint.Text(20.f + title_width, 17.f, 13.f, skin.text, look);
+  const float frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
+  const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
+  const float fps = (frame_ms > 0.f ? 1000.f / frame_ms : ImGui::GetIO().Framerate);
+  char line[64];
+  if (enabled.load() && gpu_ms > 0.f) {
+    std::snprintf(line, sizeof(line), "%.0f FPS   |   DLSS 5 %.1f ms", fps, gpu_ms);
+  } else {
+    std::snprintf(line, sizeof(line), "%.0f FPS", fps);
+  }
+  paint.Text(12.f, 38.f, 15.f, skin.text, line, 0.f, true);
+}
+
 inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
-  if (!simple_panel_open.load(std::memory_order_relaxed)) return;
+  if (!simple_panel_open.load(std::memory_order_relaxed)) {
+    if (simple_panel_info.load(std::memory_order_relaxed) && !hud_overlay_open.load(std::memory_order_relaxed)) {
+      DrawInfoWidget();
+    }
+    return;
+  }
   if (hud_overlay_open.load(std::memory_order_relaxed)) {
     // ReShade's overlay was opened over the panel (Home with the expert
     // switch on): it takes over.
@@ -872,25 +1281,43 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           }
         }
 
-        // DLSS 5 switch, and Hold to compare beside it.
-        float center = flow.Row(28.f);
-        flow.Label("##sp_nr_label", center, "DLSS 5", "Turns DLSS 5 on or off (saved).");
+        // The top row: DLSS 5's switch, the info widget's (it shows while
+        // the panel is closed, so it is switched where the panel opens), and
+        // Hold to compare.  Each label sits beside its switch.
+        float center = flow.Row(30.f);
+        const float nr_label_width = body.Text(kPanelLeft, center, 15.f, skin.text_secondary, "DLSS 5");
+        body.Hit("##sp_nr_label", kPanelLeft, center - 12.f, nr_label_width, 24.f);
+        PanelTooltip(skin, unit, "Turns DLSS 5 on or off (saved).");
         const float knob_target = (nr_on ? 1.f : 0.f);
         if (simple_panel_knob < 0.f) simple_panel_knob = knob_target;
         simple_panel_knob += (knob_target - simple_panel_knob) * (std::min)(1.f, ImGui::GetIO().DeltaTime * 14.f);
-        if (flow.Switch("##sp_switch", center, nr_on, simple_panel_knob) && !simple_panel_comparing) {
+        const float nr_switch_x = kPanelLeft + nr_label_width + 12.f;
+        if (flow.Switch("##sp_switch", nr_switch_x, center, nr_on, simple_panel_knob, false) && !simple_panel_comparing) {
           SetNrEnabledFromUi(!nr_on);
           Log(reshade::log::level::info, std::string("simple panel: NR ") + (nr_on ? "OFF" : "ON"));
         }
+        const bool info_on = simple_panel_info.load();
+        const float info_label_x = nr_switch_x + 54.f + 30.f;
+        const float info_label_width = body.Text(info_label_x, center, 15.f, skin.text_secondary, "Info widget");
+        body.Hit("##sp_info_label", info_label_x, center - 12.f, info_label_width, 24.f);
+        PanelTooltip(skin, unit,
+                     "Info widget: a small box in a corner with the look, the FPS and what DLSS 5 costs, while this"
+                     " panel is closed. Its corner: Advanced > System.");
+        if (flow.Switch("##sp_info", info_label_x + info_label_width + 12.f, center, info_on, (info_on ? 1.f : 0.f),
+                        false)) {
+          simple_panel_info = !info_on;
+          reshade::set_config_value(nullptr, kSimplePanelSection, "InfoWidget", !info_on);
+        }
         ImGui::BeginDisabled(!nr_on);
         const float compare_x = kPanelRight - 170.f;
-        body.Hit("##sp_compare", compare_x, center - 15.f, 170.f, 30.f);
+        body.Hit("##sp_compare", compare_x, center - 17.f, 170.f, 34.f);
         PanelTooltip(skin, unit, "Hold to see the picture without DLSS 5.");
         const bool compare_held = ImGui::IsItemActive();
-        body.Rect(compare_x, center - 15.f, 170.f, 30.f, radius,
+        body.Rect(compare_x, center - 17.f, 170.f, 34.f, radius,
                   (compare_held || ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+        body.Outline(compare_x, center - 17.f, 170.f, 34.f, radius, skin.accent, 1.4f, (compare_held ? 1.f : 0.6f));
         body.Text(compare_x + 85.f, center, 14.f, (compare_held ? skin.accent : skin.text),
-                  (compare_held ? "Without DLSS 5" : "Hold to compare"), 0.5f);
+                  (compare_held ? "Without DLSS 5" : "Hold to compare"), 0.5f, true);
         ImGui::EndDisabled();
         if (compare_held && !simple_panel_comparing && enabled.load()) {
           simple_panel_comparing = true;
@@ -901,61 +1328,32 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           RecreateFeatures();
         }
 
-        ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
-
-        // Look tiles.
-        const float look_top = flow.y;
-        center = flow.Row(66.f);
-        flow.Label("##sp_look_label", center, "Look", "The style DLSS 5 gives the picture.");
-        const int look = static_cast<int>(kSetStyle.Get());
-        const float tile_width = (kPanelRight - kPanelColumn - 20.f) / 3.f;
-        for (int i = 0; i < static_cast<int>(std::size(kSimpleLooks)); ++i) {
-          const float tile_x = kPanelColumn + static_cast<float>(i) * (tile_width + 10.f);
-          ImGui::PushID(i);
-          const bool clicked = body.Hit("##sp_look", tile_x, look_top, tile_width, 66.f);
-          const bool hovered = ImGui::IsItemHovered();
-          ImGui::PopID();
-          const bool selected = (i == look);
-          if (selected) {
-            body.Rect(tile_x, look_top, tile_width, 66.f, radius, skin.accent, 36.f / 255.f);
-            body.Outline(tile_x, look_top, tile_width, 66.f, radius, skin.accent, 2.f);
-          } else {
-            body.Rect(tile_x, look_top, tile_width, 66.f, radius, (hovered ? skin.control_hover : skin.control));
-            body.Outline(tile_x, look_top, tile_width, 66.f, radius, skin.stroke, 1.f);
+        // Rows several views share: a finish slider by its key, the note
+        // that the finish effects need Upscaled, and Speed with Turbo.
+        const auto finish_row = [&](std::string_view key) {
+          for (const std::span<const FinishSlider> table :
+               {std::span<const FinishSlider>(kPictureSliders), std::span<const FinishSlider>(kBounceLightSliders)}) {
+            for (const FinishSlider& slider : table) {
+              if (key != slider.key) continue;
+              const float row = flow.Row(24.f);
+              ImGui::PushID(slider.key);
+              flow.Label("##label", row, slider.label, slider.tooltip);
+              float value = slider.setting->load();
+              if (flow.Slider("##slider", row, &value, slider.min, slider.max, slider.format, slider.shown_scale)) {
+                *slider.setting = value;
+                reshade::set_config_value(nullptr, kSimplePanelSection, slider.key, value);
+              }
+              ImGui::PopID();
+            }
           }
-          body.Text(tile_x + 12.f, look_top + 22.f, 16.f, (selected ? skin.accent : skin.text), kSimpleLooks[i][0],
-                    0.f, true);
-          body.Text(tile_x + 12.f, look_top + 46.f, 12.f, skin.text_secondary, kSimpleLooks[i][1]);
-          if (clicked && !selected) kSetStyle.Commit(static_cast<float>(i));
-        }
-
-        flow.SettingSlider("Strength", kSetIntensity, 0.f, 2.f, "%.0f %%", 100.f,
-                           "How strongly DLSS 5 changes the picture. 100 % is the default.");
-        flow.SettingSlider("Detail", kSetLocalStructure, 0.f, 2.f, "%.0f %%", 100.f,
-                           "How strongly DLSS 5 redraws surfaces and fine structure. 100 % is the default.");
-        flow.SettingSlider("Light", kSetLocalTone, 0.f, 2.f, "%.0f %%", 100.f,
-                           "Light & contrast: how strongly DLSS 5 reshapes brightness area by area."
-                           " 100 % is the default.");
-        // Colour: Adjust look's colour gain, which counts only with the look
-        // on - off, the model's colours pass whole and the row shows 100 %,
-        // and moving the slider switches it on.  0 % keeps SWG's own
-        // saturation (2026-10-29: a player found DLSS 5 washed the colours
-        // out and turned Strength down instead, losing light and detail).
-        center = flow.Row(24.f);
-        flow.Label("##sp_colour_label", center, "Colour",
-                   "How much DLSS 5 changes the colours' saturation: 0 % keeps SWG's own colours, 100 % is the"
-                   " default. Unlike Strength, light and detail stay.");
-        float colour_value = kSetLookMode.Get() != 0.f ? kSetLookColour.Get() : 1.f;
-        if (flow.Slider("##sp_colour", center, &colour_value, 0.f, 2.f, "%.0f %%", 100.f)) {
-          if (kSetLookMode.Get() == 0.f) kSetLookMode.Commit(1.f);
-          if (slider_pending != &kSetLookColour) SettleSlider(true);
-          kSetLookColour.Store(colour_value);
-          slider_pending = &kSetLookColour;
-        }
-
-        // Speed: the working resolution presets.
-        center = flow.Row(34.f);
-        flow.Label("##sp_speed_label", center, "Speed", "Lower working resolutions cost less GPU time.");
+        };
+        const auto upscaled_note = [&]() {
+          if (kSetHookPoint.Get() != 0.f) {
+            flow.Note("These work only on Upscaled (Fine-tune > Speed > Runs on).", true);
+          } else if (finish_unavailable.load()) {
+            flow.Note("The finish effects could not start this session (see ReShade.log).", true);
+          }
+        };
         const bool follow = nr_follow_input_res.load();
         const float scale = nr_resolution_scale.load();
         int speed = -1;
@@ -968,265 +1366,115 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           nr_resolution_scale = chosen.scale;
           CommitResolutionMode(chosen.mode);
         };
-        if (const int clicked = flow.Segments("##sp_speed", center, kPanelColumn, kPanelRight - kPanelColumn,
-                                              kSimpleSpeeds, speed, kSimpleSpeedTips);
-            clicked >= 0) {
-          apply_speed(clicked);
-        }
-        if (speed < 0) {
-          char custom[96];
-          if (follow) {
-            std::snprintf(custom, sizeof(custom), "Follows the game's resolution (set in Advanced)");
-          } else {
-            std::snprintf(custom, sizeof(custom), "Custom resolution %.0f %% (set in Advanced)", scale * 100.f);
+        const auto speed_rows = [&]() {
+          // Speed: the working resolution presets.
+          const float speed_center = flow.Row(34.f);
+          flow.Label("##sp_speed_label", speed_center, "Speed", "Lower working resolutions cost less GPU time.");
+          if (const int clicked = flow.Segments("##sp_speed", speed_center, kPanelColumn, kPanelRight - kPanelColumn,
+                                                kSimpleSpeeds, speed, kSimpleSpeedTips);
+              clicked >= 0) {
+            apply_speed(clicked);
           }
-          flow.Note(custom);
-        }
-
-        // Turbo: ProcessInline does the work; it needs the Upscaled or
-        // Present hook point (Render runs its own path) and Detail
-        // stability's history.
-        if (flow.SwitchRow("##sp_turbo", "Turbo", swg_turbo.load(),
-                           "Experimental. DLSS 5 runs on every second frame and carries its result over to the"
-                           " frames between: up to about 1.5 to 2 times the FPS.")) {
-          swg_turbo = !swg_turbo.load();
-          reshade::set_config_value(nullptr, kSimplePanelSection, "Turbo", swg_turbo.load());
-          Log(reshade::log::level::info, std::string("simple panel: Turbo ") + (swg_turbo.load() ? "on" : "off"));
-        }
-        if (swg_turbo.load() && kSetHookPoint.Get() == 1.f) {
-          flow.Note("Turbo does not work on Render: pick Upscaled or Present (Advanced > Runs on).", true);
-        } else if (swg_turbo.load() && kSetDetailStability.Get() == 1.f) {
-          flow.Note("Turbo needs Stability on Auto or Always (Advanced).", true);
-        } else if (swg_turbo.load()) {
-          flow.Note("Experimental: a faint ghost can show around moving characters.");
-        }
-
-        ImGui::EndDisabled();
-
-        // Presets: pick, save, delete.
-        center = flow.Row(34.f);
-        flow.Label("##sp_preset_label", center, "Preset",
-                   "Saved looks. Built-in: Default, Prock's Favourite, Prock's Cinematic, Natural, Performance."
-                   " Prock's Favourite runs two passes at full resolution: the most demanding one.");
-        const int matched = MatchingPanelPreset();
-        const float picker_width = kPanelRight - kPanelColumn - 2.f * 92.f - 2.f * 8.f;
-        if (body.Hit("##sp_preset_pick", kPanelColumn, center - 17.f, picker_width, 34.f)) {
-          ImGui::OpenPopup("##sp_preset_list");
-        }
-        body.Rect(kPanelColumn, center - 17.f, picker_width, 34.f, radius,
-                  (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
-        body.Text(kPanelColumn + 12.f, center, 14.f, (matched >= 0 ? skin.text : skin.text_secondary),
-                  (matched >= 0 ? panel_presets[matched].name.c_str() : "Your own mix (not saved)"));
-        const float arrow_x = kPanelColumn + picker_width - 18.f;
-        body.draw->AddTriangleFilled(body.At(arrow_x - 5.f, center - 3.f), body.At(arrow_x + 5.f, center - 3.f),
-                                     body.At(arrow_x, center + 3.f), PanelPainter::Color(skin.text_secondary));
-        {
-          // Popups take their padding at Begin: the window's is zero.
-          ui::StyleScope popup;
-          popup.Var(ImGuiStyleVar_WindowPadding, ImVec2(10.f * unit, 8.f * unit))
-              .Var(ImGuiStyleVar_ItemSpacing, ImVec2(8.f * unit, 6.f * unit))
-              .Var(ImGuiStyleVar_FramePadding, ImVec2(8.f * unit, 5.f * unit));
-          if (ImGui::BeginPopup("##sp_preset_list")) {
-            popup_open = true;
-            for (int i = 0; i < static_cast<int>(panel_presets.size()); ++i) {
-              ImGui::PushID(i);
-              if (ImGui::Selectable(panel_presets[i].name.c_str(), i == matched)) ApplyPanelPreset(panel_presets[i]);
-              ImGui::PopID();
+          if (speed < 0) {
+            char custom[96];
+            if (follow) {
+              std::snprintf(custom, sizeof(custom), "Follows the game's resolution (set in Advanced)");
+            } else {
+              std::snprintf(custom, sizeof(custom), "Custom resolution %.0f %% (set in Advanced)", scale * 100.f);
             }
-            ImGui::EndPopup();
+            flow.Note(custom);
           }
-        }
-        const float save_x = kPanelColumn + picker_width + 8.f;
-        if (body.Hit("##sp_preset_save", save_x, center - 17.f, 92.f, 34.f)) {
+          // Turbo: ProcessInline does the work; it needs the Upscaled or
+          // Present hook point (Render runs its own path) and Detail
+          // stability's history.
+          if (flow.SwitchRow("##sp_turbo", "Turbo", swg_turbo.load(),
+                             "Experimental. DLSS 5 runs on every second frame and carries its result over to the"
+                             " frames between: up to about 1.5 to 2 times the FPS. A faint ghost can show around"
+                             " moving characters.")) {
+            swg_turbo = !swg_turbo.load();
+            reshade::set_config_value(nullptr, kSimplePanelSection, "Turbo", swg_turbo.load());
+            Log(reshade::log::level::info, std::string("simple panel: Turbo ") + (swg_turbo.load() ? "on" : "off"));
+          }
+          if (swg_turbo.load() && kSetHookPoint.Get() == 1.f) {
+            flow.Note("Turbo does not work on Render: pick Upscaled or Present (Fine-tune > Speed > Runs on).", true);
+          } else if (swg_turbo.load() && kSetDetailStability.Get() == 1.f) {
+            flow.Note("Turbo needs Stability on Auto or Always (Advanced).", true);
+          }
+        };
+        // Saving the current settings under a name: the Looks page's + tile
+        // and Fine-tune's Save open the same popup (drawn below the views).
+        const auto open_save = [&]() {
           const auto own_presets = std::count_if(panel_presets.begin(), panel_presets.end(),
                                                  [](const PanelPreset& preset) { return !preset.built_in; });
           std::snprintf(simple_panel_save_name, sizeof(simple_panel_save_name), "My look %d",
                         static_cast<int>(own_presets) + 1);
           ImGui::OpenPopup("##sp_preset_save_popup");
-        }
-        body.Rect(save_x, center - 17.f, 92.f, 34.f, radius, (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
-        body.Text(save_x + 46.f, center, 14.f, skin.text, "Save", 0.5f);
-        {
-          ui::StyleScope popup;
-          popup.Var(ImGuiStyleVar_WindowPadding, ImVec2(14.f * unit, 12.f * unit))
-              .Var(ImGuiStyleVar_ItemSpacing, ImVec2(8.f * unit, 8.f * unit))
-              .Var(ImGuiStyleVar_FramePadding, ImVec2(8.f * unit, 5.f * unit));
-          if (ImGui::BeginPopup("##sp_preset_save_popup")) {
-            popup_open = true;
-            ImGui::TextUnformatted("Save the current settings as:");
-            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-            const bool entered = ImGui::InputText("##sp_save_name", simple_panel_save_name,
-                                                  sizeof(simple_panel_save_name),
-                                                  ImGuiInputTextFlags_EnterReturnsTrue);
-            std::string name = simple_panel_save_name;
-            name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '[' || c == ']'; }),
-                       name.end());
-            const bool built_in_name = std::any_of(panel_presets.begin(), panel_presets.end(), [&](const PanelPreset& p) {
-              return p.built_in && p.name == name;
-            });
-            ImGui::BeginDisabled(name.empty() || built_in_name);
-            if (ImGui::Button("Save") || (entered && !name.empty() && !built_in_name)) {
-              SaveCurrentAsPanelPreset(name);
-              ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-            if (built_in_name) ImGui::TextDisabled("That name belongs to a built-in preset.");
-            ImGui::EndPopup();
-          }
-        }
-        const float delete_x = save_x + 92.f + 8.f;
-        const bool deletable = matched >= 0 && !panel_presets[matched].built_in;
-        const bool delete_armed = ImGui::GetTime() < simple_panel_delete_armed_until;
-        ImGui::BeginDisabled(!deletable);
-        if (body.Hit("##sp_preset_delete", delete_x, center - 17.f, 92.f, 34.f)) {
-          if (delete_armed) {
-            Log(reshade::log::level::info, "simple panel: preset \"" + panel_presets[matched].name + "\" deleted");
-            panel_presets.erase(panel_presets.begin() + matched);
-            SavePanelPresets();
-            simple_panel_delete_armed_until = 0.0;
-          } else {
-            simple_panel_delete_armed_until = ImGui::GetTime() + 3.0;
-          }
-        }
-        PanelTooltip(skin, unit,
-                     (deletable ? "Deletes your preset. Click twice to confirm." : "Built-in presets cannot be deleted."));
-        body.Rect(delete_x, center - 17.f, 92.f, 34.f, radius,
-                  (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
-        body.Text(delete_x + 46.f, center, 14.f, (delete_armed && deletable ? skin.bad : skin.text),
-                  (delete_armed && deletable ? "Sure?" : "Delete"), 0.5f);
-        ImGui::EndDisabled();
-
-        // Performance card.
-        const float card_y = flow.y + 4.f;
-        flow.Row(96.f);
-        body.Rect(kPanelLeft, card_y, kPanelRight - kPanelLeft, 92.f, radius, skin.card);
-        if (skin.deco == PanelDeco::kHologram) {
-          body.Outline(kPanelLeft, card_y, kPanelRight - kPanelLeft, 92.f, radius, skin.accent, 1.f, 70.f / 255.f);
-        }
-        const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
-        const float frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
-        char fps[16] = "--";
-        if (frame_ms > 0.f) std::snprintf(fps, sizeof(fps), "%.0f", 1000.f / frame_ms);
-        const float fps_width = body.Text(kPanelLeft + 18.f, card_y + 42.f, 44.f, skin.text, fps, 0.f, true);
-        body.Text(kPanelLeft + 26.f + fps_width, card_y + 52.f, 15.f, skin.text_secondary, "FPS", 0.f, true);
-        const float bar_x = kPanelLeft + 160.f;
-        const float bar_width = kPanelRight - bar_x - 18.f;
-        body.Text(bar_x, card_y + 26.f, 13.f, skin.text_secondary, "DLSS 5 cost");
-        body.Rect(bar_x, card_y + 46.f, bar_width, 10.f, 5.f, skin.control);
-        char cost[48];
-        char note[64];
-        if (!enabled.load()) {
-          std::snprintf(cost, sizeof(cost), "off");
-          std::snprintf(note, sizeof(note), "DLSS 5 is turned off");
-        } else if (gpu_ms > 0.f && frame_ms > 0.f) {
-          const float share = std::clamp(gpu_ms / frame_ms, 0.f, 1.f);
-          const ImVec4& bar_color = (share < 0.45f ? skin.good : (share < 0.7f ? skin.warn : skin.bad));
-          body.Rect(bar_x, card_y + 46.f, (std::max)(10.f, bar_width * share), 10.f, 5.f, bar_color);
-          std::snprintf(cost, sizeof(cost), "%.1f ms per frame", gpu_ms);
-          std::snprintf(note, sizeof(note), "%.0f %% of the frame time", share * 100.f);
-        } else if (kSetCostMeter.Get() == 0.f) {
-          std::snprintf(cost, sizeof(cost), "not measured");
-          std::snprintf(note, sizeof(note), "Turn on the cost meter in Advanced");
-        } else {
-          std::snprintf(cost, sizeof(cost), "measuring...");
-          std::snprintf(note, sizeof(note), "The first figure arrives within a second");
-        }
-        body.Text(kPanelRight - 18.f, card_y + 26.f, 13.f, skin.text, cost, 1.f, true);
-        body.Text(bar_x, card_y + 72.f, 12.f, skin.text_secondary, note);
-        if (panel_info::live.gpu_load >= 0) {
-          char gpu_now[48];
-          std::snprintf(gpu_now, sizeof(gpu_now), "GPU %d %%   |   %d \xC2\xB0" "C", panel_info::live.gpu_load,
-                        panel_info::live.gpu_temperature);
-          body.Text(kPanelRight - 18.f, card_y + 72.f, 12.f, skin.text_secondary, gpu_now, 1.f);
-        }
-
-        // Make it faster: the step that pays most, while DLSS 5 takes a large
-        // share of the frame.  Measured 2026-10-26 (RTX 4090, 2560x1600,
-        // Present): every pass costs the same (11.7 ms for two, 5.8 for one),
-        // and each has about 2.4 ms that no resolution removes, so the working
-        // resolution pays down to 67 % (3.7 ms) and little below (50 %: 3.0,
-        // 33 %: 2.7).
-        if (enabled.load() && gpu_ms > 0.f && frame_ms > 0.f && gpu_ms / frame_ms >= 0.45f) {
-          const int passes = static_cast<int>(std::lround(kSetStackPasses.Get()));
-          constexpr const char* kPassShares[] = {"", "", "half", "a third", "a quarter"};
-          char tip[96] = "";
-          if (passes > 1 && passes < static_cast<int>(std::size(kPassShares))) {
-            std::snprintf(tip, sizeof(tip), "1 pass instead of %d: DLSS 5 costs about %s as much", passes,
-                          kPassShares[passes]);
-          } else if (!nr_follow_input_res.load() && nr_resolution_scale.load() > kResolutionPresets[1].scale + 0.005f) {
-            std::snprintf(tip, sizeof(tip), "Speed Quality (67 %%): DLSS 5 costs about a third less");
-          } else if (!swg_turbo.load() && kSetHookPoint.Get() != 1.f && kSetDetailStability.Get() != 1.f) {
-            std::snprintf(tip, sizeof(tip), "Turbo: DLSS 5 on every second frame, up to twice the FPS");
-          }
-          if (tip[0] != '\0') {
-            const float tip_center = flow.Row(34.f);
-            body.Text(kPanelLeft, tip_center, 13.f, skin.text_secondary, tip);
-            const float faster_x = kPanelRight - 170.f;
-            if (body.Hit("##sp_faster", faster_x, tip_center - 17.f, 170.f, 34.f)) {
-              if (passes > 1) {
-                kSetStackPasses.Commit(1.f);
-              } else if (nr_resolution_scale.load() > kResolutionPresets[1].scale + 0.005f) {
-                apply_speed(1);
-              } else {
-                swg_turbo = true;
-                reshade::set_config_value(nullptr, kSimplePanelSection, "Turbo", true);
-              }
-              Log(reshade::log::level::info, std::string("simple panel: make it faster (") + tip + ")");
-            }
-            body.Rect(faster_x, tip_center - 17.f, 170.f, 34.f, radius, skin.accent,
-                      (ImGui::IsItemHovered() ? 1.f : 0.85f));
-            body.Text(faster_x + 85.f, tip_center, 14.f, skin.on_accent, "Make it faster", 0.5f, true);
-          }
-        }
-
-        // Credit where it is due, in both views.
-        center = flow.Row(14.f);
-        body.Text((kPanelLeft + kPanelRight) * 0.5f, center, 12.f, skin.text_secondary,
-                  "Powered by ReShade by crosire   |   RenoDX   |   NVIDIA DLSS", 0.5f);
-        body.Hit("##sp_powered", kPanelLeft + 120.f, center - 8.f, kPanelRight - kPanelLeft - 240.f, 16.f);
-        PanelTooltip(skin, unit,
-                     "This panel and DLSS 5 run inside ReShade, the free post-processing injector by crosire"
-                     " (reshade.me). Thank you! Credits: Advanced > Credits.");
+        };
+        const int matched = MatchingPanelPreset();
 
         if (simple_panel_advanced) {
           // ---- Advanced: the expert controls ----
+          flow.Section("FRONT PAGE");
+          for (int slot = 0; slot < static_cast<int>(std::size(simple_panel_front)); ++slot) {
+            center = flow.Row(34.f);
+            ImGui::PushID(slot);
+            char label[16];
+            std::snprintf(label, sizeof(label), "Tile %d", slot + 1);
+            flow.Label("##label", center, label, "The five looks on the front page, in order; the others are under More.");
+            constexpr float kPictureButton = 130.f;
+            const float picker_width = kPanelRight - kPanelColumn - kPictureButton - 8.f;
+            if (body.Hit("##sp_front_pick", kPanelColumn, center - 17.f, picker_width, 34.f)) {
+              ImGui::OpenPopup("##sp_front_list");
+            }
+            body.Rect(kPanelColumn, center - 17.f, picker_width, 34.f, radius,
+                      (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+            body.Text(kPanelColumn + 12.f, center, 14.f, skin.text, simple_panel_front[slot].c_str());
+            const float picture_x = kPanelRight - kPictureButton;
+            const bool has_picture = PanelThumbnailView(runtime->get_device(), simple_panel_front[slot]) != 0;
+            if (body.Hit("##sp_front_picture", picture_x, center - 17.f, kPictureButton, 34.f)) {
+              TakePanelThumbnail(runtime, simple_panel_front[slot]);
+            }
+            PanelTooltip(skin, unit,
+                         "Takes this tile's picture from the game's view as it is now - a band above the middle of"
+                         " the screen. The panel does not show in it.");
+            body.Rect(picture_x, center - 17.f, kPictureButton, 34.f, radius,
+                      (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+            body.Text(picture_x + kPictureButton * 0.5f, center, 14.f, skin.text,
+                      (has_picture ? "New picture" : "Use view"), 0.5f);
+            const float arrow_x = kPanelColumn + picker_width - 18.f;
+            body.draw->AddTriangleFilled(body.At(arrow_x - 5.f, center - 3.f), body.At(arrow_x + 5.f, center - 3.f),
+                                         body.At(arrow_x, center + 3.f), PanelPainter::Color(skin.text_secondary));
+            {
+              ui::StyleScope popup;
+              popup.Var(ImGuiStyleVar_WindowPadding, ImVec2(10.f * unit, 8.f * unit))
+                  .Var(ImGuiStyleVar_ItemSpacing, ImVec2(8.f * unit, 6.f * unit))
+                  .Var(ImGuiStyleVar_FramePadding, ImVec2(8.f * unit, 5.f * unit));
+              if (ImGui::BeginPopup("##sp_front_list")) {
+                popup_open = true;
+                for (int i = 0; i < static_cast<int>(panel_presets.size()); ++i) {
+                  ImGui::PushID(i);
+                  if (ImGui::Selectable(panel_presets[i].name.c_str(), panel_presets[i].name == simple_panel_front[slot])) {
+                    simple_panel_front[slot] = panel_presets[i].name;
+                    char key[16];
+                    std::snprintf(key, sizeof(key), "Front%d", slot + 1);
+                    reshade::set_config_value(nullptr, kSimplePanelSection, key, simple_panel_front[slot].c_str());
+                  }
+                  ImGui::PopID();
+                }
+                ImGui::EndPopup();
+              }
+            }
+            ImGui::PopID();
+          }
+
           flow.Section("MODEL");
           constexpr const char* kDetailStabilityModes[] = {"Auto", "Off", "Always"};
           flow.SettingChoice("Stability", kSetDetailStability, kDetailStabilityModes,
                              "Detail stability: keeps fine detail from boiling. Auto is recommended.");
-          flow.SettingSwitch("Character", kSetAutoMask,
-                             "Character mask: lets the model find people, so Skin applies to their skin."
-                             " It also shifts brightness by about 2 percent.");
-          ImGui::BeginDisabled(kSetAutoMask.Get() == 0.f);
-          center = flow.Row(24.f);
-          flow.Label("##sp_skin_label", center, "Skin",
-                     "How much the model reworks skin (needs Character): 0 % is the least, 100 % is stock.");
-          float skin_value = kSetSkinStructure.Get();
-          if (skin_value < 0.f) skin_value = 1.f;  // stored "stock" acts as 1
-          if (flow.Slider("##sp_skin", center, &skin_value, 0.f, 1.f, "%.0f %%", 100.f)) {
-            if (slider_pending != &kSetSkinStructure) SettleSlider(true);
-            kSetSkinStructure.Store(skin_value);
-            slider_pending = &kSetSkinStructure;
-          }
-          ImGui::EndDisabled();
           flow.SettingSwitch("HUD fix", kSetUiCorrection,
                              "The model's UI correction. Leave it off unless the HUD looks wrong with DLSS 5.");
 
           flow.Section("PERFORMANCE");
-          constexpr const char* kHookPoints[] = {"Upscaled", "Render", "Present"};
-          flow.SettingChoice("Runs on", kSetHookPoint, kHookPoints,
-                             "Where DLSS 5 runs. Upscaled (recommended): on the game's DLSS output, before SWG"
-                             " draws the HUD. Render: on the image before DLSS upscales it. Present: on the"
-                             " finished frame, HUD included.");
-          // Measured 2026-10-26 (RTX 4090, 2560x1600): SWG evaluates DLSS
-          // twice per frame into alternating outputs, so Render ran NR twice -
-          // 22.4 ms and 37 fps against Present's 11.7 ms and 61 fps.
-          if (kSetHookPoint.Get() == 1.f) {
-            flow.Note("SWG runs DLSS twice per frame, so Render can cost twice as much as Upscaled or Present.",
-                      true);
-          }
           if (flow.SwitchRow("##sp_follow", "Match game", nr_follow_input_res.load(),
                              "Works at the game's own render resolution instead of a share of the output.")) {
             nr_follow_input_res = !nr_follow_input_res.load();
@@ -1243,11 +1491,23 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
             kSetResolutionScale.Persist();
           }
           ImGui::EndDisabled();
-          constexpr const char* kPassCounts[] = {"1", "2", "3", "4"};
-          flow.SettingChoice("Passes", kSetStackPasses, kPassCounts,
-                             "How many times DLSS 5 runs on each frame. Every extra pass costs a full pass.", 1.f);
           flow.SettingSwitch("Cost meter", kSetCostMeter, "Measures what DLSS 5 costs (the bar above).");
 
+          // What the finish effects assume of the camera, and their tuning
+          // views: set once, or looked at while tuning.
+          flow.Section("VIEW");
+          finish_row("BounceFov");
+          center = flow.Row(34.f);
+          flow.Label("##sp_bounce_view_label", center, "Show",
+                     "The finished picture, the bounce light or the contact shadow alone (to tune them), what the"
+                     " game's depth holds - Depth (near is light) and Normals (one flat surface is one colour) - or"
+                     " what Water wake sees: red where something stands in the water, green and blue its waves.");
+          constexpr const char* kBounceViews[] = {"Picture", "Light", "Shadow", "Depth", "Normals", "Wake"};
+          if (const int clicked = flow.Segments("##sp_bounce_view", center, kPanelColumn, kPanelRight - kPanelColumn,
+                                                kBounceViews, static_cast<int>(swg_bounce_view.load()));
+              clicked >= 0) {
+            swg_bounce_view = static_cast<uint32_t>(clicked);
+          }
 
           flow.Section("COLOUR & TONE");
           flow.SettingSwitch("Adjust look", kSetLookMode,
@@ -1350,6 +1610,16 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
             reshade::set_config_value(nullptr, kSimplePanelSection, "ReShadeMenuOnHome", simple_panel_reshade_on_home);
           }
           flow.Note(simple_panel_reshade_on_home ? "Home opens ReShade's menu" : "Home opens this panel");
+          constexpr const char* kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+          center = flow.Row(34.f);
+          flow.Label("##sp_info_corner", center, "Info widget",
+                     "Where the info widget (switched beside DLSS 5) sits while this panel is closed.");
+          if (const int clicked = flow.Segments("##sp_info_corners", center, kPanelColumn, kPanelRight - kPanelColumn,
+                                                kCorners, simple_panel_info_corner);
+              clicked >= 0) {
+            simple_panel_info_corner = clicked;
+            reshade::set_config_value(nullptr, kSimplePanelSection, "InfoCorner", static_cast<uint32_t>(clicked));
+          }
           char keys[96];
           std::snprintf(keys, sizeof(keys), "DLSS 5 on / off anywhere in the game: %s",
                         VirtualKeyName(toggle_hotkey.load()).c_str());
@@ -1418,6 +1688,355 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
                  "For keeping Star Wars Galaxies alive - and for adding DLSS to it.");
           credit("This panel", "Prock",
                  "Made with love by Prock, a SWG Restoration fan, for the community. Fan-made and unofficial.");
+        } else if (simple_panel_page == 0) {
+          // ---- Looks: five tiles and More, the quick rows, the cost - all
+          // on one screen, no scrolling ----
+          constexpr float kTileGap = 10.f;
+          constexpr float kTileHeight = 84.f;
+          const float tile_width = (kPanelRight - kPanelLeft - 2.f * kTileGap) / 3.f;
+          // The five chosen in Advanced > Front page, in their order; a name
+          // no longer there gives its place to the next look.
+          std::vector<int> front;
+          for (const std::string& name : simple_panel_front) {
+            for (int i = 0; i < static_cast<int>(panel_presets.size()); ++i) {
+              if (panel_presets[i].name == name && std::find(front.begin(), front.end(), i) == front.end()) {
+                front.push_back(i);
+              }
+            }
+          }
+          for (int i = 0; i < static_cast<int>(panel_presets.size()) && front.size() < std::size(simple_panel_front);
+               ++i) {
+            if (std::find(front.begin(), front.end(), i) == front.end()) front.push_back(i);
+          }
+          // The grid: the five, More, and while More is open the other looks
+          // and the save tile.
+          constexpr int kMoreTile = -1;
+          constexpr int kSaveTile = -2;
+          std::vector<int> tiles = front;
+          tiles.push_back(kMoreTile);
+          if (simple_panel_more) {
+            for (int i = 0; i < static_cast<int>(panel_presets.size()); ++i) {
+              if (std::find(front.begin(), front.end(), i) == front.end()) tiles.push_back(i);
+            }
+            tiles.push_back(kSaveTile);
+          }
+          const int others = static_cast<int>(panel_presets.size() - front.size());
+          const float grid_top = flow.y;
+          for (int slot = 0; slot < static_cast<int>(tiles.size()); ++slot) {
+            const float tile_x = kPanelLeft + static_cast<float>(slot % 3) * (tile_width + kTileGap);
+            const float tile_y = grid_top + static_cast<float>(slot / 3) * (kTileHeight + kTileGap);
+            ImGui::PushID(slot);
+            const bool clicked = body.Hit("##sp_tile", tile_x, tile_y, tile_width, kTileHeight);
+            const bool hovered = ImGui::IsItemHovered();
+            const int index = tiles[slot];
+            if (index == kMoreTile || index == kSaveTile) {
+              PanelTooltip(skin, unit,
+                           (index == kMoreTile ? "The other looks, and saving your own. Which five show here:"
+                                                 " Advanced > Front page."
+                                               : "Saves everything you set now as your own look."));
+              ImGui::PopID();
+              body.Rect(tile_x, tile_y, tile_width, kTileHeight, radius, (hovered ? skin.control_hover : skin.card));
+              body.Outline(tile_x, tile_y, tile_width, kTileHeight, radius, skin.stroke, 1.f);
+              if (index == kMoreTile) {
+                char count[32];
+                std::snprintf(count, sizeof(count), (simple_panel_more ? "Fewer looks" : "%d more looks"), others);
+                body.Text(tile_x + tile_width * 0.5f, tile_y + 32.f, 26.f, skin.accent,
+                          (simple_panel_more ? "-" : "..."), 0.5f, true);
+                body.Text(tile_x + tile_width * 0.5f, tile_y + 60.f, 13.f, skin.text_secondary, count, 0.5f);
+                if (clicked) simple_panel_more = !simple_panel_more;
+              } else {
+                body.Text(tile_x + tile_width * 0.5f, tile_y + 32.f, 28.f, skin.accent, "+", 0.5f, true);
+                body.Text(tile_x + tile_width * 0.5f, tile_y + 60.f, 13.f, skin.text_secondary, "Save current look",
+                          0.5f);
+                if (clicked) open_save();
+              }
+              continue;
+            }
+            const PanelPreset& preset = panel_presets[index];
+            PanelTooltip(skin, unit,
+                         (preset.built_in ? "Built-in look: applies all of its settings, your Speed and Turbo stay."
+                                          : "Your own look. Fine-tune deletes it."));
+            ImGui::PopID();
+            const LookTile* tile = nullptr;
+            for (const LookTile& candidate : kLookTiles) {
+              if (preset.built_in && preset.name == candidate.name) tile = &candidate;
+            }
+            const bool selected = (index == matched);
+            const uint64_t picture = PanelThumbnailView(runtime->get_device(), preset.name);
+            if (picture != 0) {
+              // The picture across the tile, its name on a band of the window.
+              body.draw->AddImageRounded(ImTextureID(picture), body.At(tile_x, tile_y),
+                                         body.At(tile_x + tile_width, tile_y + kTileHeight), ImVec2(0.f, 0.f),
+                                         ImVec2(1.f, 1.f), PanelPainter::Color(ImVec4(1.f, 1.f, 1.f, 1.f)),
+                                         radius * unit);
+              body.draw->AddRectFilled(body.At(tile_x, tile_y + 44.f), body.At(tile_x + tile_width, tile_y + kTileHeight),
+                                       PanelPainter::Color(skin.window, (hovered && !selected ? 0.6f : 0.78f)),
+                                       radius * unit, ImDrawFlags_RoundCornersBottom);
+            } else {
+              const ImVec4& sky = (tile != nullptr ? tile->sky : skin.control_hover);
+              const ImVec4& ground = (tile != nullptr ? tile->ground : skin.control);
+              body.Rect(tile_x, tile_y, tile_width, kTileHeight, radius,
+                        (hovered && !selected ? skin.control_hover : skin.card));
+              body.draw->AddRectFilled(body.At(tile_x, tile_y), body.At(tile_x + tile_width, tile_y + 30.f),
+                                       PanelPainter::Color(sky), radius * unit, ImDrawFlags_RoundCornersTop);
+              body.draw->AddRectFilled(body.At(tile_x, tile_y + 30.f), body.At(tile_x + tile_width, tile_y + 42.f),
+                                       PanelPainter::Color(ground));
+            }
+            body.Outline(tile_x, tile_y, tile_width, kTileHeight, radius, (selected ? skin.accent : skin.stroke),
+                         (selected ? 2.f : 1.f));
+            body.Text(tile_x + 12.f, tile_y + 56.f, 15.f, (selected ? skin.accent : skin.text), preset.name.c_str(), 0.f,
+                      true);
+            body.Text(tile_x + 12.f, tile_y + 73.f, 11.f, skin.text_secondary,
+                      (tile != nullptr ? tile->hint : "Your own look"));
+            if (clicked && !selected) ApplyPanelPreset(preset);
+          }
+          flow.y = grid_top + static_cast<float>((tiles.size() + 2) / 3) * (kTileHeight + kTileGap) - kTileGap
+                   + kPanelRowGap;
+          if (matched < 0) flow.Note("Your own mix - not saved yet: Fine-tune > Save, or More > Save current look.");
+
+          ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
+          flow.SettingSlider("Strength", kSetIntensity, 0.f, 2.f, "%.0f %%", 100.f,
+                             "How strongly DLSS 5 changes the picture. 100 % is the default.");
+          finish_row("Brightness");
+          finish_row("Warmth");
+          speed_rows();
+          ImGui::EndDisabled();
+
+          // The cost, in one row: FPS, DLSS 5's share of the frame, its time.
+          const float gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
+          const float frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
+          center = flow.Row(28.f);
+          char fps[16] = "--";
+          if (frame_ms > 0.f) std::snprintf(fps, sizeof(fps), "%.0f", 1000.f / frame_ms);
+          const float fps_width = body.Text(kPanelLeft, center, 24.f, skin.text, fps, 0.f, true);
+          body.Text(kPanelLeft + fps_width + 6.f, center + 3.f, 13.f, skin.text_secondary, "FPS", 0.f, true);
+          const float bar_x = kPanelColumn;
+          const float bar_width = kPanelRight - bar_x - 140.f;
+          body.Rect(bar_x, center - 4.f, bar_width, 8.f, 4.f, skin.control);
+          char cost[48];
+          char note[96];
+          if (!enabled.load()) {
+            std::snprintf(cost, sizeof(cost), "DLSS 5 off");
+            std::snprintf(note, sizeof(note), "DLSS 5 is turned off.");
+          } else if (gpu_ms > 0.f && frame_ms > 0.f) {
+            const float share = std::clamp(gpu_ms / frame_ms, 0.f, 1.f);
+            const ImVec4& bar_color = (share < 0.45f ? skin.good : (share < 0.7f ? skin.warn : skin.bad));
+            body.Rect(bar_x, center - 4.f, (std::max)(8.f, bar_width * share), 8.f, 4.f, bar_color);
+            std::snprintf(cost, sizeof(cost), "DLSS 5 %.1f ms", gpu_ms);
+            std::snprintf(note, sizeof(note), "What DLSS 5 costs: %.0f %% of the frame time.", share * 100.f);
+          } else if (kSetCostMeter.Get() == 0.f) {
+            std::snprintf(cost, sizeof(cost), "not measured");
+            std::snprintf(note, sizeof(note), "Turn on the cost meter in Advanced.");
+          } else {
+            std::snprintf(cost, sizeof(cost), "measuring...");
+            std::snprintf(note, sizeof(note), "The first figure arrives within a second.");
+          }
+          body.Text(kPanelRight, center, 13.f, skin.text, cost, 1.f, true);
+          body.Hit("##sp_cost", kPanelLeft, center - 14.f, kPanelRight - kPanelLeft, 28.f);
+          if (panel_info::live.gpu_load >= 0) {
+            char cost_tip[160];
+            std::snprintf(cost_tip, sizeof(cost_tip), "%s   GPU %d %%, %d \xC2\xB0" "C.", note, panel_info::live.gpu_load,
+                          panel_info::live.gpu_temperature);
+            PanelTooltip(skin, unit, cost_tip);
+          } else {
+            PanelTooltip(skin, unit, note);
+          }
+
+        } else {
+          // ---- Fine-tune: every picture setting, by theme ----
+          center = flow.Row(34.f);
+          flow.Label("##sp_ft_look", center, "Look",
+                     "The look these settings belong to. Changed, they are your own mix until you save them.");
+          body.Text(kPanelColumn, center, 15.f, (matched >= 0 ? skin.text : skin.warn),
+                    (matched >= 0 ? panel_presets[matched].name.c_str() : "Your own mix (not saved)"), 0.f,
+                    matched >= 0);
+          const float save_x = kPanelRight - 2.f * 92.f - 8.f;
+          if (body.Hit("##sp_preset_save", save_x, center - 17.f, 92.f, 34.f)) open_save();
+          body.Rect(save_x, center - 17.f, 92.f, 34.f, radius, (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+          body.Text(save_x + 46.f, center, 14.f, skin.text, "Save", 0.5f);
+          const float delete_x = save_x + 92.f + 8.f;
+          const bool deletable = matched >= 0 && !panel_presets[matched].built_in;
+          const bool delete_armed = ImGui::GetTime() < simple_panel_delete_armed_until;
+          ImGui::BeginDisabled(!deletable);
+          if (body.Hit("##sp_preset_delete", delete_x, center - 17.f, 92.f, 34.f)) {
+            if (delete_armed) {
+              Log(reshade::log::level::info, "simple panel: preset \"" + panel_presets[matched].name + "\" deleted");
+              panel_presets.erase(panel_presets.begin() + matched);
+              SavePanelPresets();
+              simple_panel_delete_armed_until = 0.0;
+            } else {
+              simple_panel_delete_armed_until = ImGui::GetTime() + 3.0;
+            }
+          }
+          PanelTooltip(skin, unit,
+                       (deletable ? "Deletes your look. Click twice to confirm." : "Built-in looks cannot be deleted."));
+          body.Rect(delete_x, center - 17.f, 92.f, 34.f, radius,
+                    (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+          body.Text(delete_x + 46.f, center, 14.f, (delete_armed && deletable ? skin.bad : skin.text),
+                    (delete_armed && deletable ? "Sure?" : "Delete"), 0.5f);
+          ImGui::EndDisabled();
+
+          constexpr const char* kFineTuneTabs[] = {"DLSS 5", "Picture", "Light", "Water", "Speed"};
+          center = flow.Row(34.f);
+          if (const int clicked = flow.Segments("##sp_tabs", center, kPanelLeft, kPanelRight - kPanelLeft,
+                                                kFineTuneTabs, simple_panel_tab);
+              clicked >= 0) {
+            simple_panel_tab = clicked;
+          }
+          flow.y += 6.f;
+          ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
+          switch (simple_panel_tab) {
+            case 0: {
+              // What the DLSS 5 model itself does.
+              const float style_top = flow.y;
+              center = flow.Row(66.f);
+              flow.Label("##sp_look_label", center, "Style", "The style DLSS 5 gives the picture.");
+              const int look = static_cast<int>(kSetStyle.Get());
+              const float style_width = (kPanelRight - kPanelColumn - 20.f) / 3.f;
+              for (int i = 0; i < static_cast<int>(std::size(kSimpleLooks)); ++i) {
+                const float style_x = kPanelColumn + static_cast<float>(i) * (style_width + 10.f);
+                ImGui::PushID(i);
+                const bool clicked = body.Hit("##sp_look", style_x, style_top, style_width, 66.f);
+                const bool hovered = ImGui::IsItemHovered();
+                ImGui::PopID();
+                const bool selected = (i == look);
+                if (selected) {
+                  body.Rect(style_x, style_top, style_width, 66.f, radius, skin.accent, 36.f / 255.f);
+                  body.Outline(style_x, style_top, style_width, 66.f, radius, skin.accent, 2.f);
+                } else {
+                  body.Rect(style_x, style_top, style_width, 66.f, radius, (hovered ? skin.control_hover : skin.control));
+                  body.Outline(style_x, style_top, style_width, 66.f, radius, skin.stroke, 1.f);
+                }
+                body.Text(style_x + 12.f, style_top + 22.f, 16.f, (selected ? skin.accent : skin.text),
+                          kSimpleLooks[i][0], 0.f, true);
+                body.Text(style_x + 12.f, style_top + 46.f, 12.f, skin.text_secondary, kSimpleLooks[i][1]);
+                if (clicked && !selected) kSetStyle.Commit(static_cast<float>(i));
+              }
+              flow.SettingSlider("Strength", kSetIntensity, 0.f, 2.f, "%.0f %%", 100.f,
+                                 "How strongly DLSS 5 changes the picture. 100 % is the default.");
+              flow.SettingSlider("Detail", kSetLocalStructure, 0.f, 2.f, "%.0f %%", 100.f,
+                                 "How strongly DLSS 5 redraws surfaces and fine structure. 100 % is the default.");
+              flow.SettingSlider("Light", kSetLocalTone, 0.f, 2.f, "%.0f %%", 100.f,
+                                 "Light & contrast: how strongly DLSS 5 reshapes brightness area by area."
+                                 " 100 % is the default.");
+              // Colour: Adjust look's colour gain, which counts only with the
+              // look on - off, the model's colours pass whole and the row
+              // shows 100 %, and moving the slider switches it on.  0 % keeps
+              // SWG's own saturation (2026-10-29: a player found DLSS 5 washed
+              // the colours out and turned Strength down instead, losing light
+              // and detail).
+              center = flow.Row(24.f);
+              flow.Label("##sp_colour_label", center, "Colour",
+                         "How much DLSS 5 changes the colours' saturation: 0 % keeps SWG's own colours, 100 % is the"
+                         " default. Unlike Strength, light and detail stay.");
+              float colour_value = kSetLookMode.Get() != 0.f ? kSetLookColour.Get() : 1.f;
+              if (flow.Slider("##sp_colour", center, &colour_value, 0.f, 2.f, "%.0f %%", 100.f)) {
+                if (kSetLookMode.Get() == 0.f) kSetLookMode.Commit(1.f);
+                if (slider_pending != &kSetLookColour) SettleSlider(true);
+                kSetLookColour.Store(colour_value);
+                slider_pending = &kSetLookColour;
+              }
+              flow.SettingSwitch("Faces", kSetAutoMask,
+                                 "Character mask: lets the model find people, so Skin applies to their skin."
+                                 " It also shifts brightness by about 2 percent.");
+              ImGui::BeginDisabled(kSetAutoMask.Get() == 0.f);
+              center = flow.Row(24.f);
+              flow.Label("##sp_skin_label", center, "Skin",
+                         "How much the model reworks skin (needs Faces): 0 % is the least, 100 % is stock.");
+              float skin_value = kSetSkinStructure.Get();
+              if (skin_value < 0.f) skin_value = 1.f;  // stored "stock" acts as 1
+              if (flow.Slider("##sp_skin", center, &skin_value, 0.f, 1.f, "%.0f %%", 100.f)) {
+                if (slider_pending != &kSetSkinStructure) SettleSlider(true);
+                kSetSkinStructure.Store(skin_value);
+                slider_pending = &kSetSkinStructure;
+              }
+              ImGui::EndDisabled();
+              break;
+            }
+            case 1:
+              for (const char* key : {"Brightness", "Warmth", "Vibrance", "Sharpen", "Clarity", "Vignette"}) {
+                finish_row(key);
+              }
+              upscaled_note();
+              break;
+            case 2:
+              finish_row("Bloom");
+              // Bounce light: the finish stage's trace, which also needs the
+              // game's depth.
+              if (flow.SwitchRow("##sp_bounce", "Bounce light", swg_bounce_light.load(),
+                                 "Experimental. Lit surfaces throw coloured light onto their surroundings, with soft"
+                                 " contact shadows - worked out from the game's depth, before SWG draws the HUD.")) {
+                swg_bounce_light = !swg_bounce_light.load();
+                reshade::set_config_value(nullptr, kSimplePanelSection, "BounceLight", swg_bounce_light.load());
+                Log(reshade::log::level::info,
+                    std::string("simple panel: Bounce light ") + (swg_bounce_light.load() ? "on" : "off"));
+              }
+              if (swg_bounce_light.load()) {
+                for (const char* key : {"BounceStrength", "BounceShadow", "BounceReach", "BounceColour"}) {
+                  finish_row(key);
+                }
+              }
+              upscaled_note();
+              break;
+            case 3:
+              for (const char* key :
+                   {"WaterReflections", "WaterBlur", "WaterRipples", "WaterMurk", "WaterTint", "WaterWake"}) {
+                finish_row(key);
+              }
+              upscaled_note();
+              break;
+            default: {
+              speed_rows();
+              constexpr const char* kPassCounts[] = {"1", "2", "3", "4"};
+              flow.SettingChoice("Passes", kSetStackPasses, kPassCounts,
+                                 "How many times DLSS 5 runs on each frame. Every extra pass costs a full pass.", 1.f);
+              constexpr const char* kHookPoints[] = {"Upscaled", "Render", "Present"};
+              flow.SettingChoice("Runs on", kSetHookPoint, kHookPoints,
+                                 "Where DLSS 5 runs. Upscaled (recommended): on the game's DLSS output, before SWG"
+                                 " draws the HUD. Render: on the image before DLSS upscales it. Present: on the"
+                                 " finished frame, HUD included.");
+              // Measured 2026-10-26 (RTX 4090, 2560x1600): SWG evaluates DLSS
+              // twice per frame into alternating outputs, so Render ran NR
+              // twice - 22.4 ms and 37 fps against Present's 11.7 ms and 61 fps.
+              if (kSetHookPoint.Get() == 1.f) {
+                flow.Note("SWG runs DLSS twice per frame, so Render can cost twice as much as Upscaled or Present.",
+                          true);
+              }
+              break;
+            }
+          }
+          ImGui::EndDisabled();
+        }
+
+        {
+          ui::StyleScope popup;
+          popup.Var(ImGuiStyleVar_WindowPadding, ImVec2(14.f * unit, 12.f * unit))
+              .Var(ImGuiStyleVar_ItemSpacing, ImVec2(8.f * unit, 8.f * unit))
+              .Var(ImGuiStyleVar_FramePadding, ImVec2(8.f * unit, 5.f * unit));
+          if (ImGui::BeginPopup("##sp_preset_save_popup")) {
+            popup_open = true;
+            ImGui::TextUnformatted("Save the current settings as:");
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            const bool entered = ImGui::InputText("##sp_save_name", simple_panel_save_name,
+                                                  sizeof(simple_panel_save_name),
+                                                  ImGuiInputTextFlags_EnterReturnsTrue);
+            std::string name = simple_panel_save_name;
+            name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '[' || c == ']'; }),
+                       name.end());
+            const bool built_in_name = std::any_of(panel_presets.begin(), panel_presets.end(), [&](const PanelPreset& p) {
+              return p.built_in && p.name == name;
+            });
+            ImGui::BeginDisabled(name.empty() || built_in_name);
+            if (ImGui::Button("Save") || (entered && !name.empty() && !built_in_name)) {
+              SaveCurrentAsPanelPreset(name);
+              ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            if (built_in_name) ImGui::TextDisabled("That name belongs to a built-in look.");
+            ImGui::EndPopup();
+          }
         }
         SettleSlider(false);
 
@@ -1428,20 +2047,28 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
       }
       ImGui::EndChild();
 
-      // ---- footer: Advanced / Close, hotkey, skins, credit ----
+      // ---- footer: Looks / Fine-tune, Advanced, Close; hotkey, skins, credit ----
       const float button_y = kHeaderHeight + body_visible + 12.f;
-      const float button_width = (kPanelRight - kPanelLeft - 12.f) / 2.f;
-      if (paint.Hit("##sp_advanced", kPanelLeft, button_y, button_width, 36.f)) {
-        simple_panel_advanced = !simple_panel_advanced;
-        reshade::set_config_value(nullptr, kSimplePanelSection, "Advanced", simple_panel_advanced);
+      const float button_width = (kPanelRight - kPanelLeft - 24.f) / 3.f;
+      if (paint.Hit("##sp_page", kPanelLeft, button_y, button_width, 36.f)) {
+        simple_panel_page ^= 1;
+        simple_panel_advanced = false;
       }
       if (ImGui::IsItemHovered()) {
         paint.Rect(kPanelLeft, button_y, button_width, 36.f, radius, skin.accent, 25.f / 255.f);
       }
       paint.Outline(kPanelLeft, button_y, button_width, 36.f, radius, skin.accent, 1.4f, 190.f / 255.f);
       paint.Text(kPanelLeft + button_width * 0.5f, button_y + 18.f, 15.f, skin.accent,
-                 (simple_panel_advanced ? "Simple view" : "Advanced..."), 0.5f, true);
-      const float close_x = kPanelLeft + button_width + 12.f;
+                 (simple_panel_page == 0 ? "Fine-tune..." : "Looks"), 0.5f, true);
+      const float advanced_x = kPanelLeft + button_width + 12.f;
+      if (paint.Hit("##sp_advanced", advanced_x, button_y, button_width, 36.f)) {
+        simple_panel_advanced = !simple_panel_advanced;
+      }
+      paint.Rect(advanced_x, button_y, button_width, 36.f, radius,
+                 (ImGui::IsItemHovered() ? skin.control_hover : skin.control));
+      paint.Text(advanced_x + button_width * 0.5f, button_y + 18.f, 15.f, skin.text,
+                 (simple_panel_advanced ? "Back" : "Advanced..."), 0.5f);
+      const float close_x = advanced_x + button_width + 12.f;
       if (paint.Hit("##sp_close", close_x, button_y, button_width, 36.f)) {
         close = true;
         close_how = "Close button";

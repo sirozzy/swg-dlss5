@@ -67,6 +67,8 @@ Source: "helper.ps1"; DestDir: "{#DataDir}"; Flags: ignoreversion
 ; Bundled: the SWG edition add-on and its licence notice (MIT); the helper verifies and places them
 Source: "payload\renodx-dlss5.addon64"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 Source: "payload\SWG-DLSS5-LICENSE.txt"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
+; The built-in looks' tile pictures (1.2); the helper places only those a player has not taken himself
+Source: "payload\thumbs\*.rgba"; DestDir: "{tmp}\thumbs"; Flags: ignoreversion deleteafterinstall
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \

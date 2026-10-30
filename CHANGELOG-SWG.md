@@ -5,6 +5,23 @@ builds the panel's "What's new" (src/addons/dlss5/patch_notes.h), the installer'
 version and the Discord post from it. Each release is a `## <version> - <date>`
 heading followed by one `- ` line per change. Write them for players, in English.
 
+## 1.2.1 - 2026-10-30
+- New: Water murk (Fine-tune > Water): the water swallows the bottom as a real lake does - turquoise in the shallows, deep blue-teal a few metres out - instead of SWG's glass-clear lakes. The built-in looks use it.
+- Changed: Water reflections above 100 % also show when you look down more steeply, and brighter; looking down, the water mirrors the sky and hills too.
+- Fixed: the water flickered when you turned the camera quickly.
+- Fixed: stripes in the reflections along the far shore, and ghost copies of your character on the water.
+- Fixed: seagrass and reeds near the surface no longer let the bottom shine through.
+- Fixed: with reeds or grass right in front of the camera, the ripples on the water swirled like a whirlpool.
+
+## 1.2.0 - 2026-10-30
+- New panel: the front page shows five looks as tiles plus More for your own, with Strength, Brightness, Warmth, Speed and Turbo below. Fine-tune holds every other setting in five tabs: DLSS 5, Picture, Light, Water and Speed.
+- New: four built-in looks - Kashyyyk, Tatooine Day, Tatooine Night and Interior - tuned in the places they are named for. They keep your Speed and Turbo. Which five tiles show, and a picture for each from your own view: Advanced > Front page.
+- New: finishing touches (Fine-tune > Picture): Sharpen, Clarity, Vibrance, Vignette, Brightness and Warmth.
+- New: water (Fine-tune > Water): reflections of banks, trees and sky, ripples out to the horizon that stay put as you turn, a blue-green tint for deep water, and a wake behind you when you swim or wade.
+- New: Bloom and Bounce light (Fine-tune > Light): a glow around lamps and the sky, and light bouncing off lit surfaces with soft contact shadows.
+- New: Info widget (beside DLSS 5): your look, the FPS and what DLSS 5 costs in a corner while the panel is closed.
+- Changed: the old presets are gone (Prock's Favourite, Prock's Cinematic, Natural, Performance); your own presets now save every setting. Picture, water and light need DLSS 5 on Upscaled, the default.
+
 ## 1.1.2 - 2026-10-29
 - New: Turbo (experimental, off by default, below Speed). DLSS 5 runs on every second frame and carries its result over to the frames between: about 1.5 to 2 times the FPS (RTX 4090 with Prock's Favourite: 98 instead of 63 FPS). Works on Upscaled and Present, not on Render. A faint ghost can show around moving characters.
 - Changed: DLSS 5 now runs on Upscaled by default, before SWG draws its HUD, so the HUD is left as it is. New installs and the built-in presets use it. Your own settings stay as they are: pick a built-in preset again, or Advanced > Runs on > Upscaled, to switch.

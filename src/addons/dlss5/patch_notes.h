@@ -14,6 +14,23 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.2.1",
+     .date = "2026-10-30",
+     .notes = "New: Water murk (Fine-tune > Water): the water swallows the bottom as a real lake does - turquoise in the shallows, deep blue-teal a few metres out - instead of SWG's glass-clear lakes. The built-in looks use it.\n"
+              "Changed: Water reflections above 100 % also show when you look down more steeply, and brighter; looking down, the water mirrors the sky and hills too.\n"
+              "Fixed: the water flickered when you turned the camera quickly.\n"
+              "Fixed: stripes in the reflections along the far shore, and ghost copies of your character on the water.\n"
+              "Fixed: seagrass and reeds near the surface no longer let the bottom shine through.\n"
+              "Fixed: with reeds or grass right in front of the camera, the ripples on the water swirled like a whirlpool."},
+    {.version = "1.2.0",
+     .date = "2026-10-30",
+     .notes = "New panel: the front page shows five looks as tiles plus More for your own, with Strength, Brightness, Warmth, Speed and Turbo below. Fine-tune holds every other setting in five tabs: DLSS 5, Picture, Light, Water and Speed.\n"
+              "New: four built-in looks - Kashyyyk, Tatooine Day, Tatooine Night and Interior - tuned in the places they are named for. They keep your Speed and Turbo. Which five tiles show, and a picture for each from your own view: Advanced > Front page.\n"
+              "New: finishing touches (Fine-tune > Picture): Sharpen, Clarity, Vibrance, Vignette, Brightness and Warmth.\n"
+              "New: water (Fine-tune > Water): reflections of banks, trees and sky, ripples out to the horizon that stay put as you turn, a blue-green tint for deep water, and a wake behind you when you swim or wade.\n"
+              "New: Bloom and Bounce light (Fine-tune > Light): a glow around lamps and the sky, and light bouncing off lit surfaces with soft contact shadows.\n"
+              "New: Info widget (beside DLSS 5): your look, the FPS and what DLSS 5 costs in a corner while the panel is closed.\n"
+              "Changed: the old presets are gone (Prock's Favourite, Prock's Cinematic, Natural, Performance); your own presets now save every setting. Picture, water and light need DLSS 5 on Upscaled, the default."},
     {.version = "1.1.2",
      .date = "2026-10-29",
      .notes = "New: Turbo (experimental, off by default, below Speed). DLSS 5 runs on every second frame and carries its result over to the frames between: about 1.5 to 2 times the FPS (RTX 4090 with Prock's Favourite: 98 instead of 63 FPS). Works on Upscaled and Present, not on Render. A faint ghost can show around moving characters.\n"

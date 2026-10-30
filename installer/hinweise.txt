@@ -1,0 +1,49 @@
+﻿DLSS 5 for SWG Restoration (DX12 client)
+========================================
+Made by Prock, a SWG Restoration fan
+
+WHAT THIS INSTALLER DOES
+It sets up DLSS 5 "Neural Rendering" for the new DirectX 12 client of SWG
+Restoration, with its own simple in-game panel:
+  - ReShade 6.8.0 (official download from reshade.me)
+  - DLSS 5 add-on, SWG edition (comes with this installer): the open-source
+    RenoDX DLSS 5 add-on 8.5.0-rc10 plus an easy panel with ready-made looks,
+    finishing touches, water and skins - no ReShade menus needed
+  - NVIDIA's DLSS 5 model (nvngx_dlssnr.dll), matching your graphics card
+ReShade and the model are downloaded from their original sources during
+installation (about 120 MB). Everything is checked against SHA256 checksums.
+Files only go into SWG Restoration\x64\dx12. Existing files are backed up first.
+
+A BIG THANK YOU
+  - ReShade by crosire (reshade.me): the free post-processing injector that all
+    of this runs inside. It hooks the game, carries the add-on and draws the
+    panel. Without ReShade none of this would exist.
+  - RenoDX and the RenoDX DLSS 5 add-on (open source, MIT License): the engine
+    that drives DLSS 5. Its licence is installed next to it
+    (SWG-DLSS5-LICENSE.txt).
+  - NVIDIA for DLSS, and the SWG Restoration team for keeping the galaxy alive.
+
+REQUIREMENTS
+  - NVIDIA RTX graphics card: RTX 40 or 50 recommended. RTX 20/30 works but is
+    very slow. AMD and Intel graphics cards cannot run DLSS 5.
+  - Up-to-date NVIDIA driver (616.56 or newer)
+  - SWG Restoration with the new DX12 client (launcher fully updated)
+  - Internet connection during installation
+  - SWG must be closed while installing
+
+PLEASE NOTE
+  - This is unofficial and a hobby project. NVIDIA has not released DLSS 5 for
+    this kind of use. The model is an unreleased build; it is downloaded from a
+    public source and is not distributed with this installer. Use at your own
+    risk.
+  - DLSS 5 costs performance (about 3 to 6 ms per frame on an RTX 4090; twice
+    that with 2 passes, as the built-in looks use).
+  - SWG Restoration is an online server. ReShade is a purely visual mod, but the
+    server's rules still apply.
+  - A SWG update may replace the DX12 folder. If DLSS 5 is gone after an update,
+    simply run this installer again.
+
+REMOVING IT
+Windows Settings > Apps > "DLSS 5 for SWG Restoration" > Uninstall.
+This removes exactly the installed files and restores anything that was backed
+up. Presets you saved yourself (SWG-DLSS5-Presets.ini) are kept.

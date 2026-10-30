@@ -1,0 +1,38 @@
+﻿Done! How to turn DLSS 5 on
+===========================
+
+1. Start SWG Restoration through the launcher as usual (DX12 client).
+
+2. In SWG's graphics options:
+     Upscaler = DLSS
+     Quality  = DLAA  (best image quality)
+                or "Quality" if you need more FPS
+   DLSS 5 cannot work unless DLSS is enabled.
+
+3. In game:
+     Home  or  Ctrl+Shift+D  = open / close the DLSS 5 panel
+     F6                      = DLSS 5 on/off anywhere in the game
+   While the panel is open the game ignores your keyboard and mouse.
+
+THE PANEL
+  Front page    DLSS 5 on/off, Info widget (an FPS box in a corner),
+                Hold to compare (the picture without DLSS 5)
+                five looks as tiles: Default, Kashyyyk, Tatooine Day,
+                Tatooine Night, Interior - "More" shows your own
+                Strength, Brightness, Warmth, Speed, Turbo
+  Fine-tune...  every setting in five tabs: DLSS 5, Picture, Light,
+                Water, Speed - "Save" keeps it as your own look
+  Advanced...   which looks are on the front page and their pictures,
+                expert settings, PC info and credits
+  Skin          the three coloured dots at the bottom
+  Everything is saved automatically.
+
+DEFAULT SETTINGS
+  DLSS 5 alone at Speed "Quality". Click a look tile for the full picture.
+  The looks run DLSS 5 twice: too slow? Pick a faster Speed or turn on Turbo.
+
+TROUBLE?
+  Advanced > PC & GAME > "Copy to clipboard" copies your system info for a
+  support post. Installer log: %LOCALAPPDATA%\SWG-DLSS5\install.log
+
+Powered by ReShade by crosire (reshade.me). Thank you!

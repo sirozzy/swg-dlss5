@@ -93,6 +93,7 @@
 #include "submission_tracker.hpp"
 #include "screenshot.hpp"
 #include "edit_trace.hpp"
+#include "finish_stage.hpp"
 #include "gpu_timers.hpp"
 #include "look_stage.hpp"
 #include "norm_trace.hpp"
@@ -568,6 +569,9 @@ struct CodecPipeline {
   // The NR look stage: its own root signature (look::SerializeRootSignature)
   // and programs, created on first use (EnsureLookPipeline).
   look::Pipeline look;
+  // The finish stage (finish_stage.hpp, SWG edition): the same, created when
+  // the player first turns one of its effects on.
+  finish::Pipeline finish;
 };
 
 // Workset descriptor-heap layout (see EnsureWorkset):
@@ -641,8 +645,23 @@ constexpr uint32_t kDescriptorLookUav = kDescriptorMotionRing + kMotionRingSize;
 // once, like the motion ring.
 constexpr uint32_t kExposureRingSize = 4;
 constexpr uint32_t kDescriptorExposureRing = kDescriptorLookUav + look::kUavCount;
-constexpr uint32_t kDescriptorHeapSize =
+// The finish stage (finish_stage.hpp, SWG edition), appended the same way and
+// written when its surfaces are made: its two surfaces tables (the light's
+// ping-pong halves swapped), the picture copy sharpening reads, a null SRV
+// for a frame without depth or motion, and a ring of write-once depth views,
+// one per distinct depth resource.  Its motion views are the look's ring.
+constexpr uint32_t kDescriptorFinishUav =
     kDescriptorExposureRing + kExposureRingSize * kCodecSrvSetStride;
+constexpr uint32_t kDescriptorFinishSourceUav = kDescriptorFinishUav + 2 * finish::kUavCount;
+constexpr uint32_t kDescriptorFinishNullSrv = kDescriptorFinishSourceUav + 1;
+constexpr uint32_t kFinishDepthRingSize = 4;
+constexpr uint32_t kDescriptorFinishDepthRing = kDescriptorFinishNullSrv + 1;
+// Views of the water capture's copies (WaterCapture), a water and a
+// translucent depth view per entry: they are replaced only on a resize, so
+// two entries cover the old and the new.
+constexpr uint32_t kFinishWaterRingSize = 2;
+constexpr uint32_t kDescriptorFinishWaterRing = kDescriptorFinishDepthRing + kFinishDepthRingSize;
+constexpr uint32_t kDescriptorHeapSize = kDescriptorFinishWaterRing + 2 * kFinishWaterRingSize;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
@@ -777,6 +796,28 @@ struct FinalResources {
   ID3D12Resource* motion_views[kMotionRingSize] = {};
   // The exposure ring's resources, held for the same reason.
   ID3D12Resource* exposure_views[kExposureRingSize] = {};
+  // ---- finish stage (finish_stage.hpp, SWG edition) ----
+  // Made on first use and UAV their whole life, except the picture copy,
+  // which a copy moves in and out of COPY_DEST: the light's surfaces at half
+  // the output resolution, the blur chain from there down, and the copy at
+  // the output's.  finish_written is the pair half holding the last frame's
+  // depth and light.
+  ID3D12Resource* finish_raw = nullptr;
+  ID3D12Resource* finish_view_depth[2] = {};
+  ID3D12Resource* finish_accumulated[2] = {};
+  ID3D12Resource* finish_chain[finish::kChainLevels] = {};
+  ID3D12Resource* finish_source = nullptr;
+  ID3D12Resource* finish_wake[2] = {};  // half res, the wake's ping-pong pair
+  ID3D12Resource* finish_anchor = nullptr;  // 4x1, the water's anchor
+  uint32_t finish_written = 0;
+  int64_t finish_last_ns = 0;  // 0: no light history to continue
+  int64_t finish_wake_ns = 0;  // 0: no wake to continue
+  int64_t finish_anchor_ns = 0;  // 0: the anchor did not run the last frame
+  // The depth ring's resources, held like the motion ring's, and the water
+  // ring's.
+  ID3D12Resource* finish_depth_views[kFinishDepthRingSize] = {};
+  ID3D12Resource* finish_water_views[kFinishWaterRingSize] = {};
+  ID3D12Resource* finish_translucent_views[kFinishWaterRingSize] = {};
   // The pre-SR path's game color, held for the same reason (v7.0.0-rc10):
   // the workset is keyed by its pointer and its views are written once, so
   // a same-size color the game recreated at a freed one's address matched
@@ -884,6 +925,69 @@ struct PresentTarget {
 // past it.  Render runs its own pre-SR path and is not served.
 inline std::atomic_bool swg_turbo{false};
 inline std::atomic_uint64_t turbo_held_frames{0};
+
+// The finish stage (SWG edition 1.2, finish_stage.hpp; the simple panel's
+// rows, saved in [SWG.SimplePanel]): its finish::Settings values.  It runs at
+// the Upscaled hook point only; finish_unavailable turns it off for the
+// session when its programs or surfaces cannot be had.
+inline std::atomic_bool swg_bounce_light{finish::Settings{}.bounce_light};
+inline std::atomic<float> swg_bounce{finish::Settings{}.bounce};
+inline std::atomic<float> swg_bounce_shadow{finish::Settings{}.occlusion};
+inline std::atomic<float> swg_bounce_reach{finish::Settings{}.radius};
+inline std::atomic<float> swg_bounce_colour{finish::Settings{}.bounce_saturation};
+inline std::atomic<float> swg_bounce_fov{finish::Settings{}.fov_y_degrees};
+inline std::atomic_uint32_t swg_bounce_view{finish::Settings{}.view};
+inline std::atomic<float> swg_bloom{finish::Settings{}.bloom};
+inline std::atomic<float> swg_clarity{finish::Settings{}.clarity};
+inline std::atomic<float> swg_sharpen{finish::Settings{}.sharpen};
+inline std::atomic<float> swg_vibrance{finish::Settings{}.vibrance};
+inline std::atomic<float> swg_vignette{finish::Settings{}.vignette};
+inline std::atomic<float> swg_brightness{finish::Settings{}.brightness};
+inline std::atomic<float> swg_warmth{finish::Settings{}.warmth};
+inline std::atomic_bool finish_unavailable{false};
+inline std::atomic_uint64_t finish_frames{0};
+inline std::atomic_uint64_t finish_depth_ring_recycled{0};
+inline std::atomic_uint64_t finish_depth_ring_full{0};
+inline std::atomic_uint64_t finish_water_ring_recycled{0};
+inline std::atomic_uint64_t finish_water_ring_full{0};
+inline std::atomic_bool finish_depth_unreadable{false};
+inline std::atomic<float> swg_water_reflections{finish::Settings{}.water_reflections};
+inline std::atomic<float> swg_water_ripples{finish::Settings{}.water_ripples};
+inline std::atomic<float> swg_water_blur{finish::Settings{}.water_blur};
+inline std::atomic<float> swg_water_tint{finish::Settings{}.water_tint};
+inline std::atomic<float> swg_water_murk{finish::Settings{}.water_murk};
+inline std::atomic<float> swg_water_wake{finish::Settings{}.water_wake};
+// Counts presents for the water capture below (present_generation is
+// runtime_mutex's; the capture runs on the game's recording threads).
+inline std::atomic_uint64_t finish_present_serial{0};
+
+// SWG's water (the finish stage's reflections; DevKit, 2026-10-29): SWG
+// Restoration draws its water after the scene, blended, so the depth DLSS
+// gets holds the lake bed.  Its water pass keeps the water surface's own
+// device depth (reverse-Z, 0 where there is no water) in a render target it
+// names "Scene Water Depth (aerial perspective)" (R32F, MAX-blended).
+// OnFinishBarrier copies that target each time the game moves it out of
+// RENDER_TARGET - ReShade reports a barrier after recording it, so the
+// target is then in the barrier's new state - into `copy`, which rests in
+// NON_PIXEL_SHADER_RESOURCE for the finish stage.  `serial` is the present
+// the copy was taken in: a frame without water reads none.
+struct WaterCapture {
+  std::shared_mutex mutex;
+  const ID3D12Resource* source = nullptr;          // compared only
+  std::vector<const ID3D12Resource*> rejected;     // R32F targets of another name
+  std::vector<const ID3D12Resource*> named;        // render targets logged by name, at most 48
+  ID3D12Resource* copy = nullptr;
+  std::vector<ID3D12Resource*> retired;            // copies a resize replaced
+  uint64_t serial = 0;
+  // SWG's translucent depth ("Scene Translucent Depth (fog)"), copied the
+  // same way into a copy made beside the water's, at its size.
+  const ID3D12Resource* translucent_source = nullptr;
+  ID3D12Resource* translucent_copy = nullptr;
+  uint64_t translucent_serial = 0;
+};
+inline WaterCapture water_capture;
+inline std::atomic_bool water_capture_logged{false};
+inline std::atomic_bool translucent_capture_logged{false};
 
 inline HMODULE addon_module = nullptr;
 inline DirectApi direct_api;
@@ -3991,6 +4095,16 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.look_trace_blocks);
   for (ID3D12Resource*& motion : resources.motion_views) ReleaseCom(motion);
   for (ID3D12Resource*& exposure : resources.exposure_views) ReleaseCom(exposure);
+  ReleaseCom(resources.finish_raw);
+  for (ID3D12Resource*& depth : resources.finish_view_depth) ReleaseCom(depth);
+  for (ID3D12Resource*& light : resources.finish_accumulated) ReleaseCom(light);
+  for (ID3D12Resource*& level : resources.finish_chain) ReleaseCom(level);
+  ReleaseCom(resources.finish_source);
+  for (ID3D12Resource*& wake : resources.finish_wake) ReleaseCom(wake);
+  ReleaseCom(resources.finish_anchor);
+  for (ID3D12Resource*& depth : resources.finish_depth_views) ReleaseCom(depth);
+  for (ID3D12Resource*& water : resources.finish_water_views) ReleaseCom(water);
+  for (ID3D12Resource*& translucent : resources.finish_translucent_views) ReleaseCom(translucent);
   ReleaseCom(resources.pre_sr_source);
   resources = {};
 }
@@ -4026,6 +4140,15 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
         res.look_band_max_b, res.look_up_proxy, res.look_up_neural,
         res.look_trace_histogram, res.look_trace_blocks}) {
     if (look_object != nullptr) objects.push_back(look_object);
+  }
+  for (const ID3D12Resource* finish_object :
+       {res.finish_raw, res.finish_view_depth[0], res.finish_view_depth[1],
+        res.finish_accumulated[0], res.finish_accumulated[1], res.finish_source, res.finish_wake[0],
+        res.finish_wake[1], res.finish_anchor}) {
+    if (finish_object != nullptr) objects.push_back(finish_object);
+  }
+  for (const ID3D12Resource* level : res.finish_chain) {
+    if (level != nullptr) objects.push_back(level);
   }
   if (res.original != nullptr) objects.push_back(res.original);
   if (res.proxy != nullptr) objects.push_back(res.proxy);
@@ -4514,6 +4637,13 @@ inline void ReleaseCodecPipeline() {
   ReleaseCom(codec_pipeline.look.upsample);
   ReleaseCom(codec_pipeline.look.trace);
   ReleaseCom(codec_pipeline.look.root_signature);
+  ReleaseCom(codec_pipeline.finish.trace);
+  ReleaseCom(codec_pipeline.finish.temporal);
+  ReleaseCom(codec_pipeline.finish.bloom);
+  ReleaseCom(codec_pipeline.finish.wake);
+  ReleaseCom(codec_pipeline.finish.anchor);
+  ReleaseCom(codec_pipeline.finish.composite);
+  ReleaseCom(codec_pipeline.finish.root_signature);
   codec_pipeline = {};
 }
 
@@ -5358,6 +5488,135 @@ inline bool CreateScratchTexture(
   }
   (*resource)->SetName(name);
   return true;
+}
+
+// The water capture (WaterCapture), on the game's recording thread: the
+// game's barriers, after ReShade recorded them.  Off while every Water
+// slider is: nothing is read or copied then.
+inline void OnFinishBarrier(reshade::api::command_list* cmd_list, uint32_t count,
+                            const reshade::api::resource* resources,
+                            const reshade::api::resource_usage* old_states,
+                            const reshade::api::resource_usage* new_states) {
+  using reshade::api::resource_usage;
+  if ((swg_water_reflections.load(std::memory_order_relaxed) <= 0.f
+       && swg_water_ripples.load(std::memory_order_relaxed) <= 0.f
+       && swg_water_tint.load(std::memory_order_relaxed) <= 0.f
+       && swg_water_murk.load(std::memory_order_relaxed) <= 0.f
+       && swg_water_wake.load(std::memory_order_relaxed) <= 0.f)
+      || cmd_list == nullptr
+      || cmd_list->get_device()->get_api() != reshade::api::device_api::d3d12) {
+    return;
+  }
+  const auto has = [](resource_usage usage, resource_usage flag) {
+    return (static_cast<uint32_t>(usage) & static_cast<uint32_t>(flag)) != 0;
+  };
+  for (uint32_t index = 0; index < count; ++index) {
+    if (!has(old_states[index], resource_usage::render_target)
+        || has(new_states[index], resource_usage::render_target)) {
+      continue;
+    }
+    auto* const target = reinterpret_cast<ID3D12Resource*>(resources[index].handle);
+    if (target == nullptr) continue;
+    const D3D12_RESOURCE_DESC desc = target->GetDesc();
+    // WKPDID_D3DDebugObjectNameW: where ID3D12Object::SetName keeps the name.
+    constexpr GUID kDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+    {
+      // Which targets SWG draws a frame into, once each, for the water's
+      // next steps (what it draws over the water afterwards).
+      std::unique_lock lock(water_capture.mutex);
+      if (water_capture.named.size() < 48
+          && std::find(water_capture.named.begin(), water_capture.named.end(), target)
+                 == water_capture.named.end()) {
+        water_capture.named.push_back(target);
+        wchar_t name[96] = {};
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        if (FAILED(target->GetPrivateData(kDebugObjectNameW, &size, name))) name[0] = L'\0';
+        std::string narrow;
+        for (const wchar_t* c = name; *c != L'\0'; ++c) narrow.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+        Log(reshade::log::level::info,
+            "Water: SWG render target \"" + narrow + "\" " + std::to_string(desc.Width) + 'x'
+                + std::to_string(desc.Height) + " format " + std::to_string(static_cast<uint32_t>(desc.Format)));
+      }
+    }
+    if (desc.Format != DXGI_FORMAT_R32_FLOAT || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+    std::unique_lock lock(water_capture.mutex);
+    if (target != water_capture.source && target != water_capture.translucent_source) {
+      if (std::find(water_capture.rejected.begin(), water_capture.rejected.end(), target)
+          != water_capture.rejected.end()) {
+        continue;
+      }
+      wchar_t name[96] = {};
+      UINT size = sizeof(name) - sizeof(wchar_t);
+      const bool named = SUCCEEDED(target->GetPrivateData(kDebugObjectNameW, &size, name));
+      if (named && std::wstring_view(name).starts_with(L"Scene Water Depth")) {
+        water_capture.source = target;
+      } else if (named && std::wstring_view(name).starts_with(L"Scene Translucent Depth")) {
+        water_capture.translucent_source = target;
+      } else {
+        water_capture.rejected.push_back(target);
+        continue;
+      }
+    }
+    if (target == water_capture.translucent_source) {
+      // Into the copy made with the water's, when its size fits.
+      ID3D12Resource* const translucent = water_capture.translucent_copy;
+      if (translucent == nullptr || translucent->GetDesc().Width != desc.Width
+          || translucent->GetDesc().Height != desc.Height) {
+        continue;
+      }
+      const reshade::api::resource copy{reinterpret_cast<uint64_t>(translucent)};
+      cmd_list->barrier(resources[index], new_states[index], resource_usage::copy_source);
+      cmd_list->barrier(copy, resource_usage::shader_resource_non_pixel, resource_usage::copy_dest);
+      cmd_list->copy_resource(resources[index], copy);
+      cmd_list->barrier(copy, resource_usage::copy_dest, resource_usage::shader_resource_non_pixel);
+      cmd_list->barrier(resources[index], resource_usage::copy_source, new_states[index]);
+      water_capture.translucent_serial = finish_present_serial.load(std::memory_order_relaxed);
+      if (!translucent_capture_logged.exchange(true)) {
+        Log(reshade::log::level::info,
+            "Water: SWG's translucent depth found, the water's effects stay off plants in front of it");
+      }
+      continue;
+    }
+    if (water_capture.copy != nullptr
+        && (water_capture.copy->GetDesc().Width != desc.Width
+            || water_capture.copy->GetDesc().Height != desc.Height)) {
+      // A recording may still read it: released with the device.
+      water_capture.retired.push_back(water_capture.copy);
+      water_capture.copy = nullptr;
+      if (water_capture.translucent_copy != nullptr) water_capture.retired.push_back(water_capture.translucent_copy);
+      water_capture.translucent_copy = nullptr;
+    }
+    if (water_capture.copy == nullptr) {
+      ID3D12Device* device = nullptr;
+      if (FAILED(target->GetDevice(IID_PPV_ARGS(&device)))) continue;
+      const bool made = CreateScratchTexture(
+          device, static_cast<uint32_t>(desc.Width), desc.Height, DXGI_FORMAT_R32_FLOAT,
+          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &water_capture.copy,
+          L"DLSS5 Generic finish water depth copy")
+          && CreateScratchTexture(
+              device, static_cast<uint32_t>(desc.Width), desc.Height, DXGI_FORMAT_R32_FLOAT,
+              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+              &water_capture.translucent_copy, L"DLSS5 Generic finish translucent depth copy");
+      device->Release();
+      if (!made) {
+        ReleaseCom(water_capture.copy);
+        ReleaseCom(water_capture.translucent_copy);
+        continue;
+      }
+    }
+    const reshade::api::resource copy{reinterpret_cast<uint64_t>(water_capture.copy)};
+    cmd_list->barrier(resources[index], new_states[index], resource_usage::copy_source);
+    cmd_list->barrier(copy, resource_usage::shader_resource_non_pixel, resource_usage::copy_dest);
+    cmd_list->copy_resource(resources[index], copy);
+    cmd_list->barrier(copy, resource_usage::copy_dest, resource_usage::shader_resource_non_pixel);
+    cmd_list->barrier(resources[index], resource_usage::copy_source, new_states[index]);
+    water_capture.serial = finish_present_serial.load(std::memory_order_relaxed);
+    if (!water_capture_logged.exchange(true)) {
+      Log(reshade::log::level::info,
+          "Water reflections: SWG's water depth found (" + std::to_string(desc.Width) + 'x'
+              + std::to_string(desc.Height) + "), copied each frame for the finish stage");
+    }
+  }
 }
 
 // A UAV-capable raw buffer, created in COMMON: buffers are promoted to
@@ -10158,6 +10417,378 @@ inline bool ProcessInline(
     } else {
       ID3D12Resource* const final_surface = stack_surfaces[executed & 1];
       D3D12_RESOURCE_STATES* const final_state = stack_states[executed & 1];
+      // The finish stage (finish_stage.hpp): on the finished picture while it
+      // rests in UAV, at the Upscaled hook point only (at Present the picture
+      // carries the HUD).  Its programs, surfaces and views are made on first
+      // use; one that cannot be had turns it off for the session with one
+      // line, and the picture goes out as NR left it.
+      const finish::Settings finish_settings{
+          .bounce_light = swg_bounce_light.load(std::memory_order_relaxed),
+          .bounce = swg_bounce.load(std::memory_order_relaxed),
+          .occlusion = swg_bounce_shadow.load(std::memory_order_relaxed),
+          .radius = swg_bounce_reach.load(std::memory_order_relaxed),
+          .bounce_saturation = swg_bounce_colour.load(std::memory_order_relaxed),
+          .fov_y_degrees = swg_bounce_fov.load(std::memory_order_relaxed),
+          .view = swg_bounce_view.load(std::memory_order_relaxed),
+          .bloom = swg_bloom.load(std::memory_order_relaxed),
+          .clarity = swg_clarity.load(std::memory_order_relaxed),
+          .sharpen = swg_sharpen.load(std::memory_order_relaxed),
+          .vibrance = swg_vibrance.load(std::memory_order_relaxed),
+          .vignette = swg_vignette.load(std::memory_order_relaxed),
+          .brightness = swg_brightness.load(std::memory_order_relaxed),
+          .warmth = swg_warmth.load(std::memory_order_relaxed),
+          .water_reflections = swg_water_reflections.load(std::memory_order_relaxed),
+          .water_ripples = swg_water_ripples.load(std::memory_order_relaxed),
+          .water_blur = swg_water_blur.load(std::memory_order_relaxed),
+          .water_tint = swg_water_tint.load(std::memory_order_relaxed),
+          .water_wake = swg_water_wake.load(std::memory_order_relaxed),
+          .water_murk = swg_water_murk.load(std::memory_order_relaxed),
+      };
+      if (finish::Wanted(finish_settings) && present == nullptr
+          && !finish_unavailable.load(std::memory_order_relaxed)) {
+        finish::Pipeline& stage = codec_pipeline.finish;
+        const char* failure = nullptr;
+        if (stage.root_signature == nullptr) {
+          ID3DBlob* serialized = nullptr;
+          ID3DBlob* errors = nullptr;
+          const HRESULT result = renodx::utils::directx::pD3D12SerializeRootSignature == nullptr
+              ? E_NOTIMPL
+              : finish::SerializeRootSignature(
+                    renodx::utils::directx::pD3D12SerializeRootSignature, &serialized, &errors);
+          if (!CreateRootSignature(
+                  device, result, serialized, errors, &stage.root_signature,
+                  L"DLSS5 Generic finish root signature",
+                  "finish root signature serialization failed: ",
+                  "finish root signature creation failed with HRESULT 0x")) {
+            failure = "its root signature";
+          }
+        }
+        if (failure == nullptr
+            && (!CreateCodecPipelineState(
+                    device, __finish_trace, &stage.trace, L"DLSS5 Generic finish light trace",
+                    "finish light trace", stage.root_signature)
+                || !CreateCodecPipelineState(
+                    device, __finish_temporal, &stage.temporal,
+                    L"DLSS5 Generic finish light temporal filter", "finish light temporal filter",
+                    stage.root_signature)
+                || !CreateCodecPipelineState(
+                    device, __finish_bloom, &stage.bloom, L"DLSS5 Generic finish blur chain",
+                    "finish blur chain", stage.root_signature)
+                || !CreateCodecPipelineState(
+                    device, __finish_wake, &stage.wake, L"DLSS5 Generic finish wake", "finish wake",
+                    stage.root_signature)
+                || !CreateCodecPipelineState(
+                    device, __finish_anchor, &stage.anchor, L"DLSS5 Generic finish ripple anchor",
+                    "finish ripple anchor", stage.root_signature)
+                || !CreateCodecPipelineState(
+                    device, __finish_composite, &stage.composite, L"DLSS5 Generic finish composite",
+                    "finish composite", stage.root_signature))) {
+          failure = "its programs";
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE heap_start = res.descriptors->GetCPUDescriptorHandleForHeapStart();
+        if (failure == nullptr && res.finish_raw == nullptr) {
+          const uint32_t half_width = finish::HalfExtent(res.width);
+          const uint32_t half_height = finish::HalfExtent(res.height);
+          const auto make = [&](uint32_t surface_width, uint32_t surface_height, DXGI_FORMAT format,
+                                ID3D12Resource** surface, const wchar_t* name) {
+            return CreateScratchTexture(
+                device, surface_width, surface_height, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, surface, name);
+          };
+          constexpr DXGI_FORMAT kLightFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+          bool made =
+              make(half_width, half_height, kLightFormat, &res.finish_raw, L"DLSS5 Generic finish light trace")
+              && make(half_width, half_height, DXGI_FORMAT_R32_FLOAT, &res.finish_view_depth[0],
+                      L"DLSS5 Generic finish light depth A")
+              && make(half_width, half_height, DXGI_FORMAT_R32_FLOAT, &res.finish_view_depth[1],
+                      L"DLSS5 Generic finish light depth B")
+              && make(half_width, half_height, kLightFormat, &res.finish_accumulated[0],
+                      L"DLSS5 Generic finish light A")
+              && make(half_width, half_height, kLightFormat, &res.finish_accumulated[1],
+                      L"DLSS5 Generic finish light B")
+              && make(res.width, res.height, final_surface->GetDesc().Format, &res.finish_source,
+                      L"DLSS5 Generic finish picture copy")
+              && make(half_width, half_height, kLightFormat, &res.finish_wake[0], L"DLSS5 Generic finish wake A")
+              && make(half_width, half_height, kLightFormat, &res.finish_wake[1], L"DLSS5 Generic finish wake B")
+              && make(4, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &res.finish_anchor, L"DLSS5 Generic finish ripple anchor");
+          for (uint32_t level = 0; made && level < finish::kChainLevels; ++level) {
+            made = make(finish::ChainExtent(half_width, level), finish::ChainExtent(half_height, level),
+                        kLightFormat, &res.finish_chain[level], L"DLSS5 Generic finish blur chain");
+          }
+          if (made) {
+            for (uint32_t half = 0; half < 2; ++half) {
+              ID3D12Resource* table[finish::kUavCount] = {
+                  res.finish_raw, res.finish_view_depth[half], res.finish_view_depth[half ^ 1u],
+                  res.finish_accumulated[half], res.finish_accumulated[half ^ 1u]};
+              std::copy(std::begin(res.finish_chain), std::end(res.finish_chain), table + finish::kUavChain);
+              table[finish::kUavWake] = res.finish_wake[half];
+              table[finish::kUavWakePrevious] = res.finish_wake[half ^ 1u];
+              table[finish::kUavAnchor] = res.finish_anchor;
+              for (uint32_t index = 0; index < finish::kUavCount; ++index) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = table[index]->GetDesc().Format;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                device->CreateUnorderedAccessView(
+                    table[index], nullptr, &uav,
+                    DescriptorHeapSlot(
+                        heap_start, kDescriptorFinishUav + half * finish::kUavCount + index,
+                        res.descriptor_size));
+              }
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC source_uav{};
+            source_uav.Format = res.finish_source->GetDesc().Format;
+            source_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(
+                res.finish_source, nullptr, &source_uav,
+                DescriptorHeapSlot(heap_start, kDescriptorFinishSourceUav, res.descriptor_size));
+            // Reads 0: stands in for the depth or the motion a frame lacks.
+            D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+            null_srv.Format = DXGI_FORMAT_R32_FLOAT;
+            null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            null_srv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(
+                nullptr, &null_srv,
+                DescriptorHeapSlot(heap_start, kDescriptorFinishNullSrv, res.descriptor_size));
+            res.finish_last_ns = 0;
+            res.finish_wake_ns = 0;
+            res.finish_anchor_ns = 0;
+            Log(reshade::log::level::info,
+                "Finish stage engaged: bounce light, bloom, Clarity, sharpening, vibrance and vignette on "
+                    + std::to_string(res.width) + 'x' + std::to_string(res.height) + " (light at "
+                    + std::to_string(half_width) + 'x' + std::to_string(half_height) + ')');
+          } else {
+            ReleaseCom(res.finish_raw);
+            for (ID3D12Resource*& depth_surface : res.finish_view_depth) ReleaseCom(depth_surface);
+            for (ID3D12Resource*& light_surface : res.finish_accumulated) ReleaseCom(light_surface);
+            for (ID3D12Resource*& level : res.finish_chain) ReleaseCom(level);
+            ReleaseCom(res.finish_source);
+            for (ID3D12Resource*& wake_surface : res.finish_wake) ReleaseCom(wake_surface);
+            ReleaseCom(res.finish_anchor);
+            failure = "its surfaces";
+          }
+        }
+        // Bounce light and the water reflections need the game's depth: a
+        // write-once view per distinct depth resource, as the motion ring's
+        // (RingSlot).  A frame without one runs the other effects.
+        uint32_t depth_ring = kFinishDepthRingSize;
+        if (failure == nullptr && (finish_settings.bounce_light || finish::WaterWanted(finish_settings))
+            && frame.depth != nullptr) {
+          depth_ring = RingSlot(
+              res.finish_depth_views, frame.depth, &finish_depth_ring_recycled, &finish_depth_ring_full,
+              "bounce light skips the frame");
+        }
+        if (depth_ring < kFinishDepthRingSize && res.finish_depth_views[depth_ring] == nullptr) {
+          DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+          switch (frame.depth->GetDesc().Format) {
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_R32_FLOAT:         depth_format = DXGI_FORMAT_R32_FLOAT; break;
+            case DXGI_FORMAT_R24G8_TYPELESS:    depth_format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+            case DXGI_FORMAT_R32G8X24_TYPELESS: depth_format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_R16_UNORM:         depth_format = DXGI_FORMAT_R16_UNORM; break;
+            case DXGI_FORMAT_R16_FLOAT:         depth_format = DXGI_FORMAT_R16_FLOAT; break;
+            default:                            break;
+          }
+          if (depth_format == DXGI_FORMAT_UNKNOWN) {
+            if (!finish_depth_unreadable.exchange(true)) {
+              Log(reshade::log::level::warning,
+                  "bounce light cannot read the game's depth format "
+                      + std::to_string(static_cast<uint32_t>(frame.depth->GetDesc().Format))
+                      + "; the other finish effects run without it");
+            }
+            depth_ring = kFinishDepthRingSize;
+          } else {
+            const D3D12_RESOURCE_DESC depth_desc = frame.depth->GetDesc();
+            Log(reshade::log::level::info,
+                "bounce light reads the game's depth: texture " + std::to_string(depth_desc.Width) + 'x'
+                    + std::to_string(depth_desc.Height) + ", format "
+                    + std::to_string(static_cast<uint32_t>(depth_desc.Format)) + ", DLSS render size "
+                    + std::to_string(frame.input_width) + 'x' + std::to_string(frame.input_height));
+            frame.depth->AddRef();
+            res.finish_depth_views[depth_ring] = frame.depth;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = depth_format;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(
+                frame.depth, &srv,
+                DescriptorHeapSlot(heap_start, kDescriptorFinishDepthRing + depth_ring, res.descriptor_size));
+          }
+        }
+        const bool depth_bound = depth_ring < kFinishDepthRingSize;
+        uint32_t motion_ring = kMotionRingSize;
+        if (depth_bound && frame.motion != nullptr && frame.motion_width != 0 && frame.motion_height != 0) {
+          motion_ring = RingSlot(
+              res.motion_views, frame.motion, &look_motion_ring_recycled, &look_motion_ring_full,
+              "bounce light runs without its history");
+        }
+        const bool motion = motion_ring < kMotionRingSize;
+        if (motion && res.motion_views[motion_ring] == nullptr) {
+          frame.motion->AddRef();
+          res.motion_views[motion_ring] = frame.motion;
+          SetSourceView(device, res, frame.motion, kDescriptorMotionRing + motion_ring);
+        }
+        // The water capture's copy, when it was taken this frame.
+        uint32_t water_ring = kFinishWaterRingSize;
+        uint32_t water_size[2] = {1, 1};
+        bool translucent_bound = false;
+        if (failure == nullptr && depth_bound && finish::WaterWanted(finish_settings)) {
+          std::shared_lock water_lock(water_capture.mutex);
+          if (water_capture.copy != nullptr
+              && water_capture.serial == finish_present_serial.load(std::memory_order_relaxed)) {
+            water_ring = RingSlot(
+                res.finish_water_views, water_capture.copy, &finish_water_ring_recycled,
+                &finish_water_ring_full, "the water reflections skip the frame");
+            if (water_ring < kFinishWaterRingSize && res.finish_water_views[water_ring] == nullptr) {
+              // The pair is made together and replaced together (WaterCapture).
+              water_capture.copy->AddRef();
+              res.finish_water_views[water_ring] = water_capture.copy;
+              water_capture.translucent_copy->AddRef();
+              ReleaseCom(res.finish_translucent_views[water_ring]);
+              res.finish_translucent_views[water_ring] = water_capture.translucent_copy;
+              D3D12_SHADER_RESOURCE_VIEW_DESC water_srv{};
+              water_srv.Format = DXGI_FORMAT_R32_FLOAT;
+              water_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+              water_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+              water_srv.Texture2D.MipLevels = 1;
+              device->CreateShaderResourceView(
+                  water_capture.copy, &water_srv,
+                  DescriptorHeapSlot(heap_start, kDescriptorFinishWaterRing + 2 * water_ring, res.descriptor_size));
+              device->CreateShaderResourceView(
+                  water_capture.translucent_copy, &water_srv,
+                  DescriptorHeapSlot(heap_start, kDescriptorFinishWaterRing + 2 * water_ring + 1,
+                                     res.descriptor_size));
+            }
+            if (water_ring < kFinishWaterRingSize) {
+              water_size[0] = static_cast<uint32_t>(water_capture.copy->GetDesc().Width);
+              water_size[1] = water_capture.copy->GetDesc().Height;
+              translucent_bound = water_capture.translucent_serial == water_capture.serial;
+              submission::TrackUse(command_list, water_capture.copy);
+              submission::TrackUse(command_list, water_capture.translucent_copy);
+            }
+          }
+        }
+        const bool water_bound = water_ring < kFinishWaterRingSize;
+        if (failure == nullptr) {
+          // Sharpening, the ripples' refraction and the reflections' blur
+          // read around each pixel while the composite rewrites the picture:
+          // they read a copy taken here.
+          const bool copied = finish_settings.sharpen > 0.f || (water_bound && finish::WaterWanted(finish_settings));
+          if (copied) {
+            Transition(command_list, final_surface, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Transition(command_list, res.finish_source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+            command_list->CopyResource(res.finish_source, final_surface);
+            Transition(command_list, res.finish_source, D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Transition(command_list, final_surface, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          }
+          const int64_t now_ns = SteadyNowNs();
+          const bool bounce_runs = finish_settings.bounce_light && depth_bound;
+          const bool wake_runs = finish_settings.water_wake > 0.f && depth_bound && water_bound;
+          // The wake continues the last frame's water unless the game reset,
+          // or a stall broke the chain of frames.
+          const bool wake_continues = wake_runs && res.finish_wake_ns != 0 && frame.frame_reset == 0
+              && now_ns - res.finish_wake_ns < static_cast<int64_t>(look::kHistoryMaxGapSeconds * 1e9f);
+          // The water's anchor follows the camera from the last frame's
+          // water, so it needs that frame and this one's motion; it also
+          // eases the far view the reflections fall back on.
+          const bool anchor_runs = finish::WaterWanted(finish_settings) && depth_bound && water_bound;
+          const bool anchor_continues = anchor_runs && motion && res.finish_anchor_ns != 0
+              && frame.frame_reset == 0
+              && now_ns - res.finish_anchor_ns < static_cast<int64_t>(look::kHistoryMaxGapSeconds * 1e9f);
+          const uint32_t current_half = res.finish_written ^ 1u;
+          // The depth's grid is the render subrect DLSS reads, unless the
+          // game's depth texture is smaller: then it holds the whole frame at
+          // its own resolution (read as the render size, everything past its
+          // edge was sky - only a quarter of the frame got the light).
+          uint32_t depth_extent[2] = {frame.input_width, frame.input_height};
+          if (depth_bound) {
+            const D3D12_RESOURCE_DESC depth_desc = frame.depth->GetDesc();
+            const auto texture_width = static_cast<uint32_t>(depth_desc.Width);
+            depth_extent[0] = std::min(depth_extent[0], texture_width - std::min(frame.depth_x, texture_width));
+            depth_extent[1] = std::min(depth_extent[1], depth_desc.Height - std::min(frame.depth_y, depth_desc.Height));
+          }
+          // Without motion the light's history cannot follow the camera: each
+          // frame stands alone (noisier, but nothing trails).
+          const finish::Frame finish_frame{
+              .width = res.width,
+              .height = res.height,
+              .depth = depth_bound,
+              .depth_base = {frame.depth_x, frame.depth_y},
+              .depth_size = {depth_extent[0], depth_extent[1]},
+              .depth_inverted = (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0,
+              .history_valid = motion && res.finish_last_ns != 0 && frame.frame_reset == 0
+                               && now_ns - res.finish_last_ns
+                                      < static_cast<int64_t>(look::kHistoryMaxGapSeconds * 1e9f),
+              .motion = motion,
+              .motion_scale = {motion ? frame.motion_scale_x * motion_scale_x_multiplier.load()
+                                            * static_cast<float>(res.width)
+                                            / static_cast<float>(frame.motion_width)
+                                      : 0.f,
+                               motion ? frame.motion_scale_y * motion_scale_y_multiplier.load()
+                                            * static_cast<float>(res.height)
+                                            / static_cast<float>(frame.motion_height)
+                                      : 0.f},
+              .motion_base = {frame.motion_x, frame.motion_y},
+              .motion_grid = {frame.motion_width, frame.motion_height},
+              .frame_index = static_cast<uint32_t>(finish_frames.fetch_add(1, std::memory_order_relaxed)),
+              .water = water_bound,
+              .water_size = {water_size[0], water_size[1]},
+              .translucent = water_bound && translucent_bound,
+              .time_seconds = static_cast<float>(now_ns % 3'600'000'000'000LL) * 1e-9f,
+              .frame_seconds = (wake_continues
+                                    ? std::clamp(static_cast<float>(now_ns - res.finish_wake_ns) * 1e-9f,
+                                                 1.f / 240.f, 1.f / 15.f)
+                                    : 1.f / 60.f),
+              .wake_history = wake_continues,
+              .anchor_history = anchor_continues,
+          };
+          const D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu = res.descriptors->GetGPUDescriptorHandleForHeapStart();
+          const D3D12_GPU_DESCRIPTOR_HANDLE picture_view = DescriptorHeapSlot(
+              heap_gpu, (executed & 1) != 0 ? kDescriptorDecodedAltUav : kDescriptorDecodedUav,
+              res.descriptor_size);
+          const D3D12_GPU_DESCRIPTOR_HANDLE null_view =
+              DescriptorHeapSlot(heap_gpu, kDescriptorFinishNullSrv, res.descriptor_size);
+          finish::Record(
+              command_list, stage,
+              {.heap = res.descriptors,
+               .descriptor_size = res.descriptor_size,
+               .surfaces = DescriptorHeapSlot(
+                   heap_gpu, kDescriptorFinishUav + current_half * finish::kUavCount, res.descriptor_size),
+               .picture = picture_view,
+               .source = (copied ? DescriptorHeapSlot(heap_gpu, kDescriptorFinishSourceUav, res.descriptor_size)
+                                 : picture_view),
+               .depth = (depth_bound ? DescriptorHeapSlot(heap_gpu, kDescriptorFinishDepthRing + depth_ring,
+                                                          res.descriptor_size)
+                                     : null_view),
+               .motion = (motion ? DescriptorHeapSlot(heap_gpu, kDescriptorMotionRing + motion_ring,
+                                                      res.descriptor_size)
+                                 : null_view),
+               .water = (water_bound ? DescriptorHeapSlot(heap_gpu, kDescriptorFinishWaterRing + 2 * water_ring,
+                                                          res.descriptor_size)
+                                     : null_view)},
+              finish::MakeConstants(finish_settings, finish_frame));
+          if (depth_bound) submission::TrackUse(command_list, frame.depth);
+          if (motion) submission::TrackUse(command_list, frame.motion);
+          // The pairs swap every frame; a history is the last frame's only
+          // where its pass ran then.
+          res.finish_written = current_half;
+          res.finish_last_ns = bounce_runs ? now_ns : 0;
+          res.finish_wake_ns = wake_runs ? now_ns : 0;
+          res.finish_anchor_ns = anchor_runs ? now_ns : 0;
+        }
+        if (failure != nullptr) {
+          finish_unavailable = true;
+          Log(reshade::log::level::error,
+              std::string("Finish stage off for this session: ") + failure
+                  + " could not be made; DLSS 5 runs on without it");
+        }
+      }
       Transition(
           command_list, final_surface,
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -18413,6 +19044,7 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
       telemetry_previous_present_ns = 0;
     }
     generation = ++present_generation;
+    finish_present_serial.fetch_add(1, std::memory_order_relaxed);
     processed_outputs.clear();
     // Streamline tags are NOT dropped here: a present can fall between a
     // tag and its evaluate (DLSS-G's pacer presents 2-4 times a frame), and
@@ -23037,6 +23669,16 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   }
   if (is_d3d12) {
     destroy_device_d3d12_events.fetch_add(1, std::memory_order_relaxed);
+    std::unique_lock water_lock(water_capture.mutex);
+    ReleaseCom(water_capture.copy);
+    ReleaseCom(water_capture.translucent_copy);
+    for (ID3D12Resource*& retired : water_capture.retired) ReleaseCom(retired);
+    water_capture.retired.clear();
+    water_capture.rejected.clear();
+    water_capture.source = nullptr;
+    water_capture.translucent_source = nullptr;
+    water_lock.unlock();
+    ReleasePanelThumbnails(device);
   }
   // The counters above ride the telemetry line, which is emitted on a
   // PRESENT - and device teardown happens after the last one, so a session
@@ -23732,6 +24374,7 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       reshade::register_event<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);
       reshade::register_event<reshade::addon_event::present>(internal::OnPresent);
+      reshade::register_event<reshade::addon_event::barrier>(internal::OnFinishBarrier);
       reshade::register_event<reshade::addon_event::init_effect_runtime>(
           internal::OnInitEffectRuntime);
       reshade::register_event<reshade::addon_event::destroy_effect_runtime>(
@@ -23770,6 +24413,7 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       reshade::unregister_event<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::present>(internal::OnPresent);
+      reshade::unregister_event<reshade::addon_event::barrier>(internal::OnFinishBarrier);
       reshade::unregister_event<reshade::addon_event::init_effect_runtime>(
           internal::OnInitEffectRuntime);
       reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(

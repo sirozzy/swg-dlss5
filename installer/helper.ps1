@@ -17,10 +17,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $ReShadeSha = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7'
 # SWG edition of the add-on and its licence notice, both bundled in the installer
-$AddonSha   = 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5'
+$AddonSha   = 'c70325d54e36b0ea01f1db8fe5c85f75ecbe13fc912a9343fd2a885a5f5f81c7'
 $LicenseSha = 'e4dcc99ff2c03a53c504644354185bc9171d724ec6f38228a5f39be7f24c764c'
 # Files earlier versions of this installer put there: replaced without a backup
-$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0') }
+$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0', 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5', '0752551794b9b6956b8b483a5defa0659d8e8e4500ff9947428f9385adcbfe80') }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $LogFile      = Join-Path $DataDir 'install.log'
@@ -96,16 +96,8 @@ FontScale=1.500000
 ConfigVersion=7
 EnableHooks=2
 NRHookPoint=0
-NRIntensity=0.74
 NRResolutionScale=0.67
-NRStyle=2
-NRPreset=3
-NRLocalTone=1.13
-NRLocalStructure=1
-NRSkinStructure=1
-NRDetailStability=2
 NRPasses=1
-NRUICorrection=1
 NRCostMeter=1
 NRToggleKey=117
 
@@ -168,6 +160,23 @@ function Install-Dlss5 {
         Log "installed: $name"
     }
 
+    # The built-in looks' tile pictures: placed only where none is yet, so a picture the player took
+    # stays; one that is still ours is listed, so uninstalling removes it
+    $thumbSource = Join-Path $Tmp 'thumbs'
+    if (Test-Path $thumbSource) {
+        $thumbs = Join-Path $dx12 'SWG-DLSS5-Thumbs'
+        New-Item -ItemType Directory -Force -Path $thumbs | Out-Null
+        foreach ($t in Get-ChildItem -LiteralPath $thumbSource -Filter '*.rgba') {
+            $dst = Join-Path $thumbs $t.Name
+            $sha = Get-Sha $t.FullName
+            if (-not (Test-Path -LiteralPath $dst)) {
+                Copy-Item -LiteralPath $t.FullName -Destination $dst
+                Log "installed: SWG-DLSS5-Thumbs\$($t.Name)"
+            }
+            if ((Get-Sha $dst) -eq $sha) { $manifest.Files["SWG-DLSS5-Thumbs\$($t.Name)"] = $sha }
+        }
+    }
+
     $ini = Join-Path $dx12 'ReShade.ini'
     if (-not (Test-Path $ini) -or $ResetIni) {
         if ((Test-Path $ini) -and ($manifest.Backups -notcontains 'ReShade.ini') -and -not $manifest.IniWritten) {
@@ -194,8 +203,11 @@ function Uninstall-Dlss5 {
     Log "Uninstalling from $dx12"
     foreach ($p in $m.Files.PSObject.Properties) {
         $f = Join-Path $dx12 $p.Name
-        if ((Test-Path $f) -and ((Get-Sha $f) -eq $p.Value)) { Remove-Item $f -Force; Log "removed: $($p.Name)" }
+        if ((Test-Path -LiteralPath $f) -and ((Get-Sha $f) -eq $p.Value)) { Remove-Item -LiteralPath $f -Force; Log "removed: $($p.Name)" }
     }
+    # The pictures' folder, once nothing of the player's is left in it
+    $thumbs = Join-Path $dx12 'SWG-DLSS5-Thumbs'
+    if ((Test-Path $thumbs) -and -not (Get-ChildItem $thumbs -Force)) { Remove-Item $thumbs -Force }
     if ($m.IniWritten) {
         Remove-Item (Join-Path $dx12 'ReShade.ini') -Force -ErrorAction SilentlyContinue
         Log 'removed: ReShade.ini'
