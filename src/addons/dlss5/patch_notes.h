@@ -14,6 +14,10 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.3.0",
+     .date = "2026-10-31",
+     .notes = "New: Picture, Light and Water now work without DLSS 5 too - with DLSS 5 switched off, or with SWG's Upscaling set to Off, FSR or XeSS. They go on before SWG draws its HUD, so the HUD stays as it is.\n"
+              "Changed: without DLSS 5, Fine-tune > Picture, Light and Water stay adjustable; Strength, Speed and the DLSS 5 tab are greyed out, as they only work with DLSS 5."},
     {.version = "1.2.1",
      .date = "2026-10-30",
      .notes = "New: Water murk (Fine-tune > Water): the water swallows the bottom as a real lake does - turquoise in the shallows, deep blue-teal a few metres out - instead of SWG's glass-clear lakes. The built-in looks use it.\n"

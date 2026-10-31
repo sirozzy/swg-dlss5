@@ -1794,11 +1794,16 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
                    + kPanelRowGap;
           if (matched < 0) flow.Note("Your own mix - not saved yet: Fine-tune > Save, or More > Save current look.");
 
+          // The finish effects run without DLSS 5 too; the model's rows do not.
           ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
           flow.SettingSlider("Strength", kSetIntensity, 0.f, 2.f, "%.0f %%", 100.f,
                              "How strongly DLSS 5 changes the picture. 100 % is the default.");
+          ImGui::EndDisabled();
+          ImGui::BeginDisabled(simple_panel_comparing);
           finish_row("Brightness");
           finish_row("Warmth");
+          ImGui::EndDisabled();
+          ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
           speed_rows();
           ImGui::EndDisabled();
 
@@ -1884,7 +1889,9 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
             simple_panel_tab = clicked;
           }
           flow.y += 6.f;
-          ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
+          // Picture, Light and Water are the finish stage's: they run without DLSS 5.
+          ImGui::BeginDisabled(simple_panel_comparing
+                               || (!nr_on && (simple_panel_tab == 0 || simple_panel_tab == 4)));
           switch (simple_panel_tab) {
             case 0: {
               // What the DLSS 5 model itself does.
