@@ -23,6 +23,9 @@ Restoration, Lucasfilm or NVIDIA.
 
 What changed in each version: [CHANGELOG-SWG.md](CHANGELOG-SWG.md).
 
+**New here? Read the [player guide](docs/SWG-GUIDE.md)**: installing, setting
+up SWG, every setting in the panel, speed tips and troubleshooting.
+
 ## Installing
 
 Run `SWG-DLSS5-Setup-<version>.exe` from the releases. The installer:
