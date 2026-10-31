@@ -53,3 +53,9 @@ __pycache__/
 .test/
 .venv-analysis/
 tmp/*
+# SWG edition: the installer graphics and tile pictures are made from SWG
+# screenshots and stay out of the repository; payload is built.
+installer/art/
+installer/thumbs/
+installer/payload/
+*.rgba

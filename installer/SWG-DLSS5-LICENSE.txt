@@ -1,0 +1,45 @@
+DLSS 5 for SWG Restoration - SWG edition
+========================================
+
+renodx-dlss5.addon64 in this folder is the SWG edition of the RenoDX DLSS 5
+add-on (v8.5.0-rc10) with its own in-game panel (Home or Ctrl+Shift+D).
+
+It is open source. It is built from the RenoDX DLSS 5 add-on source
+(github.com/Yukikaze20170315/RenoDX-DLSS5-Generic, branch v8.5dev) and RenoDX
+(github.com/clshortfuse/renodx); the SWG edition adds the panel, made by Prock,
+a SWG Restoration fan. In the SWG edition, issue reports are only ever saved
+as a zip on your PC, never uploaded.
+
+It runs inside ReShade by crosire (reshade.me), the free post-processing
+injector everything here is built on. ReShade itself is downloaded by the
+installer from reshade.me and keeps its own licence.
+
+NVIDIA DLSS and the DLSS 5 model (nvngx_dlssnr.dll) belong to NVIDIA.
+
+Fan-made and unofficial. Not affiliated with SWG Restoration, Lucasfilm or
+NVIDIA.
+
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2025 Carlos Lopez Jr.
+SWG edition additions: Copyright (c) 2026 Prock
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
