@@ -14,6 +14,10 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.3.2",
+     .date = "2026-10-31",
+     .notes = "Fixed: on water far off, the ripples rode along with you as you moved toward it, until you came close. They now hold still on the lake from afar too.\n"
+              "Fixed: with DLSS 5 switched off and SWG's Upscaling on DLSS, Picture, Light and Water were applied twice a frame, and the ripples turned along with the camera."},
     {.version = "1.3.1",
      .date = "2026-10-31",
      .notes = "Fixed: on some PCs Picture, Light and Water did nothing without DLSS 5, as SWG draws its picture a little differently there. They now work on those PCs too."},

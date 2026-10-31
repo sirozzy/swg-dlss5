@@ -17,10 +17,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $ReShadeSha = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7'
 # SWG edition of the add-on and its licence notice, both bundled in the installer
-$AddonSha   = '1a636ebad1e7132fb189215c3b72c017ca8822bf29134310f5180ba9796242e5'
+$AddonSha   = 'cb7ee2055ee8f3d804da700aea735824e39fa7dd069f323251f42d195d5f08c7'
 $LicenseSha = 'e4dcc99ff2c03a53c504644354185bc9171d724ec6f38228a5f39be7f24c764c'
 # Files earlier versions of this installer put there: replaced without a backup
-$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0', 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5', '0752551794b9b6956b8b483a5defa0659d8e8e4500ff9947428f9385adcbfe80', 'c70325d54e36b0ea01f1db8fe5c85f75ecbe13fc912a9343fd2a885a5f5f81c7', '8981c70d7bbc3cff7e183ce77d74a4dc18ed67aa6da64be998a62a900c178866') }
+$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0', 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5', '0752551794b9b6956b8b483a5defa0659d8e8e4500ff9947428f9385adcbfe80', 'c70325d54e36b0ea01f1db8fe5c85f75ecbe13fc912a9343fd2a885a5f5f81c7', '8981c70d7bbc3cff7e183ce77d74a4dc18ed67aa6da64be998a62a900c178866', '1a636ebad1e7132fb189215c3b72c017ca8822bf29134310f5180ba9796242e5') }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $LogFile      = Join-Path $DataDir 'install.log'

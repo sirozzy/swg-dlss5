@@ -11141,14 +11141,18 @@ inline void FinishInPlace(
 // picture - copied out of the DLSS output into the stream's workset, finished
 // there and copied back - so the effects run without the model, its runtime
 // and its cost.  The whole output resource: SWG's DLSS writes all of it.
-// Caller holds runtime_mutex inside a restore envelope that can inject; true
-// once commands were recorded.
+// Once an evaluate, as NR (evaluate_chain): SWG's one call reaches both NGX
+// wrappers, and the stage ran in each - twice a frame, the ripples' anchor
+// took every turn twice (2026-10-31).  Caller holds runtime_mutex inside a
+// restore envelope that can inject; true once commands were recorded.
 inline bool ProcessFinishOnly(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* game_parameters) {
   ID3D12Resource* const output = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output);
-  if (output == nullptr || finish_unavailable.load(std::memory_order_relaxed)) return false;
+  if (output == nullptr || finish_unavailable.load(std::memory_order_relaxed) || evaluate_chain.Injected(output)) {
+    return false;
+  }
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
   const FeatureState& feature = FindOrRegisterFeature(handle, game_parameters, "finish ")->second;
   const DXGI_FORMAT format = ConcreteResourceFormat(output_desc.Format);
@@ -11193,6 +11197,7 @@ inline bool ProcessFinishOnly(
   frame.frame_reset = current.frame_reset;
   // The DLSS output rests in UAV (guide 3.4).
   FinishInPlace(command_list, device, *res, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, frame);
+  evaluate_chain.MarkInjected(output);
   finish_ngx_serial.store(finish_present_serial.load(std::memory_order_relaxed), std::memory_order_relaxed);
   device->Release();
   return true;

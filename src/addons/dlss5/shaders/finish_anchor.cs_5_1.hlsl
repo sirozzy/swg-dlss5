@@ -18,7 +18,11 @@
 // onto the last's (Procrustes, reweighted three times so what moves on its
 // own - a creature, the player - drops out) is this frame's motion.  Pitch
 // and the camera's height do not move a point's place on the plane, so
-// looking down or a step up the bank does not slide the ripples.
+// looking down or a step up the bank does not slide the ripples.  Water far
+// off is too little of the picture for its bed to bear the motion: then the
+// rest of the scene bears it, its ground and buildings past what sways or
+// walks close to the camera (2026-10-31: riding toward a far lake, the
+// ripples rode along until it came close).
 //
 // All of it rests on SWG's field of view, which SWG does not hand over
 // either: at a wrong one no turn and step fit, and the ripples turned a
@@ -35,6 +39,11 @@ static const uint kPoints = 4;
 static const float kFovStep = 0.05;    // the candidates either side, in log tangent
 static const float kFovGain = 0.1;
 static const float kTurning = 0.0015;  // radians a frame: about 5 degrees a second at 60 fps
+static const float kSupport = 24.0;    // the grid points a motion needs
+// View depth (near plane 1) the rest of the scene counts from: about three
+// times the third-person camera's distance to the player, past the player,
+// their mount and the grass and reeds swaying around them.
+static const float kGroundNear = 30.0;
 // Seconds the far view the water mirrors takes to follow a turn: the water's
 // colour drifts with the camera instead of flickering.
 static const float kHorizonEase = 0.4;
@@ -232,6 +241,7 @@ void main(uint3 thread_id : SV_GroupThreadID, uint index : SV_GroupIndex) {
 
   float2 positions[kPoints];
   float depths[kPoints];
+  float grounds[kPoints];  // the rest of the scene's depths too, for when the bed is too little
   float2 previous[kPoints];
   float3 normals[kPoints];
   float3 surfaces[kPoints];
@@ -256,7 +266,10 @@ void main(uint3 thread_id : SV_GroupThreadID, uint index : SV_GroupIndex) {
     // close to the camera, the player swimming - and with reeds filling the
     // picture the fit spun the ripples into a whirlpool (2026-10-30).
     if (!(surface > 0.0 && depths[point_index] > 0.0 && surface <= depths[point_index] * 1.001)) {
+      grounds[point_index] = depths[point_index] > kGroundNear ? depths[point_index] : 0.0;
       depths[point_index] = 0.0;
+    } else {
+      grounds[point_index] = depths[point_index];
     }
   }
 
@@ -304,6 +317,16 @@ void main(uint3 thread_id : SV_GroupThreadID, uint index : SV_GroupIndex) {
               follows ? PlaneAt(last_plane, tangent, candidate_tangent) : plane, follows, positions, depths,
               previous, turns[candidate], shifts[candidate], supports[candidate], costs[candidate]);
   }
+  // The rest of the scene's, at the estimate only, for when the bed is too
+  // little (fit every frame: FXC keeps its group syncs out of branches).
+  float ground_turn;
+  float2 ground_shift;
+  float ground_support;
+  float ground_cost;
+  FitMotion(index, tangent, plane, follows ? last_plane : plane, follows, positions, grounds, previous, ground_turn,
+            ground_shift, ground_support, ground_cost);
+  const bool bed_bears = supports[1] >= kSupport;
+  const float motion_turn = bed_bears ? turns[1] : ground_turn;
 
   // The far view the water mirrors where its ray finds nothing: sixteen
   // points across the picture's top, one a thread.
@@ -318,15 +341,16 @@ void main(uint3 thread_id : SV_GroupThreadID, uint index : SV_GroupIndex) {
     float2 offset = last_sum.w > 0.5 ? last_sum.yz : 0.0;
     float estimate = tangent;
     // Twenty degrees in a frame is a cut, not a turn.
-    if (follows && supports[1] >= 24.0 && abs(turns[1]) < 0.35) {
+    if (follows && (bed_bears || ground_support >= kSupport) && abs(motion_turn) < 0.35) {
       // This frame's coordinates turned and stepped onto the last frame's,
       // then through the last frame's sum into the world's.
-      offset += Rotate(shifts[1], angle);
-      angle += turns[1];
+      offset += Rotate(bed_bears ? shifts[1] : ground_shift, angle);
+      angle += motion_turn;
       if (abs(angle) > kPi) angle -= 2.0 * kPi * sign(angle);
       // Toward the least miss of a parabola through the three.
       const float curvature = costs[0] + costs[2] - 2.0 * costs[1];
-      if (abs(turns[1]) > kTurning && min(supports[0], supports[2]) >= 24.0 && curvature > 1e-5) {
+      if (bed_bears && abs(turns[1]) > kTurning && min(supports[0], supports[2]) >= kSupport
+          && curvature > 1e-5) {
         const float toward = clamp(0.5 * (costs[0] - costs[2]) / curvature, -1.0, 1.0);
         // Camera FOV's range: 20 to 120 degrees.
         estimate = clamp(tangent * exp(toward * kFovStep * kFovGain), 0.1763, 1.7321);

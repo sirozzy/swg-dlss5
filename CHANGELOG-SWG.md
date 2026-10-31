@@ -5,6 +5,10 @@ builds the panel's "What's new" (src/addons/dlss5/patch_notes.h), the installer'
 version and the Discord post from it. Each release is a `## <version> - <date>`
 heading followed by one `- ` line per change. Write them for players, in English.
 
+## 1.3.2 - 2026-10-31
+- Fixed: on water far off, the ripples rode along with you as you moved toward it, until you came close. They now hold still on the lake from afar too.
+- Fixed: with DLSS 5 switched off and SWG's Upscaling on DLSS, Picture, Light and Water were applied twice a frame, and the ripples turned along with the camera.
+
 ## 1.3.1 - 2026-10-31
 - Fixed: on some PCs Picture, Light and Water did nothing without DLSS 5, as SWG draws its picture a little differently there. They now work on those PCs too.
 
