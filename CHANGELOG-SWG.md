@@ -5,6 +5,9 @@ builds the panel's "What's new" (src/addons/dlss5/patch_notes.h), the installer'
 version and the Discord post from it. Each release is a `## <version> - <date>`
 heading followed by one `- ` line per change. Write them for players, in English.
 
+## 1.3.1 - 2026-10-31
+- Fixed: on some PCs Picture, Light and Water did nothing without DLSS 5, as SWG draws its picture a little differently there. They now work on those PCs too.
+
 ## 1.3.0 - 2026-10-31
 - New: Picture, Light and Water now work without DLSS 5 too - with DLSS 5 switched off, or with SWG's Upscaling set to Off, FSR or XeSS. They go on before SWG draws its HUD, so the HUD stays as it is.
 - Changed: without DLSS 5, Fine-tune > Picture, Light and Water stay adjustable; Strength, Speed and the DLSS 5 tab are greyed out, as they only work with DLSS 5.

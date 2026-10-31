@@ -1006,13 +1006,15 @@ inline bool BackBufferFinishWanted() {
 
 // SWG's back buffers (OnInitSwapchain), per command list the back buffer it
 // draws into, how many draws went in this present and whether the first was
-// SWG's full-screen draw of the finished scene, and the present the finish
-// stage last ran on the back buffer in.
+// SWG's full-screen draw of the finished scene, the present it last drew
+// into another target in, and the present the finish stage last ran on the
+// back buffer in.
 struct BackBufferDraws {
   uint64_t serial = 0;
   ID3D12Resource* target = nullptr;
   uint32_t draws = 0;
   bool scene = false;
+  uint64_t other_serial = 0;
 };
 inline std::mutex back_buffer_mutex;
 inline std::vector<uint64_t> back_buffers;
@@ -15322,7 +15324,8 @@ inline void FinishWithoutNr(
 }
 
 // The back buffer path's tracking (BackBufferDraws), on the game's recording
-// threads: the back buffer a command list draws into.
+// threads: the back buffer a command list draws into, or that it drew into
+// another target.
 inline void OnFinishBindTargets(
     reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource_view* rtvs,
     reshade::api::resource_view /*dsv*/) {
@@ -15335,22 +15338,28 @@ inline void OnFinishBindTargets(
   std::lock_guard lock(back_buffer_mutex);
   const bool back_buffer =
       target != 0 && std::find(back_buffers.begin(), back_buffers.end(), target) != back_buffers.end();
-  if (!back_buffer && !back_buffer_draws.contains(cmd_list)) return;
-  back_buffer_draws[cmd_list].target = back_buffer ? reinterpret_cast<ID3D12Resource*>(target) : nullptr;
+  if (target == 0 && !back_buffer_draws.contains(cmd_list)) return;
+  BackBufferDraws& draws = back_buffer_draws[cmd_list];
+  draws.target = back_buffer ? reinterpret_cast<ID3D12Resource*>(target) : nullptr;
+  if (target != 0 && !back_buffer) draws.other_serial = finish_present_serial.load(std::memory_order_relaxed);
 }
 
 // Before a draw: the second into a back buffer this present - SWG's first HUD
 // draw, after its full-screen draw of the finished scene - gets the finish
 // stage on the back buffer first, under a restore envelope of the list's own
 // state (the shadow observes native lists once it is installed from one).
-// Only in the list whose first draw there was that full-screen draw
-// (`full_screen`: a non-indexed draw of a triangle or a quad), and once a
-// present: SWG spreads its HUD over more lists at times, and each one's
-// second draw ran the stage again - twice a frame, the ripples' anchor took
-// every turn twice and the effects lay twice over the picture and over the
-// HUD drawn so far (2026-10-31, 1757 runs in 943 presents).  Never skips the
-// draw.
-inline bool OnFinishBackBufferDraw(reshade::api::command_list* cmd_list, bool full_screen) {
+// Only in the list whose first draw there was that full-screen draw - a
+// triangle or a quad - and once a present: SWG spreads its HUD over more
+// lists at times, and each one's second draw ran the stage again - twice a
+// frame, the ripples' anchor took every turn twice and the effects lay twice
+// over the picture and over the HUD drawn so far (2026-10-31, 1757 runs in
+// 943 presents).  SWG draws it non-indexed on one PC and as an indexed quad
+// on another (an RTX 3080, 2026-10-31: 1.3.0 ran on none of its frames); an
+// indexed one counts only in a list that drew into another target this
+// present first, as the scene's list does with SWG's post effects.  Never
+// skips the draw.
+inline bool OnFinishBackBufferDraw(reshade::api::command_list* cmd_list, bool indexed, uint32_t count,
+                                   uint32_t instances) {
   if (cmd_list == nullptr || !BackBufferFinishWanted()) return false;
   const uint64_t serial = finish_present_serial.load(std::memory_order_relaxed);
   ID3D12Resource* back_buffer = nullptr;
@@ -15364,7 +15373,7 @@ inline bool OnFinishBackBufferDraw(reshade::api::command_list* cmd_list, bool fu
       draws.draws = 0;
     }
     if (++draws.draws == 1) {
-      draws.scene = full_screen;
+      draws.scene = count <= 6 && instances == 1 && (!indexed || draws.other_serial == serial);
       return false;
     }
     if (draws.draws != 2 || !draws.scene || back_buffer_finished_serial == serial) return false;
@@ -15400,13 +15409,13 @@ inline bool OnFinishBackBufferDraw(reshade::api::command_list* cmd_list, bool fu
 inline bool OnFinishDraw(
     reshade::api::command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count,
     uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
-  return OnFinishBackBufferDraw(cmd_list, vertex_count <= 6 && instance_count == 1);
+  return OnFinishBackBufferDraw(cmd_list, false, vertex_count, instance_count);
 }
 
 inline bool OnFinishDrawIndexed(
-    reshade::api::command_list* cmd_list, uint32_t /*index_count*/, uint32_t /*instance_count*/,
+    reshade::api::command_list* cmd_list, uint32_t index_count, uint32_t instance_count,
     uint32_t /*first_index*/, int32_t /*vertex_offset*/, uint32_t /*first_instance*/) {
-  return OnFinishBackBufferDraw(cmd_list, false);
+  return OnFinishBackBufferDraw(cmd_list, true, index_count, instance_count);
 }
 
 template <int Slot>

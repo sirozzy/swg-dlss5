@@ -14,6 +14,9 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.3.1",
+     .date = "2026-10-31",
+     .notes = "Fixed: on some PCs Picture, Light and Water did nothing without DLSS 5, as SWG draws its picture a little differently there. They now work on those PCs too."},
     {.version = "1.3.0",
      .date = "2026-10-31",
      .notes = "New: Picture, Light and Water now work without DLSS 5 too - with DLSS 5 switched off, or with SWG's Upscaling set to Off, FSR or XeSS. They go on before SWG draws its HUD, so the HUD stays as it is.\n"
