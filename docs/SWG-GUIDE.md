@@ -19,7 +19,8 @@ Restoration, Lucasfilm or NVIDIA.
 ## Requirements
 
 - **An NVIDIA RTX graphics card.** RTX 40 or 50 is recommended. RTX 20 and 30
-  work but are very slow. AMD and Intel cards cannot run DLSS 5.
+  work with a model variant made for them, but DLSS 5 costs much more
+  performance there. AMD and Intel cards cannot run DLSS 5.
 - **An up-to-date NVIDIA driver**, 616.56 or newer.
 - **SWG Restoration with the DirectX 12 client**, with the launcher fully
   updated.
@@ -34,7 +35,7 @@ Restoration, Lucasfilm or NVIDIA.
    - finds your SWG Restoration folder,
    - checks your graphics card and driver,
    - downloads ReShade 6.8.0 from reshade.me and NVIDIA's DLSS 5 model for
-     your card from a public source (about 120 MB),
+     your card from a public source (about 200 to 250 MB),
    - checks every download against a SHA256 checksum,
    - backs up any file it replaces.
 4. Everything goes into `SWG Restoration\x64\dx12`, the DX12 client's folder.
@@ -179,7 +180,7 @@ work with DLSS 5.
 
 ## Speed
 
-DLSS 5 costs GPU time: about 3 to 6 ms a frame on an RTX 4090 with one
+DLSS 5 costs GPU time: about 2 to 4 ms a frame on an RTX 4090 with one
 pass. The built-in looks run it twice, which doubles that. The front page
 shows what it costs on your PC.
 

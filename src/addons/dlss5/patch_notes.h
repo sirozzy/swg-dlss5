@@ -14,6 +14,10 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.4.0",
+     .date = "2026-11-02",
+     .notes = "New: NVIDIA's newer DLSS 5 model 310.9.16 for RTX 40/50, which is much faster: up to 30% more fps. Same spot, same settings: an RTX 4090 went from 92 to 120 fps, as DLSS 5 now costs 4.8 instead of 6.9 ms a frame.\n"
+              "New: RTX 20/30 cards get a variant of the model made for them: up to 125% more fps. On an RTX 3080 DLSS 5 now costs 9.4 instead of 29.8 ms a frame - from 28 to 63 fps."},
     {.version = "1.3.2",
      .date = "2026-10-31",
      .notes = "Fixed: on water far off, the ripples rode along with you as you moved toward it, until you came close. They now hold still on the lake from afar too.\n"

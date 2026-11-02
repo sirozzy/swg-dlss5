@@ -56,8 +56,8 @@ en.FinishedLabelNoIcons=DLSS 5 is installed.%n%nStart SWG Restoration, set the u
 en.SelectDirDesc=Where is SWG Restoration installed?
 en.SelectDirLabel3=This is your main SWG Restoration folder (the one with "SWG Restoration.exe"). The installer puts its files into the "x64\dx12" subfolder by itself, so you don't need to pick it. If the folder below is wrong, choose the right one.
 en.SelectDirBrowseLabel=Click Next if the folder is correct.
-en.DiskSpaceMBLabel=About 300 MB of free disk space is needed (downloads and installed files).
-en.ReadyLabel2a=Click Install. The files are first downloaded from the original sources (about 120 MB) and verified.
+en.DiskSpaceMBLabel=About 1.5 GB of free disk space is needed (downloads and installed files).
+en.ReadyLabel2a=Click Install. The files are first downloaded from the original sources (about 200 to 250 MB, depending on your graphics card) and verified.
 
 [Tasks]
 Name: "resetini"; Description: "Replace existing ReShade settings with the recommended ones (old ones are backed up)"; Flags: unchecked
@@ -86,13 +86,15 @@ Type: dirifempty; Name: "{#DataDir}"
 const
   UrlReShade = 'https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe';
   ShaReShade = 'afe4c8f13048306307983b8b3d41d5bf00a86820440b0e57dea10950e1176445';
-  { RTX 50: NVIDIA's unmodified model; RTX 20/30/40: ShortFuse build with Ada/Turing paths }
-  UrlModel50    = 'https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.8.0/nvngx_dlssnr_310.8.0.zip';
-  ShaModel50    = '388c0a7912e15ec911b9c9e11a692142b11fe387ddf2b637d8c358138fffb3ac';
-  InnerModel50  = 'e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e';
-  UrlModelSF    = 'https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.8.SF-v2/nvngx_dlssnr_310.8.SF-v2.zip';
-  ShaModelSF    = '1da35941894994eb087e017577829e492454e9bae3a6a9397027069ceb74955c';
-  InnerModelSF  = '6eb209e764f39872625debd6abaf45e2bb6322f6f270f781f70c059ae30b3927';
+  { RTX 40/50 and unknown RTX: 310.9.16 SF build (same file in rhi-repo and thx114; RTX 4090: 4.8 ms vs 6.9 old);
+    RTX 20/30: 310.9.16 F5 build made for them (RTX 3080: 9.4 ms vs 17.1 SF, 29.8 old).
+    Up to 1.3.2 RTX 50 got NVIDIA's unmodified 310.8.0: helper.ps1 counts it as our own. }
+  UrlModelSF    = 'https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16/nvngx_dlssnr_310.9.16.zip';
+  ShaModelSF    = 'dbeb1f2790b5c621887db99b1a56ac8bd5cb35207e8c074cbb806710f7460cab';
+  InnerModelSF  = 'cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed';
+  UrlModelF5    = 'https://github.com/thx114/HoYoShadeHub-DLSSNR-Runtimes/releases/download/nr-310.9.16/nvngx_dlssnr_310.9.16-F5-RTX20-30.zip';
+  ShaModelF5    = '9c3a20ca0f73d59533563524f960e778d39d909d76151271bb175b68f9564187';
+  InnerModelF5  = '30b6b599dbc593e5f9a8a0ddb2edac6f2f15ad0eaa967cd6bb0ab6bb224825c3';
   MinDriver = 61656;
 
 var
@@ -263,7 +265,7 @@ begin
   end;
   if (GpuGen = 20) or (GpuGen = 30) then
     Result := MsgBox('Found: ' + GpuName + #13#10#13#10 +
-                     'On RTX 20/30 cards DLSS 5 runs very slowly and is barely tested. Install anyway?',
+                     'RTX 20/30 cards get a model variant made for them, but DLSS 5 still costs much more performance there than on RTX 40/50. Install anyway?',
                      mbConfirmation, MB_YESNO) = IDYES;
   if Result and (DriverNum > 0) and (DriverNum < MinDriver) then
     Result := MsgBox('Your NVIDIA driver is too old (' + IntToStr(DriverNum div 100) + '.' +
@@ -323,8 +325,8 @@ begin
       end;
     DownloadPage.Clear;
     DownloadPage.Add(UrlReShade, 'ReShade_Setup_6.8.0_Addon.exe', ShaReShade);
-    if GpuGen = 50 then
-      DownloadPage.Add(UrlModel50, 'dlssnr.zip', ShaModel50)
+    if (GpuGen = 20) or (GpuGen = 30) then
+      DownloadPage.Add(UrlModelF5, 'dlssnr.zip', ShaModelF5)
     else
       DownloadPage.Add(UrlModelSF, 'dlssnr.zip', ShaModelSF);
     DownloadPage.Show;
@@ -353,7 +355,8 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
   DataDir := ExpandConstant('{#DataDir}');
-  if GpuGen = 50 then ModelSha := InnerModel50 else ModelSha := InnerModelSF;
+  if (GpuGen = 20) or (GpuGen = 30) then ModelSha := InnerModelF5
+  else ModelSha := InnerModelSF;
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' + DataDir + '\helper.ps1" -Action install' +
             ' -Swg "' + RemoveBackslashUnlessRoot(WizardDirValue) + '"' +
             ' -Tmp "' + ExpandConstant('{tmp}') + '"' +

@@ -5,6 +5,10 @@ builds the panel's "What's new" (src/addons/dlss5/patch_notes.h), the installer'
 version and the Discord post from it. Each release is a `## <version> - <date>`
 heading followed by one `- ` line per change. Write them for players, in English.
 
+## 1.4.0 - 2026-11-02
+- New: NVIDIA's newer DLSS 5 model 310.9.16 for RTX 40/50, which is much faster: up to 30% more fps. Same spot, same settings: an RTX 4090 went from 92 to 120 fps, as DLSS 5 now costs 4.8 instead of 6.9 ms a frame.
+- New: RTX 20/30 cards get a variant of the model made for them: up to 125% more fps. On an RTX 3080 DLSS 5 now costs 9.4 instead of 29.8 ms a frame - from 28 to 63 fps.
+
 ## 1.3.2 - 2026-10-31
 - Fixed: on water far off, the ripples rode along with you as you moved toward it, until you came close. They now hold still on the lake from afar too.
 - Fixed: with DLSS 5 switched off and SWG's Upscaling on DLSS, Picture, Light and Water were applied twice a frame, and the ripples turned along with the camera.

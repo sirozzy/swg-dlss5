@@ -11,7 +11,7 @@ Restoration, with its own simple in-game panel:
     finishing touches, water and skins - no ReShade menus needed
   - NVIDIA's DLSS 5 model (nvngx_dlssnr.dll), matching your graphics card
 ReShade and the model are downloaded from their original sources during
-installation (about 120 MB). Everything is checked against SHA256 checksums.
+installation (about 200 to 250 MB, depending on your graphics card). Everything is checked against SHA256 checksums.
 Files only go into SWG Restoration\x64\dx12. Existing files are backed up first.
 
 A BIG THANK YOU
@@ -24,8 +24,9 @@ A BIG THANK YOU
   - NVIDIA for DLSS, and the SWG Restoration team for keeping the galaxy alive.
 
 REQUIREMENTS
-  - NVIDIA RTX graphics card: RTX 40 or 50 recommended. RTX 20/30 works but is
-    very slow. AMD and Intel graphics cards cannot run DLSS 5.
+  - NVIDIA RTX graphics card: RTX 40 or 50 recommended. RTX 20/30 works with a
+    model variant made for them, but costs much more performance. AMD and Intel
+    graphics cards cannot run DLSS 5.
   - Up-to-date NVIDIA driver (616.56 or newer)
   - SWG Restoration with the new DX12 client (launcher fully updated)
   - Internet connection during installation
@@ -36,7 +37,7 @@ PLEASE NOTE
     this kind of use. The model is an unreleased build; it is downloaded from a
     public source and is not distributed with this installer. Use at your own
     risk.
-  - DLSS 5 costs performance (about 3 to 6 ms per frame on an RTX 4090; twice
+  - DLSS 5 costs performance (about 2 to 4 ms per frame on an RTX 4090; twice
     that with 2 passes, as the built-in looks use).
   - SWG Restoration is an online server. ReShade is a purely visual mod, but the
     server's rules still apply.
