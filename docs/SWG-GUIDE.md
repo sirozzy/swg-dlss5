@@ -78,7 +78,11 @@ Everything you change is saved automatically.
   - **Default** is DLSS 5 alone, with no extras.
   - **Kashyyyk**, **Tatooine Day**, **Tatooine Night** and **Interior** were
     tuned in the places they are named for.
-  - **More** shows your own looks and **Save current look**.
+  - **More** shows your own looks, **Save current look**, and **Copy look**
+    and **Paste look** to share a look as one line of text, for instance in
+    Discord. Copy look writes every setting into the clipboard; Paste look
+    takes such a line from the clipboard, even from inside a longer post,
+    applies all of it and saves it as your own look.
 
   A built-in look sets all of its settings but keeps your Speed and Turbo.
 - **Strength, Brightness, Warmth, Speed, Turbo**: the settings you will
@@ -134,12 +138,12 @@ own looks; click twice to confirm.
 
 | Setting | What it does |
 | --- | --- |
-| Water reflections | The water mirrors banks, trees and sky. Above 100 % they also show when you look down more steeply. 0 % is off. |
+| Reflections | The water mirrors banks, trees and sky. Above 100 % they also show when you look down more steeply. 0 % is off. |
 | Reflection blur | Softens the reflections as a real water surface does. 0 % is a mirror. |
 | Water ripples | Moving waves: the reflections ripple and the bottom wavers. They stay put on the lake as you turn and move. 0 % is still water. |
 | Water murk | How quickly the water hides the bottom: 50 % is a lake, 100 % hides it within a metre. 0 % is SWG's clear water. |
 | Water tint | Deep water turns blue-green and hides the bottom, while the shallows stay clear. 0 % is SWG's own water. |
-| Water wake | Rings and a wake behind whatever moves through the water, including you. 0 % is off. |
+| Water wake | A switch: rings and a wake behind whatever moves through the water, including you. |
 
 **Speed**: Speed, Passes, Turbo and Runs on. See [Speed](#speed).
 
@@ -207,7 +211,9 @@ What helps most, in order:
 ## Updating
 
 Run the new installer over the old one. Your settings and your own looks
-stay. In game, the panel shows what's new once after an update.
+stay. ReShade and the NVIDIA model are only downloaded again when they are
+missing or a new version needs different ones, so an update takes seconds.
+In game, the panel shows what's new once after an update.
 
 A SWG update can replace the DX12 folder. If DLSS 5 is gone after a SWG
 update, run the installer again.

@@ -1,6 +1,7 @@
 # Helper script for the SWG DLSS5 installer.
 # install:   extracts the downloaded files and takes the bundled ones, verifies SHA256,
-#            backs up existing files, writes ReShade.ini
+#            backs up existing files, writes ReShade.ini; an update keeps ReShade and the model
+#            already in place (-KeepReShade, -KeepModel: the installer did not download them again)
 # uninstall: removes exactly the installed files and restores the backups
 param(
     [Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Action,
@@ -8,19 +9,21 @@ param(
     [string]$Swg,
     [string]$Tmp,
     [string]$ModelSha,
+    [string]$ReShadeSha,
     [string]$Version = '',
+    [switch]$KeepReShade,
+    [switch]$KeepModel,
     [switch]$ResetIni
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$ReShadeSha = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7'
 # SWG edition of the add-on and its licence notice, both bundled in the installer
-$AddonSha   = '9322d2fa9b1c1191592fbee5fd2cbae958b03b25f45afd6e02ca6236adf0270c'
+$AddonSha   = '209ba7ba2f819cd0549077608a84b47dfd74649cdedc888740d24cc496069e9e'
 $LicenseSha = 'e4dcc99ff2c03a53c504644354185bc9171d724ec6f38228a5f39be7f24c764c'
 # Files earlier versions of this installer put there: replaced without a backup
-$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0', 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5', '0752551794b9b6956b8b483a5defa0659d8e8e4500ff9947428f9385adcbfe80', 'c70325d54e36b0ea01f1db8fe5c85f75ecbe13fc912a9343fd2a885a5f5f81c7', '8981c70d7bbc3cff7e183ce77d74a4dc18ed67aa6da64be998a62a900c178866', '1a636ebad1e7132fb189215c3b72c017ca8822bf29134310f5180ba9796242e5', 'cb7ee2055ee8f3d804da700aea735824e39fa7dd069f323251f42d195d5f08c7', 'ff71f80760aeed71aa5687ed339eaf31db9c9143d7cbf7268d5fd73004ff04ca'); 'nvngx_dlssnr.dll' = @('6eb209e764f39872625debd6abaf45e2bb6322f6f270f781f70c059ae30b3927', 'e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e') }
+$EarlierOwn = @{ 'renodx-dlss5.addon64' = @('dcd93881e976ad033d83c2bb01f4bc3e4ddc59c15fe0dd4ca165bc5fc7d1ac68', 'a49ea954e0230fa771886925ca1b46c2e9d5c7143d518feba783b27fcb0b6fdc', '063553d4fcb60226788d343c99aa7dc897c82b1f144b177a215ca865e5b71002', 'c15cdc34c4845d28f88130abf6af51065556594799b1a20c3d44b7b590a30bb0', 'df8d1e9582e0c67bb5aae55b278b0a47dff82a0ac656e21d8de75a912300e1d5', '0752551794b9b6956b8b483a5defa0659d8e8e4500ff9947428f9385adcbfe80', 'c70325d54e36b0ea01f1db8fe5c85f75ecbe13fc912a9343fd2a885a5f5f81c7', '8981c70d7bbc3cff7e183ce77d74a4dc18ed67aa6da64be998a62a900c178866', '1a636ebad1e7132fb189215c3b72c017ca8822bf29134310f5180ba9796242e5', 'cb7ee2055ee8f3d804da700aea735824e39fa7dd069f323251f42d195d5f08c7', 'ff71f80760aeed71aa5687ed339eaf31db9c9143d7cbf7268d5fd73004ff04ca', '9322d2fa9b1c1191592fbee5fd2cbae958b03b25f45afd6e02ca6236adf0270c', '27f838185a2cc91d8fedacfbb43f81aa4cc9deffc7bb9b095fdd910d5f8f08bb'); 'nvngx_dlssnr.dll' = @('6eb209e764f39872625debd6abaf45e2bb6322f6f270f781f70c059ae30b3927', 'e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e') }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $LogFile      = Join-Path $DataDir 'install.log'
@@ -117,22 +120,27 @@ function Install-Dlss5 {
     New-Item -ItemType Directory -Force -Path $work | Out-Null
 
     $rsZip = Join-Path $work 'reshade.zip'
-    Get-ZipFromSfx (Join-Path $Tmp 'ReShade_Setup_6.8.0_Addon.exe') $rsZip
-    # Zip entries are downloaded, the rest comes with the installer (Tmp)
+    if (-not $KeepReShade) { Get-ZipFromSfx (Join-Path $Tmp 'ReShade_Setup_6.8.0_Addon.exe') $rsZip }
+    # Zip entries are downloaded, Path entries are the ones already installed (an update keeps
+    # them), the rest comes with the installer (Tmp)
+    $reshadeSource = if ($KeepReShade) { @{ Path = (Join-Path $dx12 'dxgi.dll'); Sha = $ReShadeSha } } else { @{ Zip = $rsZip; Entry = 'ReShade64.dll'; Sha = $ReShadeSha } }
+    $modelSource = if ($KeepModel) { @{ Path = (Join-Path $dx12 'nvngx_dlssnr.dll'); Sha = $ModelSha } } else { @{ Zip = (Join-Path $Tmp 'dlssnr.zip'); Entry = 'nvngx_dlssnr.dll'; Sha = $ModelSha } }
     $staged = [ordered]@{
-        'dxgi.dll'              = @{ Zip = $rsZip; Entry = 'ReShade64.dll'; Sha = $ReShadeSha }
+        'dxgi.dll'              = $reshadeSource
         'renodx-dlss5.addon64'  = @{ Entry = 'renodx-dlss5.addon64'; Sha = $AddonSha }
         'SWG-DLSS5-LICENSE.txt' = @{ Entry = 'SWG-DLSS5-LICENSE.txt'; Sha = $LicenseSha }
-        'nvngx_dlssnr.dll'      = @{ Zip = (Join-Path $Tmp 'dlssnr.zip'); Entry = 'nvngx_dlssnr.dll'; Sha = $ModelSha }
+        'nvngx_dlssnr.dll'      = $modelSource
     }
     foreach ($name in $staged.Keys) {
         $s = $staged[$name]
-        if ($s.Zip) {
+        if ($s.Path) {
+            Copy-Verified $s.Path (Join-Path $work $name) $s.Sha
+        } elseif ($s.Zip) {
             Expand-Entry $s.Zip $s.Entry (Join-Path $work $name) $s.Sha
         } else {
             Copy-Verified (Join-Path $Tmp $s.Entry) (Join-Path $work $name) $s.Sha
         }
-        Log "verified: $name"
+        if ($s.Path) { Log "verified: $name (already installed, not downloaded)" } else { Log "verified: $name" }
     }
 
     # An earlier run (repair after a SWG update) keeps its backups
@@ -183,6 +191,12 @@ function Install-Dlss5 {
             Copy-Item $ini (Join-Path $BackupDir 'ReShade.ini') -Force
             $manifest.Backups += 'ReShade.ini'
             Log 'backed up: ReShade.ini'
+        } elseif (Test-Path $ini) {
+            # Every reset keeps the settings it replaces: the copy above is the one uninstalling
+            # restores, so a later reset saves its own beside it
+            $dated = Join-Path $BackupDir ('ReShade-{0:yyyyMMdd-HHmmss}.ini' -f (Get-Date))
+            Copy-Item $ini $dated -Force
+            Log "backed up: $(Split-Path $dated -Leaf)"
         }
         [IO.File]::WriteAllText($ini, (New-ReShadeIni $dx12), (New-Object Text.UTF8Encoding $false))
         $manifest.IniWritten = $true

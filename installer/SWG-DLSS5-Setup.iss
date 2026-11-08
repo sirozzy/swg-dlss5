@@ -25,6 +25,9 @@ DisableDirPage=no
 DirExistsWarning=no
 AppendDefaultDirName=no
 UsePreviousAppDir=yes
+; The reset of the ReShade settings is asked anew each time: remembered, it came back ticked
+; and every update replaced the player's settings again (2026-11-07).
+UsePreviousTasks=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -57,7 +60,7 @@ en.SelectDirDesc=Where is SWG Restoration installed?
 en.SelectDirLabel3=This is your main SWG Restoration folder (the one with "SWG Restoration.exe"). The installer puts its files into the "x64\dx12" subfolder by itself, so you don't need to pick it. If the folder below is wrong, choose the right one.
 en.SelectDirBrowseLabel=Click Next if the folder is correct.
 en.DiskSpaceMBLabel=About 1.5 GB of free disk space is needed (downloads and installed files).
-en.ReadyLabel2a=Click Install. The files are first downloaded from the original sources (about 200 to 250 MB, depending on your graphics card) and verified.
+en.ReadyLabel2a=Click Install. ReShade and the NVIDIA model are downloaded from their original sources (about 200 to 250 MB, depending on your graphics card) and verified. When you update, the files you already have are kept and not downloaded again.
 
 [Tasks]
 Name: "resetini"; Description: "Replace existing ReShade settings with the recommended ones (old ones are backed up)"; Flags: unchecked
@@ -86,6 +89,8 @@ Type: dirifempty; Name: "{#DataDir}"
 const
   UrlReShade = 'https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe';
   ShaReShade = 'afe4c8f13048306307983b8b3d41d5bf00a86820440b0e57dea10950e1176445';
+  { ReShade64.dll inside that setup, installed as dxgi.dll }
+  InnerReShade = '0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7';
   { RTX 40/50 and unknown RTX: 310.9.16 SF build (same file in rhi-repo and thx114; RTX 4090: 4.8 ms vs 6.9 old);
     RTX 20/30: 310.9.16 F5 build made for them (RTX 3080: 9.4 ms vs 17.1 SF, 29.8 old).
     Up to 1.3.2 RTX 50 got NVIDIA's unmodified 310.8.0: helper.ps1 counts it as our own. }
@@ -99,6 +104,8 @@ const
 
 var
   DownloadPage: TDownloadWizardPage;
+  { Already in x64\dx12 with the right checksum: kept, not downloaded again }
+  KeepReShade, KeepModel: Boolean;
   GpuName: String;
   GpuGen: Integer;
   DriverNum: Integer;
@@ -274,6 +281,22 @@ begin
                      'Continue anyway?', mbError, MB_YESNO) = IDYES;
 end;
 
+{ An update keeps what it has (1.4.1): a file in x64\dx12 with the very checksum is not downloaded
+  again - the model alone is 200 to 250 MB, and a small update should not fetch it each time. }
+function InstalledAlready(const Name, Sha: String): Boolean;
+var
+  F: String;
+begin
+  Result := False;
+  F := AddBackslash(RemoveBackslashUnlessRoot(WizardDirValue)) + 'x64\dx12\' + Name;
+  if FileExists(F) then
+    try
+      Result := CompareText(GetSHA256OfFile(F), Sha) = 0;
+    except
+      Result := False;
+    end;
+end;
+
 function OnDownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := True;
@@ -323,12 +346,24 @@ begin
         Result := False;
         Exit;
       end;
-    DownloadPage.Clear;
-    DownloadPage.Add(UrlReShade, 'ReShade_Setup_6.8.0_Addon.exe', ShaReShade);
+    KeepReShade := InstalledAlready('dxgi.dll', InnerReShade);
     if (GpuGen = 20) or (GpuGen = 30) then
-      DownloadPage.Add(UrlModelF5, 'dlssnr.zip', ShaModelF5)
+      KeepModel := InstalledAlready('nvngx_dlssnr.dll', InnerModelF5)
     else
-      DownloadPage.Add(UrlModelSF, 'dlssnr.zip', ShaModelSF);
+      KeepModel := InstalledAlready('nvngx_dlssnr.dll', InnerModelSF);
+    Log('Already installed: ReShade ' + IntToStr(Ord(KeepReShade)) + ', model ' + IntToStr(Ord(KeepModel)));
+    if KeepReShade and KeepModel then
+      Exit;
+    DownloadPage.Clear;
+    if not KeepReShade then
+      DownloadPage.Add(UrlReShade, 'ReShade_Setup_6.8.0_Addon.exe', ShaReShade);
+    if not KeepModel then
+    begin
+      if (GpuGen = 20) or (GpuGen = 30) then
+        DownloadPage.Add(UrlModelF5, 'dlssnr.zip', ShaModelF5)
+      else
+        DownloadPage.Add(UrlModelSF, 'dlssnr.zip', ShaModelSF);
+    end;
     DownloadPage.Show;
     try
       try
@@ -362,7 +397,12 @@ begin
             ' -Tmp "' + ExpandConstant('{tmp}') + '"' +
             ' -DataDir "' + DataDir + '"' +
             ' -ModelSha ' + ModelSha +
+            ' -ReShadeSha ' + InnerReShade +
             ' -Version {#AppVersion}';
+  if KeepReShade then
+    Params := Params + ' -KeepReShade';
+  if KeepModel then
+    Params := Params + ' -KeepModel';
   if WizardIsTaskSelected('resetini') then
     Params := Params + ' -ResetIni';
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE,

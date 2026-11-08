@@ -14,6 +14,13 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.4.1",
+     .date = "2026-11-07",
+     .notes = "New: Copy look and Paste look (Looks > More): share your look as one line of text, for instance in Discord. Copy look puts every setting into the clipboard - Speed, Passes and Turbo too, so whoever pastes it gets exactly your picture. Paste look takes such a line from the clipboard, even from the middle of a longer post, applies all of it and saves it as your own look.\n"
+              "Changed: Water wake (Fine-tune > Water) is now a switch. On is the 300 % the built-in looks use.\n"
+              "Fixed: Water reflections no longer runs under its slider - it is now called Reflections.\n"
+              "Changed: updating is much quicker - the installer keeps the ReShade and NVIDIA model files you already have instead of downloading them again.\n"
+              "Fixed: once you had chosen \"Replace existing ReShade settings\" in the installer, it came back ticked on every update and reset your settings again. A reset now also keeps a dated copy of your old settings."},
     {.version = "1.4.0",
      .date = "2026-11-02",
      .notes = "New: NVIDIA's newer DLSS 5 model 310.9.16 for RTX 40/50, which is much faster: up to 30% more fps. Same spot, same settings: an RTX 4090 went from 92 to 120 fps, as DLSS 5 now costs 4.8 instead of 6.9 ms a frame.\n"

@@ -135,7 +135,7 @@ inline constexpr FinishSlider kPictureSliders[] = {
      "The whole picture brighter or darker - a night that looks like a night. 100 % leaves it as it is."},
     {"Warmth", &swg_warmth, "Warmth", -1.f, 1.f, 0.f, "%+.0f %%", 100.f,
      "Colder toward moonlight blue, warmer toward lamplight and sun. 0 % leaves the colours as they are."},
-    {"WaterReflections", &swg_water_reflections, "Water reflections", 0.f, 2.f, 0.f, "%.0f %%", 100.f,
+    {"WaterReflections", &swg_water_reflections, "Reflections", 0.f, 2.f, 0.f, "%.0f %%", 100.f,
      "Lakes, rivers and the sea mirror the banks, trees and sky above them - the more, the flatter you look"
      " across the water. Above 100 % they also show when you look down more steeply. 0 % is off."},
     {"WaterBlur", &swg_water_blur, "Reflection blur", 0.f, 2.f, 0.6f, "%.0f %%", 100.f,
@@ -150,9 +150,11 @@ inline constexpr FinishSlider kPictureSliders[] = {
     {"WaterMurk", &swg_water_murk, "Water murk", 0.f, 1.f, 0.f, "%.0f %%", 100.f,
      "How quickly the water swallows the bottom: turquoise in the shallows, deep blue-teal a few metres out."
      " 50 % is a lake, 100 % hides the bottom within a metre. 0 % is SWG's clear water."},
+    // A switch on the Water tab since 1.4.1, on at its 300 %; a slider still
+    // for the looks and the config, so a value between keeps working.
     {"WaterWake", &swg_water_wake, "Water wake", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
      "Rings and a wake behind whatever moves through the water - you, creatures. Reeds and plants that"
-     " stand still leave it calm. 0 % is off."},
+     " stand still leave it calm."},
 };
 // Bounce light's, below its switch.
 inline constexpr FinishSlider kBounceLightSliders[] = {
@@ -538,6 +540,42 @@ inline double simple_panel_delete_armed_until = 0.0;
 // "Copied" shows on the copy button until then.
 inline double simple_panel_copied_until = 0.0;
 inline char simple_panel_save_name[40] = {};
+// Copy look and Paste look's answer under the Looks grid, until then.
+inline std::string simple_panel_share_note;
+inline bool simple_panel_share_warning = false;
+inline double simple_panel_share_note_until = 0.0;
+
+// A look as one line of text (1.4.1), to post in Discord and paste on
+// another PC, with every setting a saved look holds: the panel's by name,
+// readable, then DLSS 5's own as bare numbers in kSharedLookDlssKeys' order.
+// By name the line ran to 2179 characters, past a Discord message's 2000.
+// Discord leaves letters, digits and = ; , | as they are.
+inline constexpr std::string_view kSharedLookTag = "SWG-DLSS5 look";
+inline constexpr std::string_view kSharedLookDlss = "DLSS:";
+inline constexpr int kSharedLookVersion = 1;
+inline constexpr size_t kDiscordMessageLimit = 2000;
+// The order of the DLSS numbers.  Append only: a line copied by an older
+// version still reads (what it lacks goes to the defaults), and a newer
+// one's extra numbers are left out.
+inline constexpr const char* kSharedLookDlssKeys[] = {
+    "NRIntensity", "NRPreset", "NRStyle", "NRLocalTone", "NRLocalStructure", "NRSkinStructure", "NRSkinIndependent",
+    "NRAutoMask", "NRUICorrection", "NRDetailStability", "NRLookMode", "NRLookStrength", "NRLookBrighten",
+    "NRLookDarken", "NRLookColour", "NRLookHue", "NRLookShadows", "NRLookMidtones", "NRLookHighlights",
+    "NRLookMaxBrighten", "NRLookMaxDarken", "NRLookMaxColour", "NRLookTone", "NRLookDetail", "NRLookDetailRadius",
+    "NRLookHalo", "NRLookHaloBrightSide", "NRLookStabilize", "NRLookStabilizeMs", "NRLookStabilizeDetail",
+    "NRPasses", "NRPass2Intensity", "NRPass3Intensity", "NRPass4Intensity", "NRPass2Transfer", "NRPass3Transfer",
+    "NRPass4Transfer", "NRPass2Color", "NRPass3Color", "NRPass4Color", "NRPass2FollowPass1", "NRPass3FollowPass1",
+    "NRPass4FollowPass1", "NRPass2Style", "NRPass3Style", "NRPass4Style", "NRPass2LocalTone", "NRPass3LocalTone",
+    "NRPass4LocalTone", "NRPass2Structure", "NRPass3Structure", "NRPass4Structure", "NRPass2Skin", "NRPass3Skin",
+    "NRPass4Skin", "NRPass2AutoMask", "NRPass3AutoMask", "NRPass4AutoMask", "NRPass2UICorrection",
+    "NRPass3UICorrection", "NRPass4UICorrection", "NRHookPoint", "NRPresentGuides", "NRPresentEncoding",
+    "NRPresentWhiteNits", "NRPresentUICorrection", "NRPresentFrames", "NRPresentFgSource", "NRFollowInputRes",
+    "NRResolutionScale", "NRLookUpsample", "NRCodecMode", "NRProxyAnchor", "NRSourceEncoding", "NRLinearUnitNits",
+    "NRSourcePrimaries", "NRPQCalibration", "NRDiffuseWhiteNits", "NRPaperWhiteScale", "NRTransferStrength",
+    "NRColorStrength", "NRChromaClamp", "NRTransferMode", "NRStyleHighlightGuard", "NRDisplayPedestal",
+    "NRNeuralFloorGuard", "NRFeedMode", "NRNormGovernor", "NRNormAttackStops", "NRNormReleaseStops",
+    "NRNormCutAware", "NRNormSlewStops", "NRDepthMode", "NRMVecScaleX", "NRMVecScaleY", "NRChainedHistory",
+};
 
 // The panel's overlay listener: while it is open, or the info widget shows.
 inline bool SimplePanelDue() {
@@ -1411,6 +1449,208 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           ImGui::OpenPopup("##sp_preset_save_popup");
         };
         const int matched = MatchingPanelPreset();
+        // Copy look and Paste look, the More tiles' (1.4.1): every setting a
+        // saved look holds, each written - Speed, Passes and Turbo too, so the
+        // picture comes out the same.  Paste sets what a line lacks (one typed
+        // by hand, or from an older version) to its default.
+        const auto share_note = [](std::string text, bool warning) {
+          simple_panel_share_note = std::move(text);
+          simple_panel_share_warning = warning;
+          simple_panel_share_note_until = ImGui::GetTime() + 8.0;
+        };
+        const auto copy_look = [&]() {
+          std::string name = (matched >= 0 ? panel_presets[matched].name : std::string("Shared look"));
+          std::replace(name.begin(), name.end(), '"', '\'');
+          const auto number_text = [](float value) {
+            char number[32];
+            const std::to_chars_result number_end = std::to_chars(number, number + sizeof(number), value);
+            return std::string(number, number_end.ptr);
+          };
+          std::string text =
+              std::string(kSharedLookTag) + " \"" + name + "\" v" + std::to_string(kSharedLookVersion) + ":";
+          int named = 0;
+          ForEachPanelPresetValue(
+              [&](const char* key, float current, float /*fallback*/, bool /*environment*/, auto /*store*/) {
+                text += (named == 0 ? " " : "; ");
+                text += key;
+                text += '=';
+                text += number_text(current);
+                ++named;
+              });
+          std::vector<const Setting*> settings;
+          ForEachPresetSetting([&](const Setting& setting, bool /*environment*/) { settings.push_back(&setting); });
+          text += " | ";
+          text += kSharedLookDlss;
+          int missing = 0;
+          for (size_t slot = 0; slot < std::size(kSharedLookDlssKeys); ++slot) {
+            const auto setting = std::find_if(settings.begin(), settings.end(), [&](const Setting* candidate) {
+              return std::string_view(candidate->key) == kSharedLookDlssKeys[slot];
+            });
+            text += (slot == 0 ? " " : ",");
+            if (setting == settings.end()) {
+              text += '0';
+              ++missing;
+            } else {
+              text += number_text((*setting)->Get());
+            }
+          }
+          // A setting the order does not list would be lost on the way: a
+          // new one belongs at the end of kSharedLookDlssKeys.
+          missing += static_cast<int>(std::count_if(settings.begin(), settings.end(), [](const Setting* setting) {
+            return std::none_of(std::begin(kSharedLookDlssKeys), std::end(kSharedLookDlssKeys),
+                                [&](const char* key) { return std::string_view(key) == setting->key; });
+          }));
+          ImGui::SetClipboardText(text.c_str());
+          Log(reshade::log::level::info, "simple panel: look \"" + name + "\" copied, " + std::to_string(text.size())
+                                             + " characters" + (missing > 0 ? ", " + std::to_string(missing) + " MISSING" : ""));
+          if (missing > 0) {
+            share_note("Copied, but " + std::to_string(missing) + " settings are not in the line - please tell Prock.",
+                       true);
+          } else if (text.size() > kDiscordMessageLimit) {
+            share_note("Copied, but " + std::to_string(text.size())
+                           + " characters are more than one Discord message holds (2000).",
+                       true);
+          } else {
+            share_note("Copied \"" + name + "\": paste it into Discord. Others take it with Paste look.", false);
+          }
+        };
+        const auto paste_look = [&]() {
+          constexpr const char* kNoLook = "The clipboard holds no look: copy the whole line, from SWG-DLSS5 look on.";
+          const char* clipboard = ImGui::GetClipboardText();
+          const std::string_view pasted = (clipboard != nullptr ? clipboard : "");
+          const size_t tag = pasted.find(kSharedLookTag);
+          if (tag == std::string_view::npos) {
+            share_note(kNoLook, true);
+            return;
+          }
+          // A terminal or a phone breaks a long line where it likes (2026-11-07:
+          // copied out of a console, the numbers stood on the fourth line), so
+          // the look reads on past line breaks; no key or number holds a space.
+          std::string_view rest = pasted.substr(tag + kSharedLookTag.size());
+          std::string name;
+          if (const size_t open = rest.find('"'); open != std::string_view::npos) {
+            if (const size_t close = rest.find('"', open + 1); close != std::string_view::npos) {
+              name = rest.substr(open + 1, close - open - 1);
+              rest = rest.substr(close + 1);
+            }
+          }
+          const size_t colon = rest.find(':');
+          if (colon == std::string_view::npos) {
+            share_note(kNoLook, true);
+            return;
+          }
+          constexpr std::string_view kBlank = " \t\r\n";
+          const auto trim = [&](std::string_view text) {
+            const size_t first = text.find_first_not_of(kBlank);
+            if (first == std::string_view::npos) return std::string_view();
+            return text.substr(first, text.find_last_not_of(kBlank) - first + 1);
+          };
+          const auto squeeze = [&](std::string_view text) {
+            std::string kept;
+            for (const char c : text) {
+              if (kBlank.find(c) == std::string_view::npos) {
+                kept += c;
+              }
+            }
+            return kept;
+          };
+          // The panel's by name before the bar, DLSS 5's numbers after it,
+          // which end where the rest of a post starts.  Without a bar (a line
+          // typed by hand) the line ends the look.
+          std::string_view named_part = rest.substr(colon + 1);
+          std::string_view number_part;
+          if (const size_t bar = named_part.find('|'); bar != std::string_view::npos) {
+            number_part = trim(named_part.substr(bar + 1));
+            named_part = named_part.substr(0, bar);
+            if (number_part.substr(0, kSharedLookDlss.size()) == kSharedLookDlss) {
+              number_part = number_part.substr(kSharedLookDlss.size());
+            }
+            number_part = number_part.substr(0, number_part.find_first_not_of("0123456789.+-eE, \t\r\n"));
+            // "..., 1 enjoy" stops at the n: that e is the post's, no exponent.
+            while (!number_part.empty()
+                   && std::string_view("eE+- \t\r\n").find(number_part.back()) != std::string_view::npos) {
+              number_part.remove_suffix(1);
+            }
+          } else {
+            named_part = named_part.substr(0, named_part.find_first_of("\r\n"));
+          }
+          const std::string named_text = squeeze(named_part);
+          const std::string number_text = squeeze(number_part);
+          std::string_view named = named_text;
+          std::string_view numbers = number_text;
+          // The keys a look holds, and whether each takes whole numbers.
+          std::vector<std::pair<std::string_view, bool>> known;
+          ForEachPresetSetting([&](const Setting& setting, bool /*environment*/) {
+            known.emplace_back(setting.key, setting.f == nullptr);
+          });
+          ForEachPanelPresetValue([&](const char* key, float /*current*/, float /*fallback*/, bool /*environment*/,
+                                      auto /*store*/) { known.emplace_back(key, false); });
+          // A number that does not read, or a whole number out of all reason,
+          // is left out as an unknown key is: the text is someone else's.
+          std::vector<std::pair<std::string, float>> values;
+          int skipped = 0;
+          const auto take = [&](std::string_view key, std::string_view number) {
+            const auto listed = std::find_if(known.begin(), known.end(),
+                                             [&](const auto& candidate) { return candidate.first == key; });
+            float value = 0.f;
+            const std::from_chars_result read = std::from_chars(number.data(), number.data() + number.size(), value);
+            const bool readable = !number.empty() && read.ec == std::errc() && read.ptr == number.data() + number.size()
+                               && std::isfinite(value);
+            if (listed == known.end() || !readable || (listed->second && (value < 0.f || value > 1000.f))) {
+              ++skipped;
+              return;
+            }
+            values.emplace_back(key, value);
+          };
+          while (!trim(named).empty()) {
+            const size_t end = named.find(';');
+            const std::string_view entry = named.substr(0, end);
+            named = (end == std::string_view::npos ? std::string_view() : named.substr(end + 1));
+            const size_t equals = entry.find('=');
+            const std::string_view key = trim(entry.substr(0, equals));
+            const std::string_view number = (equals == std::string_view::npos ? std::string_view()
+                                                                              : trim(entry.substr(equals + 1)));
+            take(key, number);
+          }
+          for (size_t slot = 0; !trim(numbers).empty(); ++slot) {
+            const size_t end = numbers.find(',');
+            const std::string_view number = trim(numbers.substr(0, end));
+            numbers = (end == std::string_view::npos ? std::string_view() : numbers.substr(end + 1));
+            if (slot < std::size(kSharedLookDlssKeys)) {
+              take(kSharedLookDlssKeys[slot], number);
+            } else {
+              ++skipped;
+            }
+          }
+          // Its own look under the name it came with: brackets would break the
+          // looks file; a name taken already gets a number.
+          name.erase(std::remove_if(name.begin(), name.end(),
+                                    [](char c) { return c == '[' || c == ']' || static_cast<unsigned char>(c) < 0x20; }),
+                     name.end());
+          name = std::string(trim(name));
+          if (name.empty()) {
+            name = "Shared look";
+          }
+          if (name.size() > 32) {
+            size_t cut = 32;
+            while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;
+            name.resize(cut);
+          }
+          std::string unique = name;
+          for (int number = 2; std::any_of(panel_presets.begin(), panel_presets.end(),
+                                           [&](const PanelPreset& preset) { return preset.name == unique; });
+               ++number) {
+            unique = name + " " + std::to_string(number);
+          }
+          ApplyPanelPreset(
+              PanelPreset{.name = unique, .values = std::move(values), .built_in = true, .resets_environment = true});
+          SaveCurrentAsPanelPreset(unique);
+          std::string answer = "Pasted \"" + unique + "\": all of its settings applied and saved as your own look.";
+          if (skipped > 0) {
+            answer += " " + std::to_string(skipped) + " entries this version does not know were left out.";
+          }
+          share_note(answer, skipped > 0);
+        };
 
         if (simple_panel_advanced) {
           // ---- Advanced: the expert controls ----
@@ -1712,6 +1952,8 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           // and the save tile.
           constexpr int kMoreTile = -1;
           constexpr int kSaveTile = -2;
+          constexpr int kCopyTile = -3;
+          constexpr int kPasteTile = -4;
           std::vector<int> tiles = front;
           tiles.push_back(kMoreTile);
           if (simple_panel_more) {
@@ -1719,6 +1961,8 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
               if (std::find(front.begin(), front.end(), i) == front.end()) tiles.push_back(i);
             }
             tiles.push_back(kSaveTile);
+            tiles.push_back(kCopyTile);
+            tiles.push_back(kPasteTile);
           }
           const int others = static_cast<int>(panel_presets.size() - front.size());
           const float grid_top = flow.y;
@@ -1729,10 +1973,32 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
             const bool clicked = body.Hit("##sp_tile", tile_x, tile_y, tile_width, kTileHeight);
             const bool hovered = ImGui::IsItemHovered();
             const int index = tiles[slot];
+            if (index == kCopyTile || index == kPasteTile) {
+              const bool copy = (index == kCopyTile);
+              PanelTooltip(skin, unit,
+                           (copy ? "Copies everything you set now as one line of text: post it in Discord, and others"
+                                   " take it with Paste look."
+                                 : "Takes a look someone copied - the line that starts with SWG-DLSS5 look - from the"
+                                   " clipboard, applies all of its settings and saves it as your own look."));
+              ImGui::PopID();
+              body.Rect(tile_x, tile_y, tile_width, kTileHeight, radius, (hovered ? skin.control_hover : skin.card));
+              body.Outline(tile_x, tile_y, tile_width, kTileHeight, radius, skin.stroke, 1.f);
+              body.Text(tile_x + tile_width * 0.5f, tile_y + 32.f, 24.f, skin.accent, (copy ? "->" : "<-"), 0.5f, true);
+              body.Text(tile_x + tile_width * 0.5f, tile_y + 60.f, 13.f, skin.text_secondary,
+                        (copy ? "Copy look" : "Paste look"), 0.5f);
+              if (clicked) {
+                if (copy) {
+                  copy_look();
+                } else {
+                  paste_look();
+                }
+              }
+              continue;
+            }
             if (index == kMoreTile || index == kSaveTile) {
               PanelTooltip(skin, unit,
-                           (index == kMoreTile ? "The other looks, and saving your own. Which five show here:"
-                                                 " Advanced > Front page."
+                           (index == kMoreTile ? "The other looks, saving your own and sharing them. Which five show"
+                                                 " here: Advanced > Front page."
                                                : "Saves everything you set now as your own look."));
               ImGui::PopID();
               body.Rect(tile_x, tile_y, tile_width, kTileHeight, radius, (hovered ? skin.control_hover : skin.card));
@@ -1793,6 +2059,9 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
           flow.y = grid_top + static_cast<float>((tiles.size() + 2) / 3) * (kTileHeight + kTileGap) - kTileGap
                    + kPanelRowGap;
           if (matched < 0) flow.Note("Your own mix - not saved yet: Fine-tune > Save, or More > Save current look.");
+          if (ImGui::GetTime() < simple_panel_share_note_until) {
+            flow.Note(simple_panel_share_note.c_str(), simple_panel_share_warning);
+          }
 
           // The finish effects run without DLSS 5 too; the model's rows do not.
           ImGui::BeginDisabled(!nr_on || simple_panel_comparing);
@@ -1985,13 +2254,22 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
               }
               upscaled_note();
               break;
-            case 3:
-              for (const char* key :
-                   {"WaterReflections", "WaterBlur", "WaterRipples", "WaterMurk", "WaterTint", "WaterWake"}) {
+            case 3: {
+              for (const char* key : {"WaterReflections", "WaterBlur", "WaterRipples", "WaterMurk", "WaterTint"}) {
                 finish_row(key);
+              }
+              const FinishSlider& wake = *std::find_if(std::begin(kPictureSliders), std::end(kPictureSliders),
+                                                       [](const FinishSlider& slider) {
+                                                         return std::string_view(slider.key) == "WaterWake";
+                                                       });
+              const bool wake_on = wake.setting->load() > 0.f;
+              if (flow.SwitchRow("##sp_wake", wake.label, wake_on, wake.tooltip)) {
+                *wake.setting = (wake_on ? wake.min : wake.max);
+                reshade::set_config_value(nullptr, kSimplePanelSection, wake.key, wake.setting->load());
               }
               upscaled_note();
               break;
+            }
             default: {
               speed_rows();
               constexpr const char* kPassCounts[] = {"1", "2", "3", "4"};
