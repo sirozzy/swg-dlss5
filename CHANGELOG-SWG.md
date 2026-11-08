@@ -5,6 +5,9 @@ builds the panel's "What's new" (src/addons/dlss5/patch_notes.h), the installer'
 version and the Discord post from it. Each release is a `## <version> - <date>`
 heading followed by one `- ` line per change. Write them for players, in English.
 
+## 1.4.2 - 2026-11-08
+- New: Protect sky (Fine-tune > DLSS 5, on by default): the sky and space keep the look SWG gives them. On a starfield or a smooth sky DLSS 5 could invent a maze of blotches - in space over Dantooine it was plain to see even at one pass. Ships, stations, creatures and the land keep DLSS 5.
+
 ## 1.4.1 - 2026-11-07
 - New: Copy look and Paste look (Looks > More): share your look as one line of text, for instance in Discord. Copy look puts every setting into the clipboard - Speed, Passes and Turbo too, so whoever pastes it gets exactly your picture. Paste look takes such a line from the clipboard, even from the middle of a longer post, applies all of it and saves it as your own look.
 - Changed: Water wake (Fine-tune > Water) is now a switch. On is the 300 % the built-in looks use.

@@ -111,6 +111,7 @@ own looks; click twice to confirm.
 | Colour | How much DLSS 5 changes the colours. 0 % keeps SWG's own colours. Unlike Strength, light and detail stay. |
 | Faces | Lets the model find people, so Skin applies to their skin. It also shifts brightness by about 2 %. |
 | Skin | How much the model reworks skin (needs Faces). 0 % is the least, 100 % is stock. |
+| Protect sky | On by default: the sky and space keep SWG's own look. On a starfield or a smooth sky DLSS 5 can invent blotchy patterns; ships, stations, creatures and the land keep DLSS 5. |
 
 **Picture**: the finishing touches.
 

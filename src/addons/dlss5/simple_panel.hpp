@@ -155,6 +155,13 @@ inline constexpr FinishSlider kPictureSliders[] = {
     {"WaterWake", &swg_water_wake, "Water wake", 0.f, 3.f, 0.f, "%.0f %%", 100.f,
      "Rings and a wake behind whatever moves through the water - you, creatures. Reeds and plants that"
      " stand still leave it calm."},
+    // 1.4.2: a switch in Fine-tune > DLSS 5, part of the setup, so a look
+    // leaves it as it is.  On is its "neutral": what Default and a pasted
+    // look without it go back to.
+    {"ProtectSky", &swg_protect_sky, "Protect sky", 0.f, 1.f, 1.f, "%.0f %%", 100.f,
+     "Shows the sky and space as SWG draws them, without DLSS 5: on a starfield or a smooth sky the model can"
+     " invent blotchy patterns. Ships, stations, creatures and the land keep DLSS 5.",
+     true},
 };
 // Bounce light's, below its switch.
 inline constexpr FinishSlider kBounceLightSliders[] = {
@@ -1385,6 +1392,21 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
             }
           }
         };
+        // A finish value as a switch: on is its maximum, off its minimum, and
+        // a value between shows as on.
+        const auto finish_switch = [&](std::string_view key) {
+          for (const std::span<const FinishSlider> table :
+               {std::span<const FinishSlider>(kPictureSliders), std::span<const FinishSlider>(kBounceLightSliders)}) {
+            for (const FinishSlider& slider : table) {
+              if (key != slider.key) continue;
+              const bool on = slider.setting->load() > slider.min;
+              if (flow.SwitchRow(slider.key, slider.label, on, slider.tooltip)) {
+                *slider.setting = (on ? slider.min : slider.max);
+                reshade::set_config_value(nullptr, kSimplePanelSection, slider.key, slider.setting->load());
+              }
+            }
+          }
+        };
         const auto upscaled_note = [&]() {
           if (kSetHookPoint.Get() != 0.f) {
             flow.Note("These work only on Upscaled (Fine-tune > Speed > Runs on).", true);
@@ -2227,6 +2249,7 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
                 slider_pending = &kSetSkinStructure;
               }
               ImGui::EndDisabled();
+              finish_switch("ProtectSky");
               break;
             }
             case 1:
@@ -2258,15 +2281,7 @@ inline void OnSimplePanel(reshade::api::effect_runtime* runtime) {
               for (const char* key : {"WaterReflections", "WaterBlur", "WaterRipples", "WaterMurk", "WaterTint"}) {
                 finish_row(key);
               }
-              const FinishSlider& wake = *std::find_if(std::begin(kPictureSliders), std::end(kPictureSliders),
-                                                       [](const FinishSlider& slider) {
-                                                         return std::string_view(slider.key) == "WaterWake";
-                                                       });
-              const bool wake_on = wake.setting->load() > 0.f;
-              if (flow.SwitchRow("##sp_wake", wake.label, wake_on, wake.tooltip)) {
-                *wake.setting = (wake_on ? wake.min : wake.max);
-                reshade::set_config_value(nullptr, kSimplePanelSection, wake.key, wake.setting->load());
-              }
+              finish_switch("WaterWake");
               upscaled_note();
               break;
             }

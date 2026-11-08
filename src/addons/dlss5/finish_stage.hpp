@@ -36,6 +36,7 @@ constexpr uint32_t kFlagWakeHistory = 1u << 7;  // and continues the last frame'
 constexpr uint32_t kFlagAnchor = 1u << 8;         // the water's anchor runs this frame
 constexpr uint32_t kFlagAnchorHistory = 1u << 9;  // and ran the last frame too
 constexpr uint32_t kFlagTranslucent = 1u << 10;   // t3 holds this frame's translucent depth
+constexpr uint32_t kFlagSky = 1u << 11;           // Protect sky runs: t4 holds the picture before DLSS 5
 
 // Constants.View; equal to finish_common.hlsli.
 constexpr uint32_t kViewFinal = 0;
@@ -62,8 +63,9 @@ enum : uint32_t {
   kRootDepth = 5,        // t0: one view of the depth ring, or a null view
   kRootMotion = 6,       // t1: one view of the motion ring, or a null view
   kRootWater = 7,        // t2, t3: this frame's copies of SWG's water and translucent depth, or a null view
-  kRootConstants = 8,    // b0: Constants
-  kRootParameterCount = 9,
+  kRootOriginal = 8,     // t4: the picture before DLSS 5 (Protect sky), or a null view
+  kRootConstants = 9,    // b0: Constants
+  kRootParameterCount = 10,
 };
 
 // A surfaces table, relative to its base.  The workset writes two, with the
@@ -159,6 +161,8 @@ struct Settings {
   float water_tint = 0.f;
   float water_wake = 0.f;
   float water_murk = 0.f;  // milky water: how much of the bottom it hides
+  // 1.4.2: the sky as SWG drew it, without DLSS 5 (on unless the player turns it off).
+  float protect_sky = 1.f;
 };
 
 // Anything to do on the water: reflections, ripples or tint read SWG's water depth.
@@ -201,6 +205,9 @@ struct Frame {
   bool wake_history = false;
   // The ripples' anchor ran the last frame: it follows the camera from there.
   bool anchor_history = false;
+  // The picture before DLSS 5 is bound (t4): Protect sky can run.  Never
+  // without DLSS 5, where there is nothing to undo.
+  bool original = false;
 };
 
 // The blend toward a frame's trace where the history holds: about ten frames
@@ -233,7 +240,8 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
                | (s.water_wake > 0.f && f.water && f.depth && f.wake_history ? kFlagWakeHistory : 0u)
                | (WaterWanted(s) && f.water && f.depth && f.translucent ? kFlagTranslucent : 0u)
                | (WaterWanted(s) && f.water && f.depth ? kFlagAnchor : 0u)
-               | (WaterWanted(s) && f.water && f.depth && f.anchor_history ? kFlagAnchorHistory : 0u),
+               | (WaterWanted(s) && f.water && f.depth && f.anchor_history ? kFlagAnchorHistory : 0u)
+               | (s.protect_sky > 0.f && f.original && f.depth ? kFlagSky : 0u),
       .frame_index = f.frame_index,
       .tan_half_fov_y = std::tan(std::clamp(s.fov_y_degrees, 20.f, 120.f) * 0.5f * kDegrees),
       .aspect = static_cast<float>(f.width) / static_cast<float>(std::max(f.height, 1u)),
@@ -288,6 +296,8 @@ inline HRESULT SerializeRootSignature(
                          .BaseShaderRegister = 1};
   ranges[kRootWater] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 2,
                         .BaseShaderRegister = 2};
+  ranges[kRootOriginal] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1,
+                           .BaseShaderRegister = 4};
   D3D12_ROOT_PARAMETER parameters[kRootParameterCount]{};
   for (uint32_t table = 0; table < kRootConstants; ++table) {
     parameters[table].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -311,6 +321,7 @@ struct Pipeline {
   ID3D12PipelineState* wake = nullptr;
   ID3D12PipelineState* anchor = nullptr;
   ID3D12PipelineState* composite = nullptr;
+  ID3D12PipelineState* sky = nullptr;
 };
 
 // Everything the finish dispatches bind; every table must be valid.
@@ -323,6 +334,7 @@ struct Bindings {
   D3D12_GPU_DESCRIPTOR_HANDLE depth{};
   D3D12_GPU_DESCRIPTOR_HANDLE motion{};
   D3D12_GPU_DESCRIPTOR_HANDLE water{};
+  D3D12_GPU_DESCRIPTOR_HANDLE original{};  // the picture before DLSS 5, or a null view
 };
 
 // Every finish pass reads what the previous one wrote through UAVs only, so
@@ -334,12 +346,14 @@ inline void UavBarrierAll(ID3D12GraphicsCommandList* list) {
   list->ResourceBarrier(1, &barrier);
 }
 
-// The light's trace and filter, the chain down and back up, the wake and
-// the ripples' anchor, then the composite at the picture's resolution, which rewrites the picture in place
-// (it stays in UAV state).
+// Protect sky first, then the light's trace and filter, the chain down and
+// back up, the wake and the ripples' anchor, then the composite at the
+// picture's resolution, which rewrites the picture in place (it stays in UAV
+// state).  Without `effects` (Protect sky alone) the composite has nothing
+// to do and is left out.
 inline void Record(
     ID3D12GraphicsCommandList* list, const Pipeline& pipeline,
-    const Bindings& bindings, Constants constants) {
+    const Bindings& bindings, Constants constants, bool effects) {
   UavBarrierAll(list);
   ID3D12DescriptorHeap* heaps[] = {bindings.heap};
   list->SetDescriptorHeaps(1, heaps);
@@ -350,6 +364,7 @@ inline void Record(
   list->SetComputeRootDescriptorTable(kRootDepth, bindings.depth);
   list->SetComputeRootDescriptorTable(kRootMotion, bindings.motion);
   list->SetComputeRootDescriptorTable(kRootWater, bindings.water);
+  list->SetComputeRootDescriptorTable(kRootOriginal, bindings.original);
   const auto chain_level = [&](uint32_t level) {
     D3D12_GPU_DESCRIPTOR_HANDLE view = bindings.surfaces;
     view.ptr += static_cast<uint64_t>(bindings.descriptor_size) * (kUavChain + level);
@@ -372,6 +387,9 @@ inline void Record(
   };
   const uint32_t half_width = constants.half_size[0];
   const uint32_t half_height = constants.half_size[1];
+  if ((constants.flags & kFlagSky) != 0u) {
+    dispatch(pipeline.sky, constants.full_size[0], constants.full_size[1], 8);
+  }
   if ((constants.flags & kFlagBounce) != 0u) {
     dispatch(pipeline.trace, half_width, half_height, 8);
     dispatch(pipeline.temporal, half_width, half_height, 8);
@@ -397,7 +415,9 @@ inline void Record(
   if ((constants.flags & kFlagAnchor) != 0u) {
     dispatch(pipeline.anchor, 1, 1, 1);  // one group samples the whole picture
   }
-  dispatch(pipeline.composite, constants.full_size[0], constants.full_size[1], 16);
+  if (effects) {
+    dispatch(pipeline.composite, constants.full_size[0], constants.full_size[1], 16);
+  }
 }
 
 }  // namespace renodx::addons::dlss5::finish

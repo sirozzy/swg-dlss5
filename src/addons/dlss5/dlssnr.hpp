@@ -957,6 +957,7 @@ inline std::atomic<float> swg_water_ripples{finish::Settings{}.water_ripples};
 inline std::atomic<float> swg_water_blur{finish::Settings{}.water_blur};
 inline std::atomic<float> swg_water_tint{finish::Settings{}.water_tint};
 inline std::atomic<float> swg_water_murk{finish::Settings{}.water_murk};
+inline std::atomic<float> swg_protect_sky{finish::Settings{}.protect_sky};
 inline std::atomic<float> swg_water_wake{finish::Settings{}.water_wake};
 // Counts presents for the water capture below (present_generation is
 // runtime_mutex's; the capture runs on the game's recording threads).
@@ -985,6 +986,7 @@ inline finish::Settings FinishSettingsNow() {
       .water_tint = swg_water_tint.load(std::memory_order_relaxed),
       .water_wake = swg_water_wake.load(std::memory_order_relaxed),
       .water_murk = swg_water_murk.load(std::memory_order_relaxed),
+      .protect_sky = swg_protect_sky.load(std::memory_order_relaxed),
   };
 }
 
@@ -9301,14 +9303,19 @@ inline void AdoptCreateContract(FeatureState* current, const FeatureState& featu
 // The finish stage (finish_stage.hpp): what the finished SDR picture gets -
 // `picture`, resting in UAV, its UAV at `picture_slot` of `res`'s heap - from
 // the guides of `frame`.  On DLSS 5's result (ProcessInline) and, with DLSS 5
-// off, on the game's own upscaled picture (ProcessFinishOnly).  Its programs,
-// surfaces and views are made on first use; one that cannot be had turns it
-// off for the session with one line, and the picture stays as it was.
+// off, on the game's own upscaled picture (ProcessFinishOnly).  `original`
+// views the picture before DLSS 5 for Protect sky (1.4.2), a null handle where
+// DLSS 5 did not run.  Its programs, surfaces and views are made on first
+// use; one that cannot be had turns it off for the session with one line, and
+// the picture stays as it was.
 inline void RecordFinishStage(
     ID3D12GraphicsCommandList* command_list, ID3D12Device* device, FinalResources& res,
-    ID3D12Resource* picture, uint32_t picture_slot, const EvaluationContract& frame) {
+    ID3D12Resource* picture, uint32_t picture_slot, const EvaluationContract& frame,
+    D3D12_GPU_DESCRIPTOR_HANDLE original) {
   const finish::Settings finish_settings = FinishSettingsNow();
-  if (!finish::Wanted(finish_settings) || finish_unavailable.load(std::memory_order_relaxed)) return;
+  const bool effects = finish::Wanted(finish_settings);
+  const bool protect_sky = finish_settings.protect_sky > 0.f && original.ptr != 0;
+  if ((!effects && !protect_sky) || finish_unavailable.load(std::memory_order_relaxed)) return;
   finish::Pipeline& stage = codec_pipeline.finish;
   const char* failure = nullptr;
   if (stage.root_signature == nullptr) {
@@ -9345,7 +9352,10 @@ inline void RecordFinishStage(
               "finish ripple anchor", stage.root_signature)
           || !CreateCodecPipelineState(
               device, __finish_composite, &stage.composite, L"DLSS5 Generic finish composite",
-              "finish composite", stage.root_signature))) {
+              "finish composite", stage.root_signature)
+          || !CreateCodecPipelineState(
+              device, __finish_sky, &stage.sky, L"DLSS5 Generic finish sky", "finish sky",
+              stage.root_signature))) {
     failure = "its programs";
   }
   const D3D12_CPU_DESCRIPTOR_HANDLE heap_start = res.descriptors->GetCPUDescriptorHandleForHeapStart();
@@ -9431,11 +9441,12 @@ inline void RecordFinishStage(
       failure = "its surfaces";
     }
   }
-  // Bounce light and the water reflections need the game's depth: a
-  // write-once view per distinct depth resource, as the motion ring's
-  // (RingSlot).  A frame without one runs the other effects.
+  // Bounce light, the water reflections and Protect sky need the game's
+  // depth: a write-once view per distinct depth resource, as the motion
+  // ring's (RingSlot).  A frame without one runs the other effects.
   uint32_t depth_ring = kFinishDepthRingSize;
-  if (failure == nullptr && (finish_settings.bounce_light || finish::WaterWanted(finish_settings))
+  if (failure == nullptr
+      && (finish_settings.bounce_light || finish::WaterWanted(finish_settings) || protect_sky)
       && frame.depth != nullptr) {
     depth_ring = RingSlot(
         res.finish_depth_views, frame.depth, &finish_depth_ring_recycled, &finish_depth_ring_full,
@@ -9610,6 +9621,7 @@ inline void RecordFinishStage(
                               : 1.f / 60.f),
         .wake_history = wake_continues,
         .anchor_history = anchor_continues,
+        .original = protect_sky,
     };
     const D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu = res.descriptors->GetGPUDescriptorHandleForHeapStart();
     const D3D12_GPU_DESCRIPTOR_HANDLE picture_view =
@@ -9633,8 +9645,9 @@ inline void RecordFinishStage(
                            : null_view),
          .water = (water_bound ? DescriptorHeapSlot(heap_gpu, kDescriptorFinishWaterRing + 2 * water_ring,
                                                     res.descriptor_size)
-                               : null_view)},
-        finish::MakeConstants(finish_settings, finish_frame));
+                               : null_view),
+         .original = (protect_sky ? original : null_view)},
+        finish::MakeConstants(finish_settings, finish_frame), effects);
     if (depth_bound) submission::TrackUse(command_list, frame.depth);
     if (motion) submission::TrackUse(command_list, frame.motion);
     // The pairs swap every frame; a history is the last frame's only
@@ -10937,9 +10950,13 @@ inline bool ProcessInline(
       // The finish stage on the finished picture while it rests in UAV, at
       // the Upscaled hook point only (at Present the picture carries the HUD).
       if (present == nullptr) {
+        // Protect sky reads `original` through pass 0's reference view: the
+        // codec writes it there every frame, and in SDR it is the untouched
+        // copy of the game's picture.
         RecordFinishStage(
             command_list, device, res, final_surface,
-            (executed & 1) != 0 ? kDescriptorDecodedAltUav : kDescriptorDecodedUav, frame);
+            (executed & 1) != 0 ? kDescriptorDecodedAltUav : kDescriptorDecodedUav, frame,
+            DescriptorHeapSlot(res.descriptors->GetGPUDescriptorHandleForHeapStart(), 0, res.descriptor_size));
         finish_ngx_serial.store(finish_present_serial.load(std::memory_order_relaxed), std::memory_order_relaxed);
       }
       Transition(
@@ -11127,7 +11144,7 @@ inline void FinishInPlace(
   Transition(command_list, res.decoded, res.decoded_state, D3D12_RESOURCE_STATE_COPY_DEST);
   CopyMip0(command_list, res.decoded, target);
   Transition(command_list, res.decoded, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  RecordFinishStage(command_list, device, res, res.decoded, kDescriptorDecodedUav, frame);
+  RecordFinishStage(command_list, device, res, res.decoded, kDescriptorDecodedUav, frame, {});
   Transition(command_list, res.decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   Transition(command_list, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST, 0u);
   CopyMip0(command_list, target, res.decoded);

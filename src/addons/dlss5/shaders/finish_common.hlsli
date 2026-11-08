@@ -61,6 +61,9 @@ Texture2D<float> WaterDepth : register(t2);
 // where there is none.  The water's effects stay off what stands in front
 // of it (2026-10-30: they lay over a fern and the reeds).
 Texture2D<float> TranslucentDepth : register(t3);
+// The picture as it was before DLSS 5, encoded as Picture is: Protect sky's
+// (finish_sky), a null view where it does not run.
+Texture2D<float4> Original : register(t4);
 
 // 46 root constants; finish::Constants in finish_stage.hpp mirrors it.
 PUSH_CONSTANTS(FinishConstants) {
@@ -111,6 +114,7 @@ static const uint kFlagChain = 1u << 4;   // the chain ran: bloom and Clarity
 static const uint kFlagWater = 1u << 5;   // WaterDepth holds this frame's water
 static const uint kFlagWake = 1u << 6;    // the wake ran this frame
 static const uint kFlagWakeHistory = 1u << 7;  // WakePrevious holds the last frame's
+static const uint kFlagSky = 1u << 11;          // finish_sky runs: Original is bound
 static const uint kFlagTranslucent = 1u << 10;  // TranslucentDepth holds this frame's
 static const uint kFlagAnchor = 1u << 8;         // the anchor ran this frame
 static const uint kFlagAnchorHistory = 1u << 9;  // and it ran the last frame too

@@ -14,6 +14,9 @@ struct Release {
 
 // Newest first: kReleases[0] is the version of this build.
 inline constexpr Release kReleases[] = {
+    {.version = "1.4.2",
+     .date = "2026-11-08",
+     .notes = "New: Protect sky (Fine-tune > DLSS 5, on by default): the sky and space keep the look SWG gives them. On a starfield or a smooth sky DLSS 5 could invent a maze of blotches - in space over Dantooine it was plain to see even at one pass. Ships, stations, creatures and the land keep DLSS 5."},
     {.version = "1.4.1",
      .date = "2026-11-07",
      .notes = "New: Copy look and Paste look (Looks > More): share your look as one line of text, for instance in Discord. Copy look puts every setting into the clipboard - Speed, Passes and Turbo too, so whoever pastes it gets exactly your picture. Paste look takes such a line from the clipboard, even from the middle of a longer post, applies all of it and saves it as your own look.\n"
